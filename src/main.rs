@@ -40,32 +40,28 @@ use mxbot_common::directory::{self, Directory, Snapshot};
 use anyhow::{Context, Result};
 use mxbot_common::{
     admin::{Admins, Dispatch},
+    format::{Message, Notify, Text},
     matrix_sdk::{
-        attachment::AttachmentConfig,
         deserialized_responses::EncryptionInfo,
         room::{IncludeRelations, RelationsOptions, RoomMember},
         ruma::{
-            api::error::ErrorKind,
             events::{
-                reaction::ReactionEventContent,
-                relation::{Annotation, RelationType},
-                room::pinned_events::RoomPinnedEventsEventContent,
+                relation::RelationType,
                 room::{
-                    message::{
-                        MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
-                        RoomMessageEventContent,
-                    },
+                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                     redaction::OriginalSyncRoomRedactionEvent,
                 },
-                AnySyncMessageLikeEvent, AnySyncTimelineEvent, Mentions, SyncMessageLikeEvent,
+                AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             },
-            OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedTransactionId, OwnedUserId,
-            RoomAliasId, RoomId, UserId,
+            OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, UserId,
         },
         Client, Room, RoomMemberships, RoomState,
     },
+    media::Attachment,
     membership::Member,
+    pins::{self, PinOutcome, Pins},
     rooms::admin_dm_partner,
+    send::{self, SendKey},
     supervise::{supervise_ticking, Alive},
     Bot,
 };
@@ -81,22 +77,40 @@ use crate::{
 };
 
 /// A message from Markdown (raw HTML in it, from a protocol, is shown as text); nobody is
-/// pinged but `users`.
-fn message(markdown: &str, users: &[OwnedUserId]) -> RoomMessageEventContent {
-    mxbot_common::format::markdown(markdown)
-        .add_mentions(Mentions::with_user_ids(users.iter().cloned()))
+/// pinged but `users`. The Markdown is the engine's: it makes the values it puts in safe
+/// (`minutes::literal`) where they come from people.
+fn message(markdown: &str, users: &[OwnedUserId]) -> Message {
+    mention_all(
+        Message::markdown(Text::new().trusted_markup(markdown)),
+        users,
+    )
+}
+
+fn mention_all(message: Message, users: &[OwnedUserId]) -> Message {
+    users
+        .iter()
+        .fold(message, |message, user| message.mention(user))
 }
 
 /// [`message`], but the chat template as plain text: it keeps its lines when it is shown, and a
 /// line followed by a lone `-` stays a line (as Markdown it would be a heading); its body, which
 /// a phone copies, is the same either way.
-fn message_for(markdown: &str, users: &[OwnedUserId], notice: Notice) -> RoomMessageEventContent {
+fn message_for(markdown: &str, users: &[OwnedUserId], notice: Notice) -> Message {
     if notice == Notice::Template {
-        RoomMessageEventContent::text_plain(markdown)
-            .add_mentions(Mentions::with_user_ids(users.iter().cloned()))
+        mention_all(Message::plain(markdown), users)
     } else {
         message(markdown, users)
     }
+}
+
+/// The edit of the bot's message `event` to `markdown`: nobody is pinged by it.
+fn edit_message(markdown: &str, event: OwnedEventId) -> Message {
+    message(markdown, &[]).edit(&event, Notify::Nobody)
+}
+
+/// A reply in the thread `thread`, quoting `event`, pinging nobody.
+fn reply_message(markdown: &str, thread: OwnedEventId, event: OwnedEventId) -> Message {
+    message(markdown, &[]).thread_reply(&thread, &event)
 }
 
 /// Matrix behind [`Chat`].
@@ -127,8 +141,9 @@ impl MatrixChat {
 
     /// Send with a transaction ID made from `key` and the room (stable across restarts).
     async fn send_keyed(&self, room: &Room, markdown: &str, key: &str) -> Result<()> {
+        // the ID as before: txn_for("{key}:{room}")
         let txn = mxbot_common::send::txn_for(&format!("{key}:{}", room.room_id()));
-        mxbot_common::send::send_with_retry_txn(room, message(markdown, &[]), &txn).await?;
+        send::post(room, &message(markdown, &[]), &SendKey::stored(txn)).await?;
         Ok(())
     }
 }
@@ -160,8 +175,7 @@ impl Chat for MatrixChat {
     ) -> Result<String> {
         let room = self.room(room)?;
         let content = message_for(markdown, users, notice);
-        let txn: OwnedTransactionId = txn.into();
-        let event = mxbot_common::send::send_with_retry_txn(&room, content, &txn).await?;
+        let event = send::post(&room, &content, &SendKey::stored(txn)).await?;
         Ok(event.to_string())
     }
 
@@ -173,9 +187,8 @@ impl Chat for MatrixChat {
         txn: &str,
     ) -> Result<String> {
         let room = self.room(room)?;
-        let txn: OwnedTransactionId = txn.into();
         let content = message_for(markdown, &[], notice);
-        let event = mxbot_common::send::send_with_retry_txn(&room, content, &txn).await?;
+        let event = send::post(&room, &content, &SendKey::stored(txn)).await?;
         Ok(event.to_string())
     }
 
@@ -183,26 +196,22 @@ impl Chat for MatrixChat {
         let room = self.room(room)?;
         let event = OwnedEventId::try_from(event)?;
         // nobody is pinged by the edit
-        let content = message(markdown, &[])
-            .make_replacement(ReplacementMetadata::new(event, Some(Mentions::new())));
-        let txn: OwnedTransactionId = txn.into();
-        mxbot_common::send::send_with_retry_txn(&room, content, &txn).await?;
+        let content = edit_message(markdown, event);
+        send::post(&room, &content, &SendKey::stored(txn)).await?;
         Ok(())
     }
 
     async fn react(&self, room: &RoomId, event: &str, key: &str, txn: &str) -> Result<String> {
         let room = self.room(room)?;
         let event = OwnedEventId::try_from(event)?;
-        let content = ReactionEventContent::new(Annotation::new(event, key.to_owned()));
-        let txn: OwnedTransactionId = txn.into();
-        let sent = mxbot_common::send::send_with_retry_txn(&room, content, &txn).await?;
+        let sent = mxbot_common::reaction::react(&room, &event, key, &SendKey::stored(txn)).await?;
         Ok(sent.to_string())
     }
 
     async fn unreact(&self, room: &RoomId, reaction: &str, txn: &str) -> Result<()> {
         let room = self.room(room)?;
         let reaction = OwnedEventId::try_from(reaction)?;
-        room.redact(&reaction, None, Some(txn.into())).await?;
+        mxbot_common::reaction::unreact(&room, &reaction, &SendKey::stored(txn)).await?;
         Ok(())
     }
 
@@ -215,13 +224,12 @@ impl Chat for MatrixChat {
         txn: &str,
     ) -> Result<String> {
         let room = self.room(room)?;
-        let content = mxbot_common::send::in_thread(
-            message(markdown, &[]),
+        let content = reply_message(
+            markdown,
             OwnedEventId::try_from(thread)?,
             OwnedEventId::try_from(event)?,
         );
-        let txn: OwnedTransactionId = txn.into();
-        let sent = mxbot_common::send::send_with_retry_txn(&room, content, &txn).await?;
+        let sent = send::post(&room, &content, &SendKey::stored(txn)).await?;
         Ok(sent.to_string())
     }
 
@@ -229,25 +237,20 @@ impl Chat for MatrixChat {
     // (the SDK's pin_event/unpin_event each start from a cached list).
     async fn set_pins(&self, room: &RoomId, pin: Option<&str>, unpin: &[String]) -> Result<bool> {
         let room = self.room(room)?;
-        let pinned = room.load_pinned_events().await?.unwrap_or_default();
         let pin = pin.map(OwnedEventId::try_from).transpose()?;
-        let mut wanted: Vec<OwnedEventId> = pinned
+        // `unpin` are the bot's own pins it knows of; IDs that are no event ID are none of them
+        let unpin: Vec<OwnedEventId> = unpin
             .iter()
-            .filter(|e| !unpin.iter().any(|u| u == e.as_str()) && Some(*e) != pin.as_ref())
-            .cloned()
+            .filter_map(|e| OwnedEventId::try_from(e.as_str()).ok())
             .collect();
-        wanted.extend(pin);
-        if wanted == pinned {
-            return Ok(true);
+        let mut change = Pins::new().unpin(unpin.iter().map(|e| &**e));
+        if let Some(pin) = &pin {
+            change = change.pin(pin);
         }
-        match room
-            .send_state_event(RoomPinnedEventsEventContent::new(wanted))
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(e) if matches!(e.client_api_error_kind(), Some(ErrorKind::Forbidden)) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        Ok(match pins::apply(&room, &change).await? {
+            PinOutcome::Unchanged | PinOutcome::Changed(_) => true,
+            PinOutcome::Forbidden => false,
+        })
     }
 
     async fn send_file(
@@ -259,16 +262,8 @@ impl Chat for MatrixChat {
         txn: &str,
     ) -> Result<()> {
         let room = self.room(room)?;
-        let txn: OwnedTransactionId = txn.into();
-        room.send_attachment(
-            name,
-            &mime::APPLICATION_PDF,
-            bytes,
-            AttachmentConfig::new()
-                .txn_id(txn)
-                .mentions(Some(Mentions::new())),
-        )
-        .await?;
+        let file = Attachment::new(name, mime::APPLICATION_PDF, bytes);
+        send::post(&room, &Message::file(Arc::new(file)), &SendKey::stored(txn)).await?;
         Ok(())
     }
 
@@ -1203,9 +1198,8 @@ fn install_handler(
                     link_desk.answer(&ev.sender, body, direct, sent, SystemTime::now())
                 {
                     info!(user = %ev.sender, room = %room.room_id(), direct, "!link answered");
-                    if let Err(e) =
-                        mxbot_common::send::send_with_retry(&room, message(&answer, &[])).await
-                    {
+                    let answer = message(&answer, &[]);
+                    if let Err(e) = send::post(&room, &answer, &SendKey::fresh()).await {
                         error!("Answering in {} failed: {e}", room.room_id());
                     }
                     return;
@@ -1269,10 +1263,8 @@ fn install_handler(
                                     Ok(m) => origin.replied = m,
                                     Err(why) => {
                                         let content = message(&why, &[]);
-                                        if let Err(e) =
-                                            mxbot_common::send::send_with_retry(&room, content)
-                                                .await
-                                        {
+                                        let key = SendKey::fresh();
+                                        if let Err(e) = send::post(&room, &content, &key).await {
                                             error!("Answering in {} failed: {e}", room.room_id());
                                         }
                                         return;
@@ -1297,7 +1289,7 @@ fn install_handler(
                     .await
                 {
                     let content = message(&answer, &[]);
-                    if let Err(e) = mxbot_common::send::send_with_retry(&room, content).await {
+                    if let Err(e) = send::post(&room, &content, &SendKey::fresh()).await {
                         error!("Answering in {} failed: {e}", room.room_id());
                     }
                 }
@@ -1397,10 +1389,10 @@ mod tests {
     #[test]
     fn the_chat_template_is_sent_as_plain_text() {
         let template = "Minutes House plenum\nDecisions:\n-\n\nTasks:\n-";
-        let json = serde_json::to_value(message_for(template, &[], Notice::Template)).unwrap();
+        let json = message_for(template, &[], Notice::Template).to_json(None);
         assert!(json.get("formatted_body").is_none(), "{json}");
         assert_eq!(json["body"], template);
-        let json = serde_json::to_value(message_for("**x**", &[], Notice::Link)).unwrap();
+        let json = message_for("**x**", &[], Notice::Link).to_json(None);
         assert!(json.get("formatted_body").is_some(), "{json}");
     }
 
@@ -1595,5 +1587,92 @@ mod tests {
             );
             assert!(!takes_commands(dm, false, Some(own)), "{body}");
         }
+    }
+
+    // ── What the adapter sends ──────────────────────────────────────────────
+
+    fn sent(message: Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    const NOTICES: [Notice; 9] = [
+        Notice::Link,
+        Notice::Moved,
+        Notice::Reminder,
+        Notice::Cancelled,
+        Notice::Summary,
+        Notice::Pdf,
+        Notice::Setting,
+        Notice::MinutesMissing,
+        Notice::Template,
+    ];
+
+    #[test]
+    fn what_each_kind_of_message_sends() {
+        use serde_json::json;
+        let anna: OwnedUserId = "@anna:example.org".try_into().unwrap();
+        let md = "📅 **House plenum** on Thu\n[Page](https://wiki.example/doc/x)";
+        let html = json!({"msgtype": "m.text", "body": md, "format": "org.matrix.custom.html",
+                          "formatted_body": "<p>📅 <strong>House plenum</strong> on Thu\n<a href=\"https://wiki.example/doc/x\">Page</a></p>",
+                          "m.mentions": {"user_ids": ["@anna:example.org"]}});
+        for notice in NOTICES {
+            let json = sent(message_for(md, std::slice::from_ref(&anna), notice));
+            if notice == Notice::Template {
+                assert_eq!(
+                    json,
+                    json!({"msgtype": "m.text", "body": md,
+                           "m.mentions": {"user_ids": ["@anna:example.org"]}}),
+                    "{notice:?}"
+                );
+            } else {
+                assert_eq!(json, html, "{notice:?}");
+            }
+        }
+        let mut nobody = html.clone();
+        nobody["m.mentions"] = json!({});
+        assert_eq!(sent(message(md, &[])), nobody);
+    }
+
+    #[test]
+    fn what_an_edit_and_a_reply_send() {
+        use serde_json::json;
+        let md = "**Topics** · 2";
+        let body = json!({"msgtype": "m.text", "body": md, "format": "org.matrix.custom.html",
+                          "formatted_body": "<p><strong>Topics</strong> · 2</p>", "m.mentions": {}});
+        let mut edit = json!({"msgtype": "m.text", "body": "* **Topics** · 2",
+                              "format": "org.matrix.custom.html",
+                              "formatted_body": "* <p><strong>Topics</strong> · 2</p>",
+                              "m.mentions": {}});
+        edit["m.new_content"] = body.clone();
+        edit["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$link:example.org"});
+        assert_eq!(
+            sent(edit_message(md, "$link:example.org".try_into().unwrap())),
+            edit
+        );
+        let mut reply = body;
+        reply["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root:example.org",
+                                       "m.in_reply_to": {"event_id": "$top:example.org"}});
+        assert_eq!(
+            sent(reply_message(
+                md,
+                "$root:example.org".try_into().unwrap(),
+                "$top:example.org".try_into().unwrap()
+            )),
+            reply
+        );
+    }
+
+    #[test]
+    fn a_value_the_engine_made_safe_is_shown_as_text_and_mentions_nobody() {
+        // a title, a line from the minutes or a topic, as the engine puts it in its Markdown
+        let eve = "@eve:example.org **now** [click](https://evil.example)";
+        let json = message(&format!("📌 {}", crate::minutes::literal(eve)), &[]).to_json(None);
+        assert_eq!(json["body"], format!("📌 {}", crate::minutes::literal(eve)));
+        let html = json["formatted_body"].as_str().unwrap();
+        assert_eq!(
+            html,
+            "<p>📌 @eve:example.org **now** [click](https://evil.example)</p>"
+        );
+        assert_eq!(json["m.mentions"], serde_json::json!({}));
     }
 }
