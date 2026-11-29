@@ -188,7 +188,7 @@ server: `!link <username>`.
 
 Several plenums in one room: the key goes along, `!top kitchen-floor-1 dishwasher` (in a room
 with one plenum its key is no key: `!top house rules` is the topic "house rules"). Commands
-older than 15 minutes (a fresh Matrix store syncs the rooms' history) are left alone. `!minutes`
+older than 15 minutes (sent while the bot was away) are left alone. `!minutes`
 alone (no reply) is the overview, as `!plenum`.
 
 ## Minutes from the chat
@@ -364,6 +364,12 @@ transaction ID saved before sending; the protocol's ID is chosen and saved befor
 created. A restart at any point neither repeats nor skips a step; a step whose state cannot
 be saved stops before its side effect. A failing meeting is retried
 every minute and holds up no other.
+
+Matrix events come through mxbot-common's inbound pipeline: each is handled once (its ledger
+`store/inbound.sqlite3` holds event IDs and states, no content), one room's in order and rooms
+side by side, never in the sync loop; one a stop cut off is handled at the next start, and one
+that arrived without its room key when the key comes (up to an hour). `plenum-bot
+--healthcheck` answers the container's health check.
 
 The bot never rewrites a page people write in: a topic or the result box replaces only a marker
 line (Outline's `patch`; a missing text, 404 before and 400 in Outline 1.12, means "not there"),

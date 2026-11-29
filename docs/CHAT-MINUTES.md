@@ -66,7 +66,7 @@ A message is taken when
 
 A rule, not a guess: a miss is repaired with one reply, a wrong take with `!minutes undo`. Not
 taken by itself: the bot's own messages, `[members] keep`, and what the first sync of a fresh
-Matrix store brings back (`mxbot_common::events::is_replayed`). The 15-minute rule of the
+Matrix store brings back (no handler sees it: `mxbot_common::dispatch`). The 15-minute rule of the
 commands does not apply to a plain minutes message: one posted while the bot was away is taken
 when it is back. At most ten messages per plenum and day (a move counts too).
 
@@ -253,7 +253,7 @@ wiki. Message text is never logged.
 | Case | What happens |
 |---|---|
 | The bot was down when the minutes were posted | the next sync brings the message and it is taken; after a fresh store it is a replay and skipped, `!minutes` as a reply takes it |
-| The bot cannot decrypt the message | the handler never sees it; `!minutes` as a reply reads it once the key is there, else says it cannot read it |
+| The bot cannot decrypt the message | it waits for its key (up to an hour) and is taken when the key comes; `!minutes` as a reply reads it once the key is there, else says it cannot read it |
 | Minutes in two messages | the first by its first line, the second with `!minutes` as a reply; both in one copy |
 | The same text posted again | refused by its fingerprint |
 | A corrected version posted as a new message | both are in the copy, and both replies say so; the old one is deleted or answered with `!minutes undo` |

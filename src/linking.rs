@@ -69,20 +69,17 @@ impl LinkDesk {
     }
 
     /// The answer to `body` from `sender`, when it is `!link`. `direct`: the room is a direct
-    /// chat of the bot and `sender`; `sent`: the server's time of the message.
+    /// chat of the bot and `sender`. A `!link` older than [`crate::COMMAND_MAX_AGE`] never
+    /// comes here (the pipeline drops it).
     pub fn answer(
         &self,
         sender: &UserId,
         body: &str,
         direct: bool,
-        sent: SystemTime,
         now: SystemTime,
     ) -> Option<String> {
         let mut words = body.split_whitespace();
         if !words.next()?.eq_ignore_ascii_case("!link") {
-            return None;
-        }
-        if now.duration_since(sent).unwrap_or_default() > crate::COMMAND_MAX_AGE {
             return None;
         }
         let args: Vec<&str> = words.collect();
@@ -189,7 +186,7 @@ mod tests {
     }
 
     fn ask(d: &LinkDesk, who: &str, body: &str) -> Option<String> {
-        d.answer(&id(who), body, true, now(), now())
+        d.answer(&id(who), body, true, now())
     }
 
     #[test]
@@ -219,19 +216,14 @@ mod tests {
     }
 
     #[test]
-    fn house_accounts_other_rooms_and_old_messages_get_no_code() {
+    fn house_accounts_and_other_rooms_get_no_code() {
         let d = desk();
         let a = ask(&d, "@anna:house.org", "!link anna").unwrap();
         assert!(a.contains("Hauskonto") && !a.contains("W710"), "{a}");
         let a = d
-            .answer(&id("@anna:matrix.org"), "!link anna", false, now(), now())
+            .answer(&id("@anna:matrix.org"), "!link anna", false, now())
             .unwrap();
         assert!(a.contains("Direktchat") && !a.contains("W710"), "{a}");
-        // history from before (a fresh store, a replay): no answer at all
-        let old = now() - Duration::from_secs(16 * 60);
-        assert!(d
-            .answer(&id("@anna:matrix.org"), "!link anna", true, old, now())
-            .is_none());
         // not ours
         assert!(ask(&d, "@anna:matrix.org", "!linked anna").is_none());
         assert!(ask(&d, "@anna:matrix.org", "hello").is_none());
@@ -265,7 +257,7 @@ mod tests {
         // an hour later again
         let later = now() + HOUR;
         let a = d
-            .answer(&id("@anna:matrix.org"), "!link anna", true, later, later)
+            .answer(&id("@anna:matrix.org"), "!link anna", true, later)
             .unwrap();
         assert!(a.contains("🔗"), "{a}");
     }

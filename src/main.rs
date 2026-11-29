@@ -33,6 +33,7 @@ mod state;
 mod stay;
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -41,18 +42,16 @@ use mxbot_common::directory::{self, Directory, Snapshot};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
-    admin::{Admins, Dispatch},
+    admin::Admins,
+    command::{Commands, Parsed, Spec},
+    dispatch::{self, Edit, Event, InboundBuilder, Kind, Redaction, Rooms, Said},
     format::{Message, Notify, Text},
     matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
         room::{IncludeRelations, RelationsOptions, RoomMember},
         ruma::{
             events::{
                 relation::RelationType,
-                room::{
-                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
-                    redaction::OriginalSyncRoomRedactionEvent,
-                },
+                room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             },
             OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, UserId,
@@ -389,13 +388,13 @@ account named in the settings (Matrix accounts) is invited and gets it there.";
 
 type PlenumEngine = Engine<Outline, MatrixChat>;
 
-/// Commands older than this (by the server's clock) are history, not orders: long enough for
-/// those sent while the bot restarted, short of what a fresh store brings back.
+/// Commands older than this (by the server's clock) are history, not orders (the pipeline
+/// drops them): long enough for those sent while the bot restarted.
 pub(crate) const COMMAND_MAX_AGE: Duration = Duration::from_secs(15 * 60);
-const COMMAND_MAX_AGE_MS: i64 = COMMAND_MAX_AGE.as_millis() as i64;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("plenum_bot");
     let config: config::Config =
         mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
@@ -530,7 +529,9 @@ async fn main() -> Result<()> {
     }
 
     let own_room = Arc::new(OwnRoom::of(&bot.user_id));
-    install_handler(&bot, &engine, &link_desk, &own_room);
+    inbound(&bot, &engine, &link_desk, &own_room)
+        .start()
+        .await?;
     info!("Starting sync...");
     bot.initial_sync().await;
     match own_room.id(&bot.client).await {
@@ -858,7 +859,7 @@ async fn members_loop(
 /// author. None when it is no such reply or the message cannot be read.
 async fn replied_topic(
     room: &Room,
-    ev: &OriginalSyncRoomMessageEvent,
+    said: &Said,
     body: &str,
     keys: &[&str],
 ) -> Option<(String, String)> {
@@ -872,7 +873,8 @@ async fn replied_topic(
         [k] if keys.contains(k) => Some(*k),
         _ => return None,
     };
-    let Some(Relation::Reply(reply)) = &ev.content.relates_to else {
+    // a plain reply, not a thread message that answers one
+    let Some(Relation::Reply(reply)) = &said.content.relates_to else {
         return None;
     };
     let event = match room.event(&reply.in_reply_to.event_id, None).await {
@@ -935,26 +937,6 @@ fn incoming(ev: &OriginalSyncRoomMessageEvent) -> Option<Incoming> {
     })
 }
 
-/// The message a reply answers: a plain reply's, or a thread message's that answers one
-/// (not the thread's latest a client names as a fallback).
-fn replied_to(ev: &OriginalSyncRoomMessageEvent) -> Option<OwnedEventId> {
-    match &ev.content.relates_to {
-        Some(Relation::Reply(reply)) => Some(reply.in_reply_to.event_id.clone()),
-        Some(Relation::Thread(thread)) if !thread.is_falling_back => {
-            thread.in_reply_to.as_ref().map(|r| r.event_id.clone())
-        }
-        _ => None,
-    }
-}
-
-/// The message a redaction deletes (in the event or, in newer rooms, its content).
-fn redacted(ev: &OriginalSyncRoomRedactionEvent) -> Option<String> {
-    ev.redacts
-        .as_ref()
-        .or(ev.content.redacts.as_ref())
-        .map(|id| id.to_string())
-}
-
 /// Whether a command is `!minutes …`.
 fn is_minutes_command(body: &str) -> bool {
     body.split_whitespace()
@@ -976,20 +958,15 @@ async fn name_of(room: &Room, user: &UserId) -> String {
 ///
 /// With chat minutes switched off (`from_chat` false) a bare `!minutes` is about no message:
 /// as an answer too it is the overview it always was.
-fn minutes_target(
-    ev: &OriginalSyncRoomMessageEvent,
-    command: &Command,
-    from_chat: bool,
-) -> Option<OwnedEventId> {
+fn minutes_target(said: &Said, command: &Command, from_chat: bool) -> Option<OwnedEventId> {
     if !from_chat && matches!(command, Command::Overview(_)) {
         return None;
     }
-    if let Some(target) = replied_to(ev) {
-        return Some(target);
+    if let Some(target) = said.replied_to() {
+        return Some(target.clone());
     }
-    let in_thread = matches!(&ev.content.relates_to, Some(Relation::Thread(_)));
     let about_minutes = matches!(command, Command::Undo(_) | Command::Take { text: None, .. });
-    (in_thread && about_minutes).then(|| mxbot_common::send::thread_root(ev))
+    said.thread_root().filter(|_| about_minutes).cloned()
 }
 
 /// The text `original` shows now: its sender's latest edit among `edits`, else None.
@@ -1096,222 +1073,300 @@ async fn replied_minutes(
     }))
 }
 
-fn install_handler(
+/// The bot's commands, for the pipeline: a message whose first word is one of these is a
+/// command (older than [`COMMAND_MAX_AGE`] it is history and dropped; minutes are no command
+/// and taken whatever their age). What follows the word is `commands::parse_for`'s and
+/// [`LinkDesk::answer`]'s; the help is `engine::help` and [`ADMIN_HELP`].
+const COMMANDS: Commands = Commands::flat(&[
+    Spec::new("plenum", "📋", "the overview, help and settings"),
+    Spec::new("top", "📌", "a topic for the next protocol"),
+    Spec::new("minutes", "📝", "minutes, their publication, the close"),
+    Spec::new("members", "👥", "the rooms' held removals"),
+    Spec::new(
+        "link",
+        "🔗",
+        "the link code for an account on another server",
+    ),
+]);
+
+/// How the bot receives: minutes, their edits and deletions from the plenums' rooms; its
+/// commands there, in its own room and (through the admin console) in an admin's direct chat;
+/// `!link` anywhere ([`takes`]). One queue per room: a room's events in order, rooms side by
+/// side; the engine itself does one thing at a time (its state lock), with its ticker, calendar,
+/// members and link loops.
+fn inbound(
     bot: &Bot,
     engine: &Arc<PlenumEngine>,
     link_desk: &Arc<LinkDesk>,
     own_room: &Arc<OwnRoom>,
-) {
-    let client = bot.client.clone();
-    let bot = bot.clone();
-    let redaction_engine = Arc::clone(engine);
-    let engine = Arc::clone(engine);
-    let link_desk = Arc::clone(link_desk);
-    let own_room = Arc::clone(own_room);
-    let rooms = engine.rooms();
-    bot.client.clone().add_event_handler(
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let engine = Arc::clone(&engine);
-            let link_desk = Arc::clone(&link_desk);
-            let own_room = Arc::clone(&own_room);
-            let rooms = rooms.clone();
-            async move {
-                if room.state() != RoomState::Joined || ev.sender == bot.user_id {
-                    return;
-                }
-                let dispatch = bot.admin.handle(&room, &ev, encryption.as_ref()).await;
-                if dispatch == Dispatch::Handled {
-                    return;
-                }
-                let Some(incoming) = incoming(&ev) else {
-                    return;
-                };
-                let now = chrono::Utc::now();
-                let in_plenum_room = rooms.contains(room.room_id());
-                let sent_at = ev
-                    .origin_server_ts
-                    .to_system_time()
-                    .map_or(now, chrono::DateTime::<chrono::Utc>::from);
-                // Minutes are no commands: taken whatever their age (the bot was away), but not
-                // what the first sync of a fresh store brings back, nor a keep account's.
-                let minutes_from = in_plenum_room
-                    && engine.minutes.from_chat
-                    && !mxbot_common::events::is_replayed(ev.origin_server_ts)
-                    && !engine.keep.contains(&ev.sender);
-                let body = match incoming {
-                    Incoming::Edit { target, body } => {
-                        if minutes_from {
-                            let name = name_of(&room, &ev.sender).await;
-                            // an edit that makes minutes of a message: answered in that
-                            // message's own thread (unreadable: its own)
-                            let thread = match OwnedEventId::try_from(target.as_str()) {
-                                Ok(id) if minutes::is_minutes(&body) => room_message(&room, &id)
-                                    .await
-                                    .map(|o| mxbot_common::send::thread_root(&o).to_string()),
-                                _ => None,
-                            };
-                            engine
-                                .edited_in_thread(
-                                    room.room_id(),
-                                    &target,
-                                    thread.as_deref(),
-                                    &ev.sender,
-                                    &name,
-                                    &body,
-                                    sent_at,
-                                    now,
-                                )
-                                .await;
-                        }
-                        return;
-                    }
-                    Incoming::Text { body } => body,
-                };
-                if in_plenum_room && !body.trim_start().starts_with('!') {
-                    if minutes_from && minutes::is_minutes(&body) {
-                        let m = ChatMessage {
-                            event: ev.event_id.to_string(),
-                            thread: mxbot_common::send::thread_root(&ev).to_string(),
-                            sender: ev.sender.clone(),
-                            sender_name: name_of(&room, &ev.sender).await,
-                            body,
-                            sent_at,
-                        };
-                        engine.message(room.room_id(), m, now).await;
-                    }
-                    return;
-                }
-                let body = body.as_str();
-                // A fresh Matrix store syncs the rooms' history: old commands are no orders
-                // (an old `!minutes done` would close the meeting that is open now).
-                if now.timestamp_millis() - i64::from(ev.origin_server_ts.0) > COMMAND_MAX_AGE_MS {
-                    info!(event = %ev.event_id, "An old message from the history, left alone");
-                    return;
-                }
-                // `!link` from an account on another server, in a direct chat (anywhere else it
-                // only says where). The code is in the answer only, never in the log.
-                let direct = !in_plenum_room && room.active_members_count() == 2;
-                let sent = ev
-                    .origin_server_ts
-                    .to_system_time()
-                    .unwrap_or_else(SystemTime::now);
-                if let Some(answer) =
-                    link_desk.answer(&ev.sender, body, direct, sent, SystemTime::now())
-                {
-                    info!(user = %ev.sender, room = %room.room_id(), direct, "!link answered");
-                    let answer = message(&answer, &[]);
-                    if let Err(e) = send::post(&room, &answer, &SendKey::fresh()).await {
-                        error!("Answering in {} failed: {e}", room.room_id());
-                    }
-                    return;
-                }
-                // Plenum rooms, the admin DM, and the bot's own room (the overview); in any other
-                // room (a direct chat from an account the directory knows) only `!link` above.
-                if !in_plenum_room {
-                    let admin_dm = dispatch == Dispatch::AdminDm;
-                    let own = if admin_dm {
-                        None
-                    } else {
-                        own_room.id(&bot.client).await
-                    };
-                    if !takes_commands(room.room_id(), admin_dm, own.as_deref()) {
-                        return;
-                    }
-                }
-                let keys: Vec<&str> = engine
-                    .plenums
-                    .iter()
-                    .filter(|p| !in_plenum_room || p.room == room.room_id())
-                    .map(|p| p.key.as_str())
-                    .collect();
-                // `!top` as the answer to a message: that message is the topic, by its author.
-                let replied = if in_plenum_room {
-                    replied_topic(&room, &ev, body, &keys).await
-                } else {
-                    None
-                };
-                let (body, author) = match &replied {
-                    Some((command, author)) => (command.as_str(), Some(author.clone())),
-                    None => (body, None),
-                };
-                let Some(command) = commands::parse_for(body, &keys) else {
-                    return;
-                };
-                let name = match author {
-                    Some(a) => a,
-                    None => name_of(&room, &ev.sender).await,
-                };
-                // `!minutes` about a message: the one it answers, or its own text
-                let mut origin = Origin::default();
-                if in_plenum_room && is_minutes_command(body) {
-                    match &command {
-                        Command::Take {
-                            text: Some(text), ..
-                        } => {
-                            origin.this = Some(ChatMessage {
-                                event: ev.event_id.to_string(),
-                                thread: mxbot_common::send::thread_root(&ev).to_string(),
-                                sender: ev.sender.clone(),
-                                sender_name: name.clone(),
-                                body: text.clone(),
-                                sent_at,
-                            })
-                        }
-                        Command::Overview(_) | Command::Take { .. } | Command::Undo(_) => {
-                            let on = engine.minutes.from_chat;
-                            if let Some(target) = minutes_target(&ev, &command, on) {
-                                match replied_minutes(&room, &target, &bot.user_id, &keys).await {
-                                    Ok(m) => origin.replied = m,
-                                    Err(why) => {
-                                        let content = message(&why, &[]);
-                                        let key = SendKey::fresh();
-                                        if let Err(e) = send::post(&room, &content, &key).await {
-                                            error!("Answering in {} failed: {e}", room.room_id());
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let sender = Sender {
-                    id: ev.sender.clone(),
-                    name,
-                };
-                let scope = if dispatch == Dispatch::AdminDm {
-                    Scope::AdminDm
-                } else {
-                    Scope::Room
-                };
-                for answer in engine
-                    .answer(room.room_id(), &sender, command, origin, now, scope)
-                    .await
-                {
-                    let content = message(&answer, &[]);
-                    if let Err(e) = send::post(&room, &content, &SendKey::fresh()).await {
-                        error!("Answering in {} failed: {e}", room.room_id());
+) -> InboundBuilder {
+    let rooms = Arc::new(engine.rooms());
+    bot.inbound()
+        .commands(COMMANDS)
+        .max_age(Kind::Command, COMMAND_MAX_AGE)
+        .rooms(Rooms::check_kind({
+            let (rooms, own_room, client) = (
+                Arc::clone(&rooms),
+                Arc::clone(own_room),
+                bot.client.clone(),
+            );
+            move |event: Event, kind: Kind| {
+                let (rooms, own_room, client) =
+                    (Arc::clone(&rooms), Arc::clone(&own_room), client.clone());
+                async move { takes(&rooms, &own_room, &client, &event, kind).await }
+            }
+        }))
+        .on_message({
+            let engine = Arc::clone(engine);
+            move |event: Event, said: Said| {
+                let engine = Arc::clone(&engine);
+                async move { on_said(&engine, &event, said).await }
+            }
+        })
+        .on_edit({
+            let engine = Arc::clone(engine);
+            move |event: Event, edit: Edit| {
+                let engine = Arc::clone(&engine);
+                async move { on_edit(&engine, &event, edit).await }
+            }
+        })
+        .on_command({
+            let (bot, engine, link_desk) = (bot.clone(), Arc::clone(engine), Arc::clone(link_desk));
+            move |event: Event, command: dispatch::Command| {
+                let (bot, engine, link_desk, rooms) = (
+                    bot.clone(),
+                    Arc::clone(&engine),
+                    Arc::clone(&link_desk),
+                    Arc::clone(&rooms),
+                );
+                async move { on_command(&bot, &engine, &link_desk, &rooms, &event, command.said).await }
+            }
+        })
+        // A deleted minutes message is withdrawn (docs/CHAT-MINUTES.md).
+        .on_redaction({
+            let engine = Arc::clone(engine);
+            move |event: Event, redaction: Redaction| {
+                let engine = Arc::clone(&engine);
+                async move {
+                    if let (true, Some(target)) = (engine.minutes.from_chat, redaction.target) {
+                        engine
+                            .redacted(event.room.room_id(), target.as_str(), chrono::Utc::now())
+                            .await;
                     }
                 }
             }
-        },
-    ); // A deleted minutes message is withdrawn (docs/CHAT-MINUTES.md).
-    let engine = redaction_engine;
-    client.add_event_handler(move |ev: OriginalSyncRoomRedactionEvent, room: Room| {
-        let engine = Arc::clone(&engine);
-        async move {
-            if !engine.minutes.from_chat || !engine.rooms().contains(room.room_id()) {
-                return;
-            }
-            if let Some(target) = redacted(&ev) {
-                engine
-                    .redacted(room.room_id(), &target, chrono::Utc::now())
-                    .await;
-            }
+        })
+}
+
+/// Whether the bot takes an event of `kind` from its room: minutes (messages), their edits and
+/// deletions from a plenum's room; a command there and in the bot's own room ([`OwnRoom`]);
+/// `!link` anywhere (a direct chat from an account the directory knows takes only that, and
+/// elsewhere it says where to ask). What the admin console passed from an admin's direct chat
+/// counts anyway (the pipeline).
+async fn takes(
+    rooms: &HashSet<OwnedRoomId>,
+    own_room: &OwnRoom,
+    client: &Client,
+    event: &Event,
+    kind: Kind,
+) -> bool {
+    let room = event.room.room_id();
+    match kind {
+        Kind::Message | Kind::Command | Kind::Edit | Kind::Redaction if rooms.contains(room) => {
+            true
         }
-    });
+        Kind::Command => {
+            is_link(event) || takes_commands(room, own_room.id(client).await.as_deref())
+        }
+        _ => false,
+    }
+}
+
+/// Whether a command is `!link` (by the table, as the pipeline read it).
+fn is_link(event: &Event) -> bool {
+    event
+        .message_event()
+        .is_some_and(|m| matches!(COMMANDS.parse(m.content.body()), Parsed::Run(c) if c.is("link")))
+}
+
+/// Whether minutes from `sender` count: minutes from the chat are on, and it is no `[members]
+/// keep` account.
+fn minutes_from(engine: &PlenumEngine, sender: &UserId) -> bool {
+    engine.minutes.from_chat && !engine.keep.contains(sender)
+}
+
+/// When `event` was sent, by the server's clock (now if it cannot say).
+fn sent_at(event: &Event, now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    event
+        .sent_at
+        .to_system_time()
+        .map_or(now, chrono::DateTime::<chrono::Utc>::from)
+}
+
+/// The thread a message is in: its root, or the message itself.
+fn thread_of(event: &Event, said: &Said) -> String {
+    said.thread_root().unwrap_or(&event.event_id).to_string()
+}
+
+/// A message in a plenum's room that is no command: taken when it is minutes. Not what the
+/// console passed from an admin's chat (commands only there), no text but `m.text`, no `!…`
+/// the bot does not know.
+async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
+    if event.console || !said.is_text() || said.body.trim_start().starts_with('!') {
+        return;
+    }
+    if !minutes_from(engine, &event.sender) || !minutes::is_minutes(&said.body) {
+        return;
+    }
+    let now = chrono::Utc::now();
+    let m = ChatMessage {
+        event: event.event_id.to_string(),
+        thread: thread_of(event, &said),
+        sender: event.sender.clone(),
+        sender_name: name_of(&event.room, &event.sender).await,
+        body: said.body,
+        sent_at: sent_at(event, now),
+    };
+    engine.message(event.room.room_id(), m, now).await;
+}
+
+/// An edit in a plenum's room (its new text, from `m.new_content`): taken minutes follow it,
+/// and one that makes a message minutes takes it.
+async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) {
+    if event.console || !matches!(edit.new_content.msgtype, MessageType::Text(_)) {
+        return;
+    }
+    if !minutes_from(engine, &event.sender) {
+        return;
+    }
+    let room = &event.room;
+    let now = chrono::Utc::now();
+    let name = name_of(room, &event.sender).await;
+    // an edit that makes minutes of a message: answered in that message's own thread
+    // (unreadable: its own)
+    let thread = if minutes::is_minutes(&edit.body) {
+        room_message(room, &edit.target)
+            .await
+            .map(|o| mxbot_common::send::thread_root(&o).to_string())
+    } else {
+        None
+    };
+    engine
+        .edited_in_thread(
+            room.room_id(),
+            edit.target.as_str(),
+            thread.as_deref(),
+            &event.sender,
+            &name,
+            &edit.body,
+            sent_at(event, now),
+            now,
+        )
+        .await;
+}
+
+/// A command of the bot's (`said`: the message, its text without a reply's fallback), from a
+/// room [`takes`] lets through or from an admin's direct chat ([`Event::console`]).
+async fn on_command(
+    bot: &Bot,
+    engine: &PlenumEngine,
+    link_desk: &LinkDesk,
+    rooms: &HashSet<OwnedRoomId>,
+    event: &Event,
+    said: Said,
+) {
+    let room = &event.room;
+    let now = chrono::Utc::now();
+    let sent_at = sent_at(event, now);
+    let in_plenum_room = rooms.contains(room.room_id());
+    let body = said.body.as_str();
+    // `!link` from an account on another server, in a direct chat (anywhere else it only says
+    // where). The code is in the answer only, never in the log.
+    let direct = !in_plenum_room && room.active_members_count() == 2;
+    if let Some(answer) = link_desk.answer(&event.sender, body, direct, SystemTime::now()) {
+        info!(user = %event.sender, room = %room.room_id(), direct, "!link answered");
+        let answer = message(&answer, &[]);
+        if let Err(e) = send::post(room, &answer, &SendKey::fresh()).await {
+            error!("Answering in {} failed: {e}", room.room_id());
+        }
+        return;
+    }
+    let keys: Vec<&str> = engine
+        .plenums
+        .iter()
+        .filter(|p| !in_plenum_room || p.room == room.room_id())
+        .map(|p| p.key.as_str())
+        .collect();
+    // `!top` as the answer to a message: that message is the topic, by its author.
+    let replied = if in_plenum_room {
+        replied_topic(room, &said, body, &keys).await
+    } else {
+        None
+    };
+    let (body, author) = match &replied {
+        Some((command, author)) => (command.as_str(), Some(author.clone())),
+        None => (body, None),
+    };
+    let Some(command) = commands::parse_for(body, &keys) else {
+        return;
+    };
+    let name = match author {
+        Some(a) => a,
+        None => name_of(room, &event.sender).await,
+    };
+    // `!minutes` about a message: the one it answers, or its own text
+    let mut origin = Origin::default();
+    if in_plenum_room && is_minutes_command(body) {
+        match &command {
+            Command::Take {
+                text: Some(text), ..
+            } => {
+                origin.this = Some(ChatMessage {
+                    event: event.event_id.to_string(),
+                    thread: thread_of(event, &said),
+                    sender: event.sender.clone(),
+                    sender_name: name.clone(),
+                    body: text.clone(),
+                    sent_at,
+                })
+            }
+            Command::Overview(_) | Command::Take { .. } | Command::Undo(_) => {
+                let on = engine.minutes.from_chat;
+                if let Some(target) = minutes_target(&said, &command, on) {
+                    match replied_minutes(room, &target, &bot.user_id, &keys).await {
+                        Ok(m) => origin.replied = m,
+                        Err(why) => {
+                            let content = message(&why, &[]);
+                            let key = SendKey::fresh();
+                            if let Err(e) = send::post(room, &content, &key).await {
+                                error!("Answering in {} failed: {e}", room.room_id());
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let sender = Sender {
+        id: event.sender.clone(),
+        name,
+    };
+    let scope = if event.console {
+        Scope::AdminDm
+    } else {
+        Scope::Room
+    };
+    for answer in engine
+        .answer(room.room_id(), &sender, command, origin, now, scope)
+        .await
+    {
+        let content = message(&answer, &[]);
+        if let Err(e) = send::post(room, &content, &SendKey::fresh()).await {
+            error!("Answering in {} failed: {e}", room.room_id());
+        }
+    }
 }
 
 /// The bot's own room, known by its room ID: the alias `#<bot localpart>:<bot server>` (`make
@@ -1365,12 +1420,12 @@ impl OwnRoom {
     }
 }
 
-/// Whether a message in `room`, which is no plenum's room, may be a command (`!plenum`, …):
-/// in an admin's direct chat, and in the bot's own room, `own` (its ID, [`OwnRoom`]; `None`
-/// while unknown). Anywhere else, a direct chat of an account the directory knows or one a
-/// link request names, only `!link` is answered (before this is asked).
-fn takes_commands(room: &RoomId, admin_dm: bool, own: Option<&RoomId>) -> bool {
-    admin_dm || own == Some(room)
+/// Whether a command in `room`, which is no plenum's room, is taken (`!plenum`, …): in the
+/// bot's own room, `own` (its ID, [`OwnRoom`]; `None` while unknown). Anywhere else, a direct
+/// chat of an account the directory knows or one a link request names, only `!link` is
+/// answered; an admin's direct chat takes them through the admin console ([`takes`]).
+fn takes_commands(room: &RoomId, own: Option<&RoomId>) -> bool {
+    own == Some(room)
 }
 
 #[cfg(test)]
@@ -1386,6 +1441,18 @@ mod tests {
             "content": content,
         }))
         .unwrap()
+    }
+
+    /// The message as the pipeline hands it on.
+    fn said(ev: &OriginalSyncRoomMessageEvent) -> Said {
+        Said {
+            content: ev.content.clone(),
+            body: mxbot_common::format::strip_reply_fallback(ev.content.body()).to_owned(),
+        }
+    }
+
+    fn replied_to(ev: &OriginalSyncRoomMessageEvent) -> Option<OwnedEventId> {
+        said(ev).replied_to().cloned()
     }
 
     #[test]
@@ -1462,16 +1529,6 @@ mod tests {
         );
         assert_eq!(incoming(&ev), None);
 
-        // a redaction, in the event (older rooms) or in its content (v11)
-        for ev in [
-            serde_json::json!({"type": "m.room.redaction", "event_id": "$r", "sender": "@anna:example.org",
-                               "origin_server_ts": 1, "redacts": "$minutes", "content": {}}),
-            serde_json::json!({"type": "m.room.redaction", "event_id": "$r", "sender": "@anna:example.org",
-                               "origin_server_ts": 1, "content": {"redacts": "$minutes"}}),
-        ] {
-            let ev: OriginalSyncRoomRedactionEvent = serde_json::from_value(ev).unwrap();
-            assert_eq!(redacted(&ev).as_deref(), Some("$minutes"));
-        }
         assert!(is_minutes_command("!Minutes 15.11."));
         assert!(!is_minutes_command("!plenum"));
     }
@@ -1488,7 +1545,7 @@ mod tests {
         };
         let target = |body: &str| {
             let command = commands::parse_for(body, &[]).unwrap();
-            minutes_target(&in_thread(body), &command, true).map(|id| id.to_string())
+            minutes_target(&said(&in_thread(body)), &command, true).map(|id| id.to_string())
         };
         assert_eq!(target("!minutes undo").as_deref(), Some("$minutes"));
         assert_eq!(target("!minutes 15.11.").as_deref(), Some("$minutes"));
@@ -1501,10 +1558,13 @@ mod tests {
             "m.relates_to": {"m.in_reply_to": {"event_id": "$other"}},
         }));
         let undo = commands::parse_for("!minutes undo", &[]).unwrap();
-        assert_eq!(minutes_target(&ev, &undo, true).unwrap().as_str(), "$other");
+        assert_eq!(
+            minutes_target(&said(&ev), &undo, true).unwrap().as_str(),
+            "$other"
+        );
         // outside a thread and no answer: none
         let ev = message_event(serde_json::json!({"msgtype": "m.text", "body": "!minutes undo"}));
-        assert_eq!(minutes_target(&ev, &undo, true), None);
+        assert_eq!(minutes_target(&said(&ev), &undo, true), None);
         // switched off: `!minutes` as an answer is the overview, whatever it answers
         let ev = message_event(serde_json::json!({
             "msgtype": "m.text",
@@ -1512,8 +1572,11 @@ mod tests {
             "m.relates_to": {"m.in_reply_to": {"event_id": "$other"}},
         }));
         let bare = commands::parse_for("!minutes", &[]).unwrap();
-        assert_eq!(minutes_target(&ev, &bare, false), None);
-        assert_eq!(minutes_target(&ev, &bare, true).unwrap().as_str(), "$other");
+        assert_eq!(minutes_target(&said(&ev), &bare, false), None);
+        assert_eq!(
+            minutes_target(&said(&ev), &bare, true).unwrap().as_str(),
+            "$other"
+        );
     }
 
     #[test]
@@ -1560,12 +1623,10 @@ mod tests {
         let own = <&RoomId>::try_from("!own:house.org").unwrap();
         // a direct chat a stranger made, whatever alias it gives itself: not the own room
         let forged = <&RoomId>::try_from("!forged:evil.example").unwrap();
-        assert!(takes_commands(own, false, Some(own)));
-        assert!(!takes_commands(forged, false, Some(own)));
+        assert!(takes_commands(own, Some(own)));
+        assert!(!takes_commands(forged, Some(own)));
         // while the own room is unknown, no room is it
-        assert!(!takes_commands(own, false, None));
-        // an admin's direct chat always
-        assert!(takes_commands(forged, true, None));
+        assert!(!takes_commands(own, None));
         // the alias the ID is asked for: the bot's localpart on the bot's server
         let me = <&UserId>::try_from("@plenum-bot:house.org").unwrap();
         assert_eq!(OwnRoom::of(me).alias.as_str(), "#plenum-bot:house.org");
@@ -1579,15 +1640,12 @@ mod tests {
         let own = <&RoomId>::try_from("!own:house.org").unwrap();
         let now = SystemTime::now();
         // `!link` is answered there (with the code)
-        let answer = desk.answer(stranger, "!link anna", true, now, now).unwrap();
+        let answer = desk.answer(stranger, "!link anna", true, now).unwrap();
         assert!(answer.contains("anna"), "{answer}");
         // anything else is no `!link`, and the room takes no commands: `!plenum` goes unanswered
         for body in ["!plenum", "!members", "!top x", "!plenum help"] {
-            assert!(
-                desk.answer(stranger, body, true, now, now).is_none(),
-                "{body}"
-            );
-            assert!(!takes_commands(dm, false, Some(own)), "{body}");
+            assert!(desk.answer(stranger, body, true, now).is_none(), "{body}");
+            assert!(!takes_commands(dm, Some(own)), "{body}");
         }
     }
 

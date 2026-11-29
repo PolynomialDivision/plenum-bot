@@ -13,7 +13,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId,
         UserId,
     },
-    testing::{events, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
+    testing::{deliver, events, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
     Bot,
 };
 use serde_json::{json, Value};
@@ -51,6 +51,7 @@ pub(crate) struct Bench {
     pub server: Homeserver,
     pub bot: Bot,
     pub engine: Arc<PlenumEngine>,
+    pub inbound: mxbot_common::dispatch::Inbound,
     /// How many of the server's sends the test has looked at.
     looked: Mutex<usize>,
     _dir: tempfile::TempDir,
@@ -265,11 +266,15 @@ pub(crate) async fn plenum_bot() -> Bench {
         None,
     ));
     let own_room = Arc::new(OwnRoom::of(&bot.user_id));
-    crate::install_handler(&bot, &engine, &link_desk, &own_room);
+    let inbound = crate::inbound(&bot, &engine, &link_desk, &own_room)
+        .start()
+        .await
+        .unwrap();
     Bench {
         server,
         bot,
         engine,
+        inbound,
         looked: Mutex::new(0),
         _dir: dir,
     }
@@ -278,14 +283,14 @@ pub(crate) async fn plenum_bot() -> Bench {
 impl Bench {
     /// `events` in `room`, one sync, handled.
     pub async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent since the last look, one line each: `<room> <what>`.
@@ -757,4 +762,13 @@ async fn minutes_and_topics_from_commands_and_their_answers() {
     let sent = bench.sends().await;
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent.iter().all(|s| s.starts_with("house say ")), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_command_the_server_sends_twice_is_answered_once() {
+    let bench = plenum_bot().await;
+    let help = text("$help", ALICE, "!plenum help");
+    bench.deliver(HOUSE, vec![help.clone()]).await;
+    bench.deliver(HOUSE, vec![help]).await;
+    assert_eq!(bench.sends().await, [format!("house say {}", help_line())]);
 }
