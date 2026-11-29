@@ -18,6 +18,8 @@ mod commands;
 mod config;
 mod engine;
 mod former;
+#[cfg(test)]
+mod inbound_tests;
 mod link_delivery;
 mod linking;
 mod minutes;

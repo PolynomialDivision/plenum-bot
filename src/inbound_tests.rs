@@ -1,0 +1,760 @@
+//! What reaches the bot from Matrix and what it does, against the mock homeserver: two
+//! plenums' rooms (the kitchen's encrypted), another room, the bot's own room (by its alias),
+//! a direct chat from an account on another server and an admin's direct chat.
+//!
+//! The wiki does not answer (nothing listens on its address): minutes are taken and marked
+//! 📥, their copy waits for the next tick. What the tests read is the bot's state and what it
+//! sent.
+
+use std::{sync::Arc, sync::Mutex, time::Duration};
+
+use mxbot_common::{
+    matrix_sdk::ruma::{
+        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId,
+        UserId,
+    },
+    testing::{events, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
+    Bot,
+};
+use serde_json::{json, Value};
+
+use crate::{
+    config::{Access, Messages, Plenum, Publication},
+    engine::Engine,
+    linking::LinkDesk,
+    outline::Outline,
+    state::{State, Withdrawn},
+    MatrixChat, OwnRoom, PlenumEngine,
+};
+
+const HOUSE: &str = "!house:example.org";
+/// The kitchen's room: encrypted, as the bot's store knows from the sync.
+const KITCHEN: &str = "!kitchen:example.org";
+/// A room the bot is in that is no plenum's.
+const OTHER: &str = "!other:example.org";
+/// The bot's own room: `#bot:example.org` points at it.
+const OWN: &str = "!own:example.org";
+/// A direct chat from an account on another server (two members).
+const STRANGER_DM: &str = "!stranger-dm:elsewhere.org";
+const ADMIN_DM: &str = "!admin-dm:example.org";
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+const BEN: &str = "@ben:example.org";
+const BOB: &str = "@bob:example.org";
+/// A `[members] keep` account: never taken as minutes by itself.
+const KEEPER: &str = "@keeper:example.org";
+const STRANGER: &str = "@anna:elsewhere.org";
+
+const MINUTES: &str = "Protokoll\nAnwesend: Alice, Ben\nBeschluss: gelbe Tonnen\nTermin: Samstag";
+
+pub(crate) struct Bench {
+    pub server: Homeserver,
+    pub bot: Bot,
+    pub engine: Arc<PlenumEngine>,
+    /// How many of the server's sends the test has looked at.
+    looked: Mutex<usize>,
+    _dir: tempfile::TempDir,
+}
+
+pub(crate) fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+pub(crate) fn user(id: &str) -> &UserId {
+    <&UserId>::try_from(id).unwrap()
+}
+
+pub(crate) fn eid(id: &str) -> OwnedEventId {
+    OwnedEventId::try_from(id).unwrap()
+}
+
+/// Sent this many minutes ago (milliseconds since the epoch).
+pub(crate) fn minutes_ago(minutes: u64) -> u64 {
+    u64::from(MilliSecondsSinceUnixEpoch::now().0) - minutes * 60_000
+}
+
+/// An event from its JSON (`origin_server_ts` now unless it says).
+pub(crate) fn raw(mut event: Value) -> Raw<AnySyncTimelineEvent> {
+    if event.get("origin_server_ts").is_none() {
+        event["origin_server_ts"] = json!(minutes_ago(0));
+    }
+    Raw::from_json(serde_json::value::to_raw_value(&event).unwrap())
+}
+
+fn message(id: &str, sender: &str, content: Value) -> Value {
+    json!({"type": "m.room.message", "event_id": id, "sender": sender, "content": content})
+}
+
+/// A text message.
+pub(crate) fn text(id: &str, sender: &str, body: &str) -> Raw<AnySyncTimelineEvent> {
+    raw(message(
+        id,
+        sender,
+        json!({"msgtype": "m.text", "body": body}),
+    ))
+}
+
+/// A text message sent `minutes` ago.
+pub(crate) fn old_text(
+    id: &str,
+    sender: &str,
+    body: &str,
+    minutes: u64,
+) -> Raw<AnySyncTimelineEvent> {
+    let mut event = message(id, sender, json!({"msgtype": "m.text", "body": body}));
+    event["origin_server_ts"] = json!(minutes_ago(minutes));
+    raw(event)
+}
+
+pub(crate) fn notice(id: &str, sender: &str, body: &str) -> Raw<AnySyncTimelineEvent> {
+    raw(message(
+        id,
+        sender,
+        json!({"msgtype": "m.notice", "body": body}),
+    ))
+}
+
+/// `body` as a reply to `target` (with the quoted fallback clients put in front).
+pub(crate) fn reply(id: &str, sender: &str, body: &str, target: &str) -> Raw<AnySyncTimelineEvent> {
+    raw(message(
+        id,
+        sender,
+        json!({"msgtype": "m.text", "body": format!("> <@someone:example.org> …\n\n{body}"),
+               "m.relates_to": {"m.in_reply_to": {"event_id": target}}}),
+    ))
+}
+
+/// An edit of `target` to `body`.
+pub(crate) fn edit(id: &str, sender: &str, target: &str, body: &str) -> Raw<AnySyncTimelineEvent> {
+    raw(message(
+        id,
+        sender,
+        json!({"msgtype": "m.text", "body": format!("* {body}"),
+               "m.new_content": {"msgtype": "m.text", "body": body},
+               "m.relates_to": {"rel_type": "m.replace", "event_id": target}}),
+    ))
+}
+
+/// A redaction of `target`, named in its content (room version 11) or, `old`, in the event.
+pub(crate) fn redaction(
+    id: &str,
+    sender: &str,
+    target: &str,
+    old: bool,
+) -> Raw<AnySyncTimelineEvent> {
+    if old {
+        raw(
+            json!({"type": "m.room.redaction", "event_id": id, "sender": sender,
+                   "redacts": target, "content": {}}),
+        )
+    } else {
+        raw(
+            json!({"type": "m.room.redaction", "event_id": id, "sender": sender,
+                   "content": {"redacts": target}}),
+        )
+    }
+}
+
+pub(crate) fn reaction(
+    id: &str,
+    sender: &str,
+    target: &str,
+    key: &str,
+) -> Raw<AnySyncTimelineEvent> {
+    raw(
+        json!({"type": "m.reaction", "event_id": id, "sender": sender,
+               "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target,
+                                            "key": key}}}),
+    )
+}
+
+fn plenum(key: &str, name: &str, room: &str) -> Plenum {
+    Plenum {
+        key: key.into(),
+        name: name.into(),
+        room: room.try_into().unwrap(),
+        collection: "Plena".into(),
+        calendar: format!("plenum-{key}"),
+        prepare_days: 3,
+        remind_minutes: 30,
+        duration_minutes: 120,
+        close_after_hours: 12,
+        organizers: Default::default(),
+        group: None,
+        require_group: None,
+        access: Access::House,
+        publication: Publication::Full,
+        messages: Messages::All,
+        room_settings: true,
+        page_after_days: None,
+    }
+}
+
+const SECURITY: &str = r#"
+admin_users = ["@admin:example.org"]
+allowed_rooms = "all"
+[admin_dm]
+require_encryption = false
+"#;
+
+/// The bot in the house's and the kitchen's rooms (minutes from the chat on, the kitchen's
+/// room encrypted), another room, its own room, a stranger's direct chat and an admin's
+/// direct chat, receiving as `main` does.
+pub(crate) async fn plenum_bot() -> Bench {
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let security = mxbot_common::testing::security(SECURITY);
+    let bot = server.start_bot(dir.path(), &security).await.unwrap();
+    for joined in [HOUSE, KITCHEN, OTHER, OWN] {
+        server.join(&bot, room(joined)).await;
+    }
+    // the stranger's chat first: the admin's sets `m.direct` to the admin's alone
+    server
+        .admin_dm(&bot, room(STRANGER_DM), user(STRANGER))
+        .await;
+    server.admin_dm(&bot, room(ADMIN_DM), user(ADMIN)).await;
+    sync_timeline(
+        server.server(),
+        &bot.client,
+        room(KITCHEN),
+        vec![events(room(KITCHEN), user(BOT_USER))
+            .room_encryption()
+            .event_id(eid("$encryption"))
+            .into_raw_sync()],
+    )
+    .await;
+    server.accept_sends().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/directory/room/"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"room_id": OWN, "servers": ["example.org"]})),
+        )
+        .mount(server.server().server())
+        .await;
+
+    let outline = Outline::new(
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "test-key",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mut engine = Engine::new(
+        vec![
+            plenum("house", "House plenum", HOUSE),
+            plenum("kitchen", "Kitchen plenum", KITCHEN),
+        ],
+        "Europe/Berlin".parse().unwrap(),
+        outline,
+        MatrixChat {
+            client: bot.client.clone(),
+            admins: bot.admin.admin_list().clone(),
+        },
+        Default::default(),
+        bot.admin.admin_list().clone(),
+        State::default(),
+        dir.path().join("state.json"),
+    );
+    engine.minutes.from_chat = true;
+    engine.keep = [user(KEEPER).to_owned()].into();
+    let engine = Arc::new(engine);
+    let link_desk = Arc::new(LinkDesk::new(
+        Some(b"test-key".to_vec()),
+        "example.org",
+        None,
+    ));
+    let own_room = Arc::new(OwnRoom::of(&bot.user_id));
+    crate::install_handler(&bot, &engine, &link_desk, &own_room);
+    Bench {
+        server,
+        bot,
+        engine,
+        looked: Mutex::new(0),
+        _dir: dir,
+    }
+}
+
+impl Bench {
+    /// `events` in `room`, one sync, handled.
+    pub async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        sync_timeline(
+            self.server.server(),
+            &self.bot.client,
+            room(room_id),
+            events,
+        )
+        .await;
+        self.server.settle().await;
+    }
+
+    /// What the bot sent since the last look, one line each: `<room> <what>`.
+    pub async fn sends(&self) -> Vec<String> {
+        let all = self.server.sent().await;
+        let mut looked = self.looked.lock().unwrap();
+        let new = all[*looked..].iter().map(describe).collect();
+        *looked = all.len();
+        new
+    }
+
+    /// The minutes taken for plenum `key`: `<event> <sender>: <text>`, `(deleted)` or
+    /// `(undone)` at the end when withdrawn; in the order taken.
+    pub async fn minutes(&self, key: &str) -> Vec<String> {
+        let st = self.engine.state.lock().await;
+        let Some(pm) = st.minutes.plenums.get(key) else {
+            return Vec::new();
+        };
+        let mut all: Vec<_> = pm
+            .filings
+            .values()
+            .flat_map(|f| f.messages.iter())
+            .collect();
+        all.sort_by_key(|t| t.posted_at);
+        all.iter()
+            .map(|t| {
+                let by = match &t.taken_by {
+                    Some(by) => format!(" (taken by {by})"),
+                    None => String::new(),
+                };
+                let withdrawn = match t.withdrawn {
+                    Some(Withdrawn::Deleted) => " (deleted)",
+                    Some(Withdrawn::Undone) => " (undone)",
+                    Some(_) => " (withdrawn)",
+                    None => "",
+                };
+                format!(
+                    "{} {}{by}: {}{withdrawn}",
+                    t.event,
+                    t.sender,
+                    t.text.replace('\n', " / ")
+                )
+            })
+            .collect()
+    }
+
+    /// The topics waiting for the next protocol of plenum `key`: `<text> (<by>)`.
+    pub async fn pending_tops(&self, key: &str) -> Vec<String> {
+        let st = self.engine.state.lock().await;
+        st.plenums
+            .get(key)
+            .map(|ps| {
+                (ps.pending_tops.iter())
+                    .map(|t| format!("{} ({})", t.text, t.by))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The server has `event` (its JSON) in `room_id`: what `GET …/event/<id>` answers.
+    pub async fn holds(&self, room_id: &str, event: Value) {
+        let id = event["event_id"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches('$')
+            .to_owned();
+        let mut event = event;
+        event["room_id"] = json!(room_id);
+        if event.get("origin_server_ts").is_none() {
+            event["origin_server_ts"] = json!(minutes_ago(0));
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(format!(
+                r"/event/(%24|\$){id}[^/]*$"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(event))
+            .mount(self.server.server().server())
+            .await;
+    }
+}
+
+fn label(room_id: &RoomId) -> &'static str {
+    match room_id.as_str() {
+        HOUSE => "house",
+        KITCHEN => "kitchen",
+        OTHER => "other",
+        OWN => "own",
+        STRANGER_DM => "stranger-dm",
+        ADMIN_DM => "admin-dm",
+        _ => "elsewhere",
+    }
+}
+
+fn describe(sent: &Sent) -> String {
+    let room = label(&sent.room);
+    match sent.event_type.as_str() {
+        "m.reaction" => format!(
+            "{room} react {} on {}",
+            sent.key().unwrap_or_default(),
+            sent.relates_to().unwrap_or_default()
+        ),
+        "m.room.redaction" => format!("{room} redact {}", sent.redacts().unwrap_or_default()),
+        "m.room.message" => match sent.in_reply_to() {
+            Some(to) => format!("{room} reply to {to}: {}", sent.first_line()),
+            None => format!("{room} say {}", sent.first_line()),
+        },
+        other => format!("{room} {other}"),
+    }
+}
+
+/// The first line of `!plenum help`.
+fn help_line() -> String {
+    crate::engine::help().lines().next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn what_is_taken_as_minutes_followed_and_withdrawn_and_what_not() {
+    let bench = plenum_bot().await;
+    let minutes = text("$minutes", ALICE, MINUTES);
+    bench.deliver(HOUSE, vec![minutes.clone()]).await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [format!(
+            "$minutes {ALICE}: {}",
+            MINUTES.replace('\n', " / ")
+        )]
+    );
+    assert_eq!(bench.sends().await, ["house react 📥 on $minutes"]);
+
+    // nothing for: the same event again, the bot's own minutes, a notice, a keep account's,
+    // minutes in a room that is no plenum's, a reaction on the minutes
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                minutes,
+                text("$own", BOT_USER, &MINUTES.replace("gelbe", "rote")),
+                notice("$notice", ALICE, &MINUTES.replace("gelbe", "grüne")),
+                text("$keeper", KEEPER, &MINUTES.replace("gelbe", "blaue")),
+                reaction("$tap", BEN, "$minutes", "👍"),
+            ],
+        )
+        .await;
+    bench
+        .deliver(
+            OTHER,
+            vec![text("$elsewhere", ALICE, &MINUTES.replace("gelbe", "lila"))],
+        )
+        .await;
+    assert_eq!(bench.minutes("house").await.len(), 1);
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+
+    // minutes whatever their age (the bot was away); in clear text in the kitchen's
+    // encrypted room too (plenum asks for no encryption)
+    let two_days = MINUTES.replace("gelbe", "graue");
+    bench
+        .deliver(
+            HOUSE,
+            vec![old_text("$two-days", BEN, &two_days, 2 * 24 * 60)],
+        )
+        .await;
+    let kitchen = MINUTES.replace("gelbe", "Spülmaschine");
+    bench
+        .deliver(
+            KITCHEN,
+            vec![
+                text("$kitchen", ALICE, &kitchen),
+                reaction("$kitchen-tap", BEN, "$kitchen", "👍"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [
+            format!("$two-days {BEN}: {}", two_days.replace('\n', " / ")),
+            format!("$minutes {ALICE}: {}", MINUTES.replace('\n', " / ")),
+        ]
+    );
+    assert_eq!(
+        bench.minutes("kitchen").await,
+        [format!(
+            "$kitchen {ALICE}: {}",
+            kitchen.replace('\n', " / ")
+        )]
+    );
+    assert_eq!(
+        bench.sends().await,
+        [
+            "house react 📥 on $two-days",
+            "kitchen react 📥 on $kitchen"
+        ]
+    );
+
+    // an edit by its sender: the minutes follow it (its new text, not the "* " fallback); by
+    // someone else: left alone; an edit that makes a message minutes: taken under its ID
+    let edited = MINUTES.replace("gelbe", "blaue");
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$draft",
+                              "sender": BEN, "content": {"msgtype": "m.text", "body": "Notizen"}}),
+        )
+        .await;
+    let draft_now = MINUTES.replace("gelbe", "braune");
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                edit("$edit", ALICE, "$minutes", &edited),
+                edit(
+                    "$bens-edit",
+                    BEN,
+                    "$minutes",
+                    "Protokoll\nganz anders\nx\ny",
+                ),
+                text("$draft", BEN, "Notizen"),
+                edit("$draft-edit", BEN, "$draft", &draft_now),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [
+            format!("$two-days {BEN}: {}", two_days.replace('\n', " / ")),
+            format!("$minutes {ALICE}: {}", edited.replace('\n', " / ")),
+            format!("$draft {BEN}: {}", draft_now.replace('\n', " / ")),
+        ]
+    );
+    assert_eq!(bench.sends().await, ["house react 📥 on $draft"]);
+
+    // deleted in the room, either shape of redaction: withdrawn; a redaction in a room that
+    // is no plenum's, of the same ID: nothing
+    bench
+        .deliver(
+            OTHER,
+            vec![redaction("$elsewhere-gone", ALICE, "$two-days", false)],
+        )
+        .await;
+    assert!(!bench.minutes("house").await[0].ends_with("(deleted)"));
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                redaction("$gone", ALICE, "$minutes", false),
+                redaction("$gone-old", BEN, "$two-days", true),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [
+            format!(
+                "$two-days {BEN}: {} (deleted)",
+                two_days.replace('\n', " / ")
+            ),
+            format!(
+                "$minutes {ALICE}: {} (deleted)",
+                edited.replace('\n', " / ")
+            ),
+            format!("$draft {BEN}: {}", draft_now.replace('\n', " / ")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn which_commands_are_answered_where() {
+    let bench = plenum_bot().await;
+    let help = help_line();
+    // a plenum's room, the bot's own room, the admin's direct chat
+    bench
+        .deliver(HOUSE, vec![text("$help", ALICE, "!plenum help")])
+        .await;
+    bench
+        .deliver(OWN, vec![text("$own-help", ALICE, "!Plenum help")])
+        .await;
+    bench
+        .deliver(ADMIN_DM, vec![text("$admin-help", ADMIN, "!plenum help")])
+        .await;
+    assert_eq!(
+        bench.sends().await,
+        [
+            format!("house say {help}"),
+            format!("own say {help}"),
+            format!("admin-dm say {help}"),
+        ]
+    );
+
+    // nothing for: another room, the stranger's chat, someone else in the admin's chat, a
+    // command 20 minutes old, the bot's own, an edit to a command, a notice, a command in a
+    // reply's fallback only
+    bench
+        .deliver(OTHER, vec![text("$other", ALICE, "!plenum help")])
+        .await;
+    bench
+        .deliver(
+            STRANGER_DM,
+            vec![text("$stranger", STRANGER, "!plenum help")],
+        )
+        .await;
+    bench
+        .deliver(ADMIN_DM, vec![text("$bob", BOB, "!plenum help")])
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                old_text("$stale", ALICE, "!plenum help", 20),
+                text("$bots", BOT_USER, "!plenum help"),
+                edit("$help-edit", ALICE, "$help", "!plenum help"),
+                notice("$notice", ALICE, "!plenum help"),
+                reply("$quoting", ALICE, "danke", "$help"),
+            ],
+        )
+        .await;
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+
+    // `!link` anywhere: with the code in a direct chat from another server, else where to ask;
+    // not when it is 20 minutes old
+    bench
+        .deliver(STRANGER_DM, vec![text("$link", STRANGER, "!link anna")])
+        .await;
+    bench
+        .deliver(HOUSE, vec![text("$house-link", ALICE, "!link alice")])
+        .await;
+    bench
+        .deliver(OTHER, vec![text("$other-link", BOB, "!LINK bob")])
+        .await;
+    bench
+        .deliver(
+            STRANGER_DM,
+            vec![old_text("$old-link", STRANGER, "!link anna", 20)],
+        )
+        .await;
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].starts_with("stranger-dm say 🔗"), "{sent:?}");
+    assert!(
+        sent[1].starts_with("house say 🔒 `!link` bitte nur"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[2].starts_with("other say 🔒 `!link` bitte nur"),
+        "{sent:?}"
+    );
+
+    // the console answers its own commands; one of the bot's from the admin in a plenum's
+    // room is answered there as anyone's
+    bench
+        .deliver(ADMIN_DM, vec![text("$status", ADMIN, "!admin status")])
+        .await;
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("admin-dm say "), "{sent:?}");
+    assert!(!sent[0].contains(&help), "{sent:?}");
+    bench
+        .deliver(HOUSE, vec![text("$members", ADMIN, "!members")])
+        .await;
+    assert_eq!(
+        bench.sends().await,
+        ["house say ⛔ `!members` works in an admin's direct chat with me only."]
+    );
+}
+
+#[tokio::test]
+async fn minutes_and_topics_from_commands_and_their_answers() {
+    let bench = plenum_bot().await;
+    // `!minutes` as the answer to a message: that message is minutes, taken by who answered
+    let notes =
+        "Notizen vom Treffen\nBeschluss: Kellerputz am Samstag\nAnwesend: alle\nEnde 21 Uhr";
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$notes", "sender": ALICE,
+                             "content": {"msgtype": "m.text", "body": notes}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$notes", ALICE, notes),
+                reply("$take", BEN, "!minutes", "$notes"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [format!(
+            "$notes {ALICE} (taken by {BEN}): {}",
+            notes.replace('\n', " / ")
+        )]
+    );
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "house react 📥 on $notes", "{sent:?}");
+    assert!(sent[1].starts_with("house say 📥"), "{sent:?}");
+
+    // `!minutes` with the minutes in it; one 20 minutes old is no command, and no minutes
+    let own = "Protokoll vom Küchentreffen\nBeschluss: neue Schwämme\nAnwesend: Ben\nEnde";
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$with-text", BEN, &format!("!minutes\n{own}")),
+                old_text("$stale", BEN, &format!("!minutes\n{own} (alt)"), 20),
+            ],
+        )
+        .await;
+    let minutes = bench.minutes("house").await;
+    assert_eq!(minutes.len(), 2, "{minutes:?}");
+    assert!(
+        minutes[1].starts_with(&format!("$with-text {BEN}")),
+        "{minutes:?}"
+    );
+
+    assert_eq!(
+        bench.sends().await,
+        [
+            "house react 📥 on $with-text",
+            "house say 📥 Noted. The wiki does not answer just now: the minutes are filed as soon as it does.",
+        ]
+    );
+
+    // `!minutes undo` as the answer to them: withdrawn
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$with-text", "sender": BEN,
+                             "content": {"msgtype": "m.text", "body": format!("!minutes\n{own}")}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![reply("$undo", BEN, "!minutes undo", "$with-text")],
+        )
+        .await;
+    let minutes = bench.minutes("house").await;
+    assert!(minutes[1].ends_with("(undone)"), "{minutes:?}");
+    // (its 📥 goes with the next filing, once the wiki answers)
+    assert_eq!(
+        bench.sends().await,
+        ["house say ↩\u{fe0f} Withdrawn: that message is no longer filed as minutes."]
+    );
+
+    // `!top` as the answer to a message: that message is the topic, by its author
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$idea", "sender": ALICE,
+                             "content": {"msgtype": "m.text", "body": "Fahrradkeller aufräumen"}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$idea", ALICE, "Fahrradkeller aufräumen"),
+                reply("$top", BEN, "!top", "$idea"),
+                text("$own-top", BEN, "!top Mülltonnen"),
+                old_text("$stale-top", BEN, "!top Zu spät", 20),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.pending_tops("house").await,
+        ["Fahrradkeller aufräumen (alice)", "Mülltonnen (ben)"]
+    );
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|s| s.starts_with("house say ")), "{sent:?}");
+}
