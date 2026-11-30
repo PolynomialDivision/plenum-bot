@@ -755,9 +755,14 @@ async fn ticker(engine: Arc<PlenumEngine>, alive: Alive) {
         } else {
             alive.ok();
         }
-        let secs = 60 - chrono::Utc::now().timestamp().rem_euclid(60) as u64;
-        tokio::time::sleep(Duration::from_secs(secs.max(1))).await;
+        tokio::time::sleep(until_next_minute(chrono::Utc::now())).await;
     }
+}
+
+/// From `now` to the next full minute, in whole seconds (at least one).
+fn until_next_minute(now: chrono::DateTime<chrono::Utc>) -> Duration {
+    let secs = 60 - now.timestamp().rem_euclid(60) as u64;
+    Duration::from_secs(secs.max(1))
 }
 
 /// Every plenum's calendar: made when missing and its shares kept in line with the plenum's
@@ -1758,5 +1763,54 @@ mod tests {
             "<p>📌 @eve:example.org **now** [click](https://evil.example)</p>"
         );
         assert_eq!(json["m.mentions"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_ticker_sleeps_until_the_next_full_minute() {
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert_eq!(
+            until_next_minute(at("2026-12-01T12:00:23.700Z")),
+            Duration::from_secs(37)
+        );
+        assert_eq!(
+            until_next_minute(at("2026-12-01T12:00:59Z")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            until_next_minute(at("2026-12-01T12:00:00Z")),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// The ticker ticks the engine once at the start, reports it, expects a round a minute,
+    /// and ticks again only at the next full minute.
+    #[tokio::test]
+    async fn the_ticker_ticks_at_the_start_and_then_on_each_full_minute() {
+        use mxbot_common::supervise::{report, snapshot};
+        let bench = crate::inbound_tests::plenum_bot().await;
+        let name = "plenum ticker under test";
+        let minute = || chrono::Utc::now().timestamp().div_euclid(60);
+        let first = minute();
+        let task = tokio::spawn(ticker(Arc::clone(&bench.engine), report(name)));
+        let status = || snapshot().into_iter().find(|t| t.name == name).unwrap();
+        let rounds = || {
+            let t = status();
+            // an unavailable round counts as failed too
+            t.ok_total + t.failed_total
+        };
+        for _ in 0..250 {
+            if rounds() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        let minutes_passed = (minute() - first) as u64;
+        assert!(rounds() >= 1, "at the start");
+        assert!(rounds() <= 1 + minutes_passed, "not before the next minute");
+        let t = status();
+        assert_eq!(t.expected, Some(Duration::from_secs(60)));
+        assert_eq!(t.next_due, None);
     }
 }
