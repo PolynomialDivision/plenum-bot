@@ -75,12 +75,15 @@ fn desk() -> Desk {
     }
 }
 
+/// Paula's link request, made when a test first asks for it (the same one each time: its key
+/// has the time).
 fn paulas_request() -> LinkRequest {
+    static AT: std::sync::OnceLock<chrono::DateTime<Utc>> = std::sync::OnceLock::new();
     LinkRequest {
         person: "u-paula".into(),
         username: "paula".into(),
         account: user(PAULA).to_owned(),
-        at: Utc::now(),
+        at: *AT.get_or_init(Utc::now),
         linked: Vec::new(),
     }
 }
@@ -159,4 +162,83 @@ async fn a_link_code_goes_into_the_accounts_private_chat_and_opens_none() {
     assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
     assert_eq!(asked(&bench, "POST", "/invite").await, 0);
     assert_eq!(asked(&bench, "POST", "/leave").await, 0);
+}
+
+/// A link request while the server cannot say whether the account's direct chat is private: no
+/// second chat (before: a new one), the delivery waits without counting a failure, and the
+/// next round, once the server can say, takes the chat.
+#[tokio::test]
+async fn a_link_request_while_the_server_cannot_say_opens_no_second_chat() {
+    let bench = plenum_bot().await;
+    with_paulas_chat(&bench).await;
+    let down = bench
+        .server
+        .private_state(room(PAULA_DM), user(PAULA))
+        .await;
+    down.set(true);
+    let dir = tempfile::tempdir().unwrap();
+    let state = Mutex::new(State::default());
+    link_round(&bench, &state, &dir).await;
+    assert_eq!(
+        asked(&bench, "POST", "/createRoom").await,
+        0,
+        "no second chat"
+    );
+    {
+        let st = state.lock().await;
+        let delivery = &st.link_requests[&paulas_request().key()];
+        assert_eq!(delivery.room, None);
+        assert_eq!(delivery.outcome, LinkOutcome::Pending);
+        assert_eq!(delivery.attempts, 0);
+    }
+    assert!(said_in(&bench, PAULA_DM).await.is_empty());
+
+    down.set(false);
+    link_round(&bench, &state, &dir).await;
+    let st = state.lock().await;
+    let delivery = &st.link_requests[&paulas_request().key()];
+    assert_eq!(delivery.room.as_deref(), Some(PAULA_DM));
+    assert_eq!(delivery.outcome, LinkOutcome::Sent);
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
+}
+
+/// A message to a person while the server cannot say whether their direct chat is private:
+/// nothing sent and no chat opened (before: sent there without asking); the engine tries again
+/// next round.
+#[tokio::test]
+async fn a_message_to_a_person_while_the_server_cannot_say_waits() {
+    let bench = plenum_bot().await;
+    with_paulas_chat(&bench).await;
+    let down = bench
+        .server
+        .private_state(room(PAULA_DM), user(PAULA))
+        .await;
+    down.set(true);
+    let result = bench
+        .engine
+        .chat
+        .message_person(user(PAULA), "👋 Hallo", "test-hello")
+        .await;
+    assert!(result.is_err());
+    assert!(result.unwrap_err().is::<crate::engine::AskAgain>());
+    assert!(said_in(&bench, PAULA_DM).await.is_empty());
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
+}
+
+/// A message to a person whose direct chat is not encrypted (the server says so): a new,
+/// encrypted chat with them, and the message there (before: into the unencrypted one).
+#[tokio::test]
+async fn a_message_to_a_person_whose_direct_chat_is_unencrypted_goes_into_a_new_one() {
+    let bench = plenum_bot().await;
+    // the server's `/state`: the two of them, no encryption (as `admin_dm` answers it)
+    with_paulas_chat(&bench).await;
+    bench
+        .engine
+        .chat
+        .message_person(user(PAULA), "👋 Hallo", "test-hello")
+        .await
+        .unwrap();
+    assert!(said_in(&bench, PAULA_DM).await.is_empty());
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 1);
+    assert_eq!(said_in(&bench, SECOND).await, ["👋 Hallo"]);
 }

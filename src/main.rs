@@ -67,6 +67,7 @@ use mxbot_common::{
     membership::Member,
     outbox::memory::MemoryStore,
     pins::{self, PinOutcome, Pins},
+    private,
     rooms::admin_dm_partner,
     send::{self, SendKey},
     supervise::{supervise_ticking, Alive},
@@ -130,12 +131,18 @@ struct MatrixChat {
     admins: Admins,
     /// Who edits the bot's messages ([`Chat::edit`]).
     edits: Live<Given, MemoryStore>,
+    /// The private chats with people: the bot keeps none, it finds them among their direct
+    /// chats ([`Chat::message_person`], [`LinkChat`]).
+    chats: private::Chats<private::NoBook>,
 }
 
 impl MatrixChat {
-    fn new(client: Client, admins: Admins) -> Self {
+    /// `privacy`: the bot's one verdict on private chats ([`mxbot_common::Bot::privacy`]).
+    fn new(client: Client, admins: Admins, privacy: private::Verdicts) -> Self {
         Self {
             edits: Live::given("message edits", client.clone()),
+            chats: private::Chats::new(client.clone(), privacy, private::NoBook)
+                .finding_direct_chats(),
             client,
             admins,
         }
@@ -148,13 +155,15 @@ impl MatrixChat {
             .with_context(|| format!("not in room {room} (make matrix-rooms joins it)"))
     }
 
-    /// A direct chat of the bot with `user` that they are in (joined or invited), nobody else.
-    fn direct_room(&self, user: &UserId) -> Option<Room> {
-        self.client.joined_rooms().into_iter().find(|r| {
-            r.active_members_count() == 2
-                && r.direct_targets()
-                    .iter()
-                    .any(|t| t.as_user_id() == Some(user))
+    /// `user`'s private chat with the bot: theirs when it is private now, else a new one
+    /// inviting them; `None` while the server cannot say whether theirs is private (nothing
+    /// opened).
+    async fn private_chat(&self, user: &UserId) -> Result<Option<Room>> {
+        Ok(match self.chats.open(user).await? {
+            private::Opened::Existing(room)
+            | private::Opened::Reinvited(room)
+            | private::Opened::Created(room) => Some(room),
+            private::Opened::Unsure => None,
         })
     }
 
@@ -340,16 +349,8 @@ impl Chat for MatrixChat {
     }
 
     async fn message_person(&self, user: &UserId, markdown: &str, key: &str) -> Result<()> {
-        let room = match self.direct_room(user) {
-            Some(room) => room,
-            None => {
-                mxbot_common::private::create_private_dm(
-                    &self.client,
-                    user,
-                    &mxbot_common::private::PREFERRED_ROOM_VERSIONS,
-                )
-                .await?
-            }
+        let Some(room) = self.private_chat(user).await? else {
+            return Err(crate::engine::AskAgain.into());
         };
         self.send_keyed(&room, markdown, key).await
     }
@@ -361,33 +362,23 @@ impl Chat for MatrixChat {
 }
 
 impl LinkChat for MatrixChat {
-    async fn open(&self, account: &UserId) -> Result<OwnedRoomId> {
+    async fn open(&self, account: &UserId) -> Result<Option<OwnedRoomId>> {
         // an existing chat only when it is private now (the code goes into it)
-        let existing = match self.direct_room(account) {
-            Some(room)
-                if mxbot_common::private::is_private_dm(&self.client, room.room_id(), account)
-                    .await =>
-            {
-                Some(room)
-            }
-            _ => None,
-        };
-        let room = match existing {
-            Some(room) => room,
-            None => {
-                mxbot_common::private::create_private_dm(
-                    &self.client,
-                    account,
-                    &mxbot_common::private::PREFERRED_ROOM_VERSIONS,
-                )
-                .await?
-            }
-        };
-        Ok(room.room_id().to_owned())
+        Ok(self
+            .private_chat(account)
+            .await?
+            .map(|room| room.room_id().to_owned()))
     }
 
     async fn joined(&self, room: &RoomId, account: &UserId) -> Result<bool> {
-        Ok(mxbot_common::private::is_private_dm(&self.client, room, account).await)
+        let Some(room) = self.client.get_room(room) else {
+            return Ok(false);
+        };
+        match self.chats.check(&room, account).await {
+            private::Privacy::Private => Ok(true),
+            private::Privacy::NotPrivate(_) => Ok(false),
+            private::Privacy::Unknown => Err(crate::engine::AskAgain.into()),
+        }
     }
 
     async fn send(&self, room: &RoomId, markdown: &str, key: &str) -> Result<()> {
@@ -480,7 +471,11 @@ async fn main() -> Result<()> {
         plenums,
         tz,
         outline,
-        MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone()),
+        MatrixChat::new(
+            bot.client.clone(),
+            bot.admin.admin_list().clone(),
+            bot.privacy(),
+        ),
         config.pdf.clone(),
         bot.admin.admin_list().clone(),
         state,
@@ -618,7 +613,11 @@ async fn main() -> Result<()> {
         _ => info!("Rooms: no plenum with a group, or [members] off: no room is managed"),
     }
     if let Some((directory, desk)) = link_requests {
-        let chat = MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone());
+        let chat = MatrixChat::new(
+            bot.client.clone(),
+            bot.admin.admin_list().clone(),
+            bot.privacy(),
+        );
         let (bot, engine) = (bot.clone(), Arc::clone(&engine));
         let state_path = store_path.join("state.json");
         supervise_ticking(

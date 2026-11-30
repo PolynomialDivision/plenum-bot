@@ -79,12 +79,14 @@ const JOIN_WITHIN: Duration = Duration::from_secs(link::SLOT_SECONDS);
 
 /// The Matrix side of a delivery.
 pub trait LinkChat {
-    /// The bot's private chat with `account`: an existing one where both are joined, nobody
-    /// else, encrypted; else a new encrypted direct chat inviting it.
-    async fn open(&self, account: &UserId) -> anyhow::Result<OwnedRoomId>;
+    /// The bot's private chat with `account`: an existing one that is private now (the bot's
+    /// one verdict: both joined, nobody else, encrypted); else a new encrypted direct chat
+    /// inviting it. `None` while the server cannot say whether the existing one is private:
+    /// nothing opened, asked again next round.
+    async fn open(&self, account: &UserId) -> anyhow::Result<Option<OwnedRoomId>>;
 
-    /// Whether `room` is the bot's private chat with `account` and `account` has joined
-    /// (asked of the server).
+    /// Whether `room` is the bot's private chat with `account` and `account` has joined (the
+    /// bot's one verdict); an error while the server cannot say.
     async fn joined(&self, room: &RoomId, account: &UserId) -> anyhow::Result<bool>;
 
     /// `markdown` into `room`, once (`key` makes its transaction ID).
@@ -494,9 +496,15 @@ async fn deliver<C: LinkChat>(
         Some(Ok(room)) => room,
         Some(Err(_)) => return vec![Step::GaveUp("not a room ID".into())],
         None => match chat.open(&account).await {
-            Ok(room) => {
+            Ok(Some(room)) => {
                 steps.push(Step::Opened(room.clone()));
                 room
+            }
+            Ok(None) => {
+                // asked again next round; only the slot ends the wait
+                info!(account = %d.account,
+                    "Link request: whether the account's chat is private is unknown; nothing opened");
+                return vec![Step::Waiting];
             }
             Err(e) => return vec![Step::Failed(format!("opening the chat: {e:#}"))],
         },
@@ -797,12 +805,14 @@ mod tests {
     }
 
     impl LinkChat for FakeChat {
-        async fn open(&self, account: &UserId) -> anyhow::Result<OwnedRoomId> {
+        async fn open(&self, account: &UserId) -> anyhow::Result<Option<OwnedRoomId>> {
             if *self.fail_open.lock().unwrap() {
                 anyhow::bail!("M_FORBIDDEN");
             }
             self.opened.lock().unwrap().push(account.to_owned());
-            Ok(RoomId::parse(format!("!dm-{}:house.org", account.localpart())).unwrap())
+            Ok(Some(
+                RoomId::parse(format!("!dm-{}:house.org", account.localpart())).unwrap(),
+            ))
         }
 
         async fn joined(&self, _room: &RoomId, account: &UserId) -> anyhow::Result<bool> {

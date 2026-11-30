@@ -47,7 +47,11 @@ async fn on_matrix(plenums: Vec<Plenum>) -> Matrix {
         plenums,
         "Europe/Berlin".parse().unwrap(),
         FakeWiki::default(),
-        MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone()),
+        MatrixChat::new(
+            bot.client.clone(),
+            bot.admin.admin_list().clone(),
+            bot.privacy(),
+        ),
         PdfConfig {
             enabled: false,
             font_dir: String::new(),

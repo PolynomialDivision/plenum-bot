@@ -27,7 +27,10 @@ directory:
   invited once more per handover, even if it was invited before (declined, or joined and
   left: an older bot's invitation, say). Nobody who has not
   chosen is invited: with `ask_to_choose` the bot writes to them (house account and verified
-  links, German, at most three times, two weeks apart) where to choose (`choose_url`);
+  links, German, at most three times, two weeks apart) where to choose (`choose_url`), in
+  their private chat with the bot (a direct chat the bot finds private: both joined, nobody
+  else, encrypted; else a new encrypted one inviting them; while the server cannot say, the
+  next round);
 - **kept**: one account per member, the one they chose; while they have not chosen (or their
   choice cannot be used), every account the directory knows as theirs (the house account,
   their links in `matrix_ids`). The house's bots and `keep`, and the room's admins
@@ -119,7 +122,8 @@ gets a link request (`[directory] link_request_attribute`, `matrix_link_request`
 "at"}`). With `[directory]` and `MATRIX_LINK_KEY` the bot reads the requests every 20 s
 (Authentik filtered to the users with one), and for each fresh one (younger than 30 minutes)
 opens a direct chat with that account (an existing private one, else a new encrypted one
-inviting it) saying which house login asked ("🔗 Die Haus-Anmeldung `<login>` möchte dieses
+inviting it; while the server cannot say whether the existing one is private, none, and it asks
+again next round) saying which house login asked ("🔗 Die Haus-Anmeldung `<login>` möchte dieses
 Matrix-Konto `…` verknüpfen"), and once the account has joined sends the code of the current
 slot, the same as `!link` gives. The account may be anyone's, so the messages name only the
 login (as code, which the person cannot change), never the name they show (which they edit

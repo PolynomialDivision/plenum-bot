@@ -199,12 +199,27 @@ pub trait Chat {
     /// Tell the admins, in their direct chats with the bot. `key` is the same for the same
     /// notice: a resend (after a restart) is dropped.
     async fn tell_admins(&self, markdown: &str, key: &str) -> Result<()>;
-    /// Write to `user` in a direct chat with the bot (made when there is none); `key` as for
-    /// [`Self::tell_admins`].
+    /// Write to `user` in their private chat with the bot (made when there is none); `key` as
+    /// for [`Self::tell_admins`]. Fails with [`AskAgain`] when the server could not say whether
+    /// their chat is private: nothing was sent.
     async fn message_person(&self, user: &UserId, markdown: &str, key: &str) -> Result<()>;
     /// The room an alias (`#name:server`) points to.
     async fn resolve_alias(&self, alias: &str) -> Result<OwnedRoomId>;
 }
+
+/// What [`Chat::message_person`] fails with when the server could not say whether the person's
+/// chat is private: nothing was sent, and the notice is not counted as tried (it goes out in a
+/// later round).
+#[derive(Debug)]
+pub struct AskAgain;
+
+impl std::fmt::Display for AskAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server could not say whether the chat is private")
+    }
+}
+
+impl std::error::Error for AskAgain {}
 
 /// Where a command comes from: what the overview may show there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3286,19 +3301,28 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             let to: Vec<&UserId> = people.accounts(person).collect();
             let times = st.people.asked.get(id).map_or(0, |a| a.times);
             let text = choose_message(person, rooms, url, self.me.as_deref());
+            let mut later = false;
             for account in &to {
                 let key = format!("members-ask:{id}:{times}:{day}:{account}");
                 match self.chat.message_person(account, &text, &key).await {
                     Ok(()) => {
                         info!(person = %person.username, %account, "Members: asked to choose an account")
                     }
+                    Err(e) if e.is::<AskAgain>() => {
+                        info!(person = %person.username, %account, "Members: asking to choose waits for the next round: {e:#}");
+                        later = true;
+                    }
                     Err(e) => {
                         info!(person = %person.username, %account, "Members: asking to choose failed: {e:#}")
                     }
                 }
             }
-            // counted when tried: an account that does not exist yet is not asked every round
-            st.people.record_asked(id, now);
+            // counted when tried: an account that does not exist yet is not asked every round;
+            // one the server could not judge is asked again next round (the others drop the
+            // same key again)
+            if !later {
+                st.people.record_asked(id, now);
+            }
         }
         for (id, news) in handovers {
             if !st.people.handover_is_news(id, &news.chosen) {
@@ -3323,6 +3347,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             match self.chat.message_person(to, &text, &key).await {
                 Ok(()) => {
                     info!(person = %person.username, account = %to, "Members: told about the handover")
+                }
+                Err(e) if e.is::<AskAgain>() => {
+                    info!(person = %person.username, account = %to, "Members: telling about the handover waits for the next round: {e:#}");
+                    continue;
                 }
                 Err(e) => {
                     // the admins see it in `!members`; the kick names the chosen account too
@@ -4261,6 +4289,8 @@ pub(crate) mod fakes {
         /// accounts the rooms' invitations fail for, while a direct message reaches them (a
         /// room their server may not join, say)
         pub uninvitable: StdMutex<Vec<String>>,
+        /// accounts whose private chat the server cannot judge now ([`AskAgain`])
+        pub unsure: StdMutex<Vec<String>>,
         pub removed: StdMutex<Vec<(String, String, String)>>, // (room, user, reason)
         /// (key, text) of every notice to the admins
         pub admin_notes: StdMutex<Vec<(String, String)>>,
@@ -4554,6 +4584,9 @@ pub(crate) mod fakes {
                     .any(|u| u == user.as_str())
             {
                 anyhow::bail!("M_NOT_FOUND");
+            }
+            if self.unsure.lock().unwrap().iter().any(|u| u == user.as_str()) {
+                return Err(AskAgain.into());
             }
             let mut dms = self.dms.lock().unwrap();
             if !dms.iter().any(|(_, _, k)| k == key) {
@@ -6959,6 +6992,40 @@ mod tests {
         }
         assert_eq!(asked(&e).len(), 3);
         assert_eq!(e.state.lock().await.people.asked["u-a"].times, 3);
+    }
+
+    /// A request to choose and a handover notice while the server cannot say whether the
+    /// person's chat is private: not counted as tried (before: counted, the handover never
+    /// told), both go out in the next round.
+    #[tokio::test]
+    async fn notices_to_people_whose_chat_the_server_cannot_judge_go_out_next_round() {
+        let mut e = managing(vec![house_with_group()]);
+        e.ask_to_choose = true;
+        e.choose_url = Some("https://login.x/flow/".into());
+        // B joined with the house account before choosing a link: it goes after the handover
+        e.chat.members.lock().unwrap().extend([
+            in_room("!house:x", "@plenum-bot:x", true),
+            in_room("!house:x", "@b:x", false),
+        ]);
+        let people = || {
+            vec![
+                resident("z", &["residents"]),
+                unchosen("a", &["residents"]),
+                linked(unchosen("b", &["residents"]), "@b:matrix.org", true),
+            ]
+        };
+        *e.chat.unsure.lock().unwrap() = vec!["@a:x".into(), "@b:matrix.org".into()];
+        let now = at(2026, 10, 22, 10, 0);
+        sync(&e, house_read(people(), now), now).await;
+        assert!(asked(&e).is_empty());
+        assert!(handover_dms(&e).is_empty());
+
+        e.chat.unsure.lock().unwrap().clear();
+        let now = at(2026, 10, 22, 10, 15);
+        sync(&e, house_read(people(), now), now).await;
+        assert_eq!(asked(&e).len(), 1, "asked once the server can say");
+        assert_eq!(handover_dms(&e).len(), 1, "told once the server can say");
+        assert_eq!(e.state.lock().await.people.asked["u-a"].times, 1);
     }
 
     /// The requests to choose an account: (account, text).

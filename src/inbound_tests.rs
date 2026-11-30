@@ -259,7 +259,11 @@ pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
         ],
         "Europe/Berlin".parse().unwrap(),
         outline,
-        MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone()),
+        MatrixChat::new(
+            bot.client.clone(),
+            bot.admin.admin_list().clone(),
+            bot.privacy(),
+        ),
         Default::default(),
         bot.admin.admin_list().clone(),
         State::default(),
