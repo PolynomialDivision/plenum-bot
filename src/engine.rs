@@ -4585,7 +4585,13 @@ pub(crate) mod fakes {
             {
                 anyhow::bail!("M_NOT_FOUND");
             }
-            if self.unsure.lock().unwrap().iter().any(|u| u == user.as_str()) {
+            if self
+                .unsure
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| u == user.as_str())
+            {
                 return Err(AskAgain.into());
             }
             let mut dms = self.dms.lock().unwrap();

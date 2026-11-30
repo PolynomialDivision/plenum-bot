@@ -158,7 +158,11 @@ async fn a_link_code_goes_into_the_accounts_private_chat_and_opens_none() {
     let delivery = &st.link_requests[&paulas_request().key()];
     assert_eq!(delivery.room.as_deref(), Some(PAULA_DM));
     assert_eq!(delivery.outcome, LinkOutcome::Sent);
-    assert_eq!(said_in(&bench, PAULA_DM).await.len(), 2, "who asked, the code");
+    assert_eq!(
+        said_in(&bench, PAULA_DM).await.len(),
+        2,
+        "who asked, the code"
+    );
     assert_eq!(asked(&bench, "POST", "/createRoom").await, 0);
     assert_eq!(asked(&bench, "POST", "/invite").await, 0);
     assert_eq!(asked(&bench, "POST", "/leave").await, 0);
