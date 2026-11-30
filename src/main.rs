@@ -45,7 +45,8 @@ use mxbot_common::{
     admin::Admins,
     command::{Commands, Spec},
     dispatch::{self, Call, Edit, Event, InboundBuilder, Kind, Read, Redaction, Rooms, Said},
-    format::{Message, Notify, Text},
+    format::{Message, Text},
+    live::{Edited, Given, Live, View},
     matrix_sdk::{
         room::{IncludeRelations, RelationsOptions, RoomMember},
         ruma::{
@@ -62,6 +63,7 @@ use mxbot_common::{
     },
     media::Attachment,
     membership::Member,
+    outbox::memory::MemoryStore,
     pins::{self, PinOutcome, Pins},
     rooms::admin_dm_partner,
     send::{self, SendKey},
@@ -106,9 +108,11 @@ fn message_for(markdown: &str, users: &[OwnedUserId], notice: Notice) -> Message
     }
 }
 
-/// The edit of the bot's message `event` to `markdown`: nobody is pinged by it.
+/// The edit of the bot's message `event` to `markdown` as live sends it for [`Chat::edit`]
+/// (`View::new(message(markdown, &[]))`): nobody is pinged by it. For the test that pins it.
+#[cfg(test)]
 fn edit_message(markdown: &str, event: OwnedEventId) -> Message {
-    message(markdown, &[]).edit(&event, Notify::Nobody)
+    message(markdown, &[]).edit(&event, mxbot_common::format::Notify::Nobody)
 }
 
 /// A reply in the thread `thread`, quoting `event`, pinging nobody.
@@ -122,11 +126,17 @@ struct MatrixChat {
     /// The bot's admins (configured and from `admin_groups`): whose direct chats get the admin
     /// notices.
     admins: Admins,
+    /// Who edits the bot's messages ([`Chat::edit`]).
+    edits: Live<Given, MemoryStore>,
 }
 
 impl MatrixChat {
     fn new(client: Client, admins: Admins) -> Self {
-        Self { client, admins }
+        Self {
+            edits: Live::given("message edits", client.clone()),
+            client,
+            admins,
+        }
     }
 
     fn room(&self, room: &RoomId) -> Result<Room> {
@@ -202,10 +212,14 @@ impl Chat for MatrixChat {
     async fn edit(&self, room: &RoomId, event: &str, markdown: &str, txn: &str) -> Result<()> {
         let room = self.room(room)?;
         let event = OwnedEventId::try_from(event)?;
-        // nobody is pinged by the edit
-        let content = edit_message(markdown, event);
-        send::post(&room, &content, &SendKey::stored(txn)).await?;
-        Ok(())
+        // through live: in order, and not to the text the message shows already; pinging nobody
+        // (an edit's default), with the engine's transaction (one per edit it counts)
+        let view = View::new(message(markdown, &[])).edit_key(SendKey::stored(txn));
+        let at = vec![(room.room_id().to_owned(), event.clone(), view)];
+        match self.edits.edit_to(event.as_str(), at).await?.as_slice() {
+            [(_, Edited::Out)] => Ok(()),
+            other => anyhow::bail!("the edit of {event} did not go out: {other:?}"),
+        }
     }
 
     async fn react(&self, room: &RoomId, event: &str, key: &str, txn: &str) -> Result<String> {

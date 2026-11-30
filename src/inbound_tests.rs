@@ -900,3 +900,18 @@ async fn the_bots_edits_go_to_its_message_with_the_engines_transactions_and_ping
         "📋 cancelled"
     );
 }
+
+#[tokio::test]
+async fn an_edit_to_the_text_the_message_shows_already_is_not_sent() {
+    use crate::engine::Chat as _;
+    let bench = plenum_bot().await;
+    let chat = &bench.engine.chat;
+    chat.edit(room(HOUSE), "$answer", "📥 Filed", "plenum-edit-$answer-1")
+        .await
+        .unwrap();
+    // asked again with the next count (the engine could not keep the first): it shows that
+    chat.edit(room(HOUSE), "$answer", "📥 Filed", "plenum-edit-$answer-2")
+        .await
+        .unwrap();
+    assert_eq!(bench.server.sent().await.len(), 1);
+}
