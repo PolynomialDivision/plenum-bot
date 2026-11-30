@@ -44,14 +44,16 @@ use anyhow::{Context, Result};
 use mxbot_common::{
     admin::Admins,
     command::{Commands, Parsed, Spec},
-    dispatch::{self, Edit, Event, InboundBuilder, Kind, Redaction, Rooms, Said},
+    dispatch::{self, Edit, Event, InboundBuilder, Kind, Read, Redaction, Rooms, Said},
     format::{Message, Notify, Text},
     matrix_sdk::{
         room::{IncludeRelations, RelationsOptions, RoomMember},
         ruma::{
             events::{
                 relation::RelationType,
-                room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+                room::message::{
+                    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+                },
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             },
             OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, UserId,
@@ -897,11 +899,11 @@ async fn replied_topic(
     else {
         return None;
     };
-    let MessageType::Text(text) = &original.content.msgtype else {
+    let Some(Read::Said(said)) = dispatch::read_message(original.content) else {
         return None;
     };
-    let topic = mxbot_common::format::strip_reply_fallback(&text.body).trim();
-    if topic.is_empty() {
+    let topic = said.body.trim();
+    if !said.is_text() || topic.is_empty() {
         return None;
     }
     let author = mxbot_common::format::fetch_names(room, &[original.sender.as_str()])
@@ -915,33 +917,16 @@ async fn replied_topic(
     Some((command, author))
 }
 
-/// What a text message in a room is for the bot.
-#[derive(Debug, PartialEq)]
-enum Incoming {
-    /// A new message: its text without a reply's fallback.
-    Text { body: String },
-    /// An edit of `target`: its new text, from `m.new_content` (never the fallback body, which
-    /// starts with `* `).
-    Edit { target: String, body: String },
-}
-
-/// The text of a message event: a new one or an edit; None for anything but text.
-fn incoming(ev: &OriginalSyncRoomMessageEvent) -> Option<Incoming> {
-    if let Some(Relation::Replacement(r)) = &ev.content.relates_to {
-        let MessageType::Text(text) = &r.new_content.msgtype else {
-            return None;
-        };
-        return Some(Incoming::Edit {
-            target: r.event_id.to_string(),
-            body: text.body.clone(),
-        });
+/// The text of a message `read_message` read: a new text message's (its reply fallback
+/// dropped), or an edit's new text, with the message it edits; None for anything but text.
+fn text_of(content: &RoomMessageEventContent) -> Option<(Option<OwnedEventId>, String)> {
+    match dispatch::read_message(content.clone())? {
+        Read::Said(said) if said.is_text() => Some((None, said.body)),
+        Read::Edit(edit) if matches!(edit.new_content.msgtype, MessageType::Text(_)) => {
+            Some((Some(edit.target), edit.body))
+        }
+        _ => None,
     }
-    let MessageType::Text(text) = &ev.content.msgtype else {
-        return None;
-    };
-    Some(Incoming::Text {
-        body: mxbot_common::format::strip_reply_fallback(&text.body).to_owned(),
-    })
 }
 
 /// Whether a command is `!minutes …`.
@@ -984,8 +969,8 @@ fn latest_edit(
     edits
         .into_iter()
         .filter(|e| e.sender == original.sender)
-        .filter_map(|e| match incoming(&e) {
-            Some(Incoming::Edit { target, body }) if target == original.event_id.as_str() => {
+        .filter_map(|e| match text_of(&e.content) {
+            Some((Some(target), body)) if target == original.event_id => {
                 Some((e.origin_server_ts, body))
             }
             _ => None,
@@ -1063,7 +1048,7 @@ async fn replied_minutes(
             None => return Err(UNREADABLE.to_owned()),
         }
     }
-    let Some(Incoming::Text { body }) = incoming(&original) else {
+    let Some((None, body)) = text_of(&original.content) else {
         return Err("Only a text message can be minutes.".to_owned());
     };
     let body = latest_edit(&original, edits_of(room, &original).await).unwrap_or(body);
@@ -1456,9 +1441,9 @@ mod tests {
 
     /// The message as the pipeline hands it on.
     fn said(ev: &OriginalSyncRoomMessageEvent) -> Said {
-        Said {
-            content: ev.content.clone(),
-            body: mxbot_common::format::strip_reply_fallback(ev.content.body()).to_owned(),
+        match dispatch::read_message(ev.content.clone()) {
+            Some(Read::Said(said)) => said,
+            other => panic!("not said: {other:?}"),
         }
     }
 
@@ -1480,12 +1465,7 @@ mod tests {
     fn the_three_event_kinds_are_read_from_their_json() {
         // an original message, also a reply (its fallback dropped)
         let ev = message_event(serde_json::json!({"msgtype": "m.text", "body": "Protokoll\nx"}));
-        assert_eq!(
-            incoming(&ev),
-            Some(Incoming::Text {
-                body: "Protokoll\nx".into()
-            })
-        );
+        assert_eq!(text_of(&ev.content), Some((None, "Protokoll\nx".into())));
         assert_eq!(mxbot_common::send::thread_root(&ev).as_str(), "$new");
         assert_eq!(replied_to(&ev), None);
         let ev = message_event(serde_json::json!({
@@ -1493,12 +1473,7 @@ mod tests {
             "body": "> <@ben:example.org> Protokoll\n\n!minutes",
             "m.relates_to": {"m.in_reply_to": {"event_id": "$minutes"}},
         }));
-        assert_eq!(
-            incoming(&ev),
-            Some(Incoming::Text {
-                body: "!minutes".into()
-            })
-        );
+        assert_eq!(text_of(&ev.content), Some((None, "!minutes".into())));
         assert_eq!(replied_to(&ev).unwrap().as_str(), "$minutes");
 
         // a replacement: the new content, not the "* " fallback
@@ -1509,11 +1484,8 @@ mod tests {
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"},
         }));
         assert_eq!(
-            incoming(&ev),
-            Some(Incoming::Edit {
-                target: "$old".into(),
-                body: "Protokoll neu".into()
-            })
+            text_of(&ev.content),
+            Some((Some("$old".try_into().unwrap()), "Protokoll neu".into()))
         );
 
         // a thread reply: answered in its thread; a reply to a thread message only when it
@@ -1538,7 +1510,7 @@ mod tests {
         let ev = message_event(
             serde_json::json!({"msgtype": "m.image", "body": "x.png", "url": "mxc://example.org/a"}),
         );
-        assert_eq!(incoming(&ev), None);
+        assert_eq!(text_of(&ev.content), None);
 
         assert!(is_minutes_command("!Minutes 15.11."));
         assert!(!is_minutes_command("!plenum"));
