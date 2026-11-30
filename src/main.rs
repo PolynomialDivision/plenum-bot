@@ -43,8 +43,8 @@ use mxbot_common::directory::{self, Directory, Snapshot};
 use anyhow::{Context, Result};
 use mxbot_common::{
     admin::Admins,
-    command::{Commands, Parsed, Spec},
-    dispatch::{self, Edit, Event, InboundBuilder, Kind, Read, Redaction, Rooms, Said},
+    command::{Commands, Spec},
+    dispatch::{self, Call, Edit, Event, InboundBuilder, Kind, Read, Redaction, Rooms, Said},
     format::{Message, Notify, Text},
     matrix_sdk::{
         room::{IncludeRelations, RelationsOptions, RoomMember},
@@ -1100,16 +1100,16 @@ fn inbound(
         // a gap in the sync: what it skipped, a day back (minutes, their edits and deletions,
         // `!top`; other commands are older than they may be by then)
         .recover_messages(TOP_MAX_AGE)
-        .rooms(Rooms::check_kind({
+        .rooms(Rooms::check_command({
             let (rooms, own_room, client) = (
                 Arc::clone(&rooms),
                 Arc::clone(own_room),
                 bot.client.clone(),
             );
-            move |event: Event, kind: Kind| {
+            move |event: Event, kind: Kind, call: Option<Call>| {
                 let (rooms, own_room, client) =
                     (Arc::clone(&rooms), Arc::clone(&own_room), client.clone());
-                async move { takes(&rooms, &own_room, &client, &event, kind).await }
+                async move { takes(&rooms, &own_room, &client, &event, kind, call).await }
             }
         }))
         .on_message({
@@ -1165,6 +1165,7 @@ async fn takes(
     client: &Client,
     event: &Event,
     kind: Kind,
+    call: Option<Call>,
 ) -> bool {
     let room = event.room.room_id();
     match kind {
@@ -1172,17 +1173,15 @@ async fn takes(
             true
         }
         Kind::Command => {
-            is_link(event) || takes_commands(room, own_room.id(client).await.as_deref())
+            is_link(call.as_ref()) || takes_commands(room, own_room.id(client).await.as_deref())
         }
         _ => false,
     }
 }
 
-/// Whether a command is `!link` (by the table, as the pipeline read it).
-fn is_link(event: &Event) -> bool {
-    event
-        .message_event()
-        .is_some_and(|m| matches!(COMMANDS.parse(m.content.body()), Parsed::Run(c) if c.is("link")))
+/// Whether a command is `!link` (as the table read it).
+fn is_link(call: Option<&Call>) -> bool {
+    matches!(call, Some(Call::Run { spec, .. }) if spec.name == "link")
 }
 
 /// Whether minutes from `sender` count: minutes from the chat are on, and it is no `[members]
