@@ -259,10 +259,7 @@ pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
         ],
         "Europe/Berlin".parse().unwrap(),
         outline,
-        MatrixChat {
-            client: bot.client.clone(),
-            admins: bot.admin.admin_list().clone(),
-        },
+        MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone()),
         Default::default(),
         bot.admin.admin_list().clone(),
         State::default(),
@@ -844,5 +841,62 @@ async fn a_topic_sent_while_the_bot_was_away_is_taken_within_a_day_and_no_other_
     assert!(
         sent.iter().all(|s| s.starts_with("house say 📝 Noted")),
         "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_bots_edits_go_to_its_message_with_the_engines_transactions_and_ping_nobody() {
+    use crate::engine::Chat as _;
+    let bench = plenum_bot().await;
+    let chat = &bench.engine.chat;
+    let edit =
+        |text: &'static str, txn: &'static str| chat.edit(room(HOUSE), "$link-before", text, txn);
+    edit("📋 **moved**", "plenum-edit-$link-before-1")
+        .await
+        .unwrap();
+    // the same again (a restart before the engine kept it): the same transaction
+    edit("📋 **moved**", "plenum-edit-$link-before-1")
+        .await
+        .unwrap();
+    edit("📋 cancelled", "plenum-edit-$link-before-2")
+        .await
+        .unwrap();
+    // a room the bot is not in: an error, the engine tries again
+    assert!(chat
+        .edit(
+            room("!nowhere:example.org"),
+            "$link-before",
+            "x",
+            "plenum-edit-x"
+        )
+        .await
+        .is_err());
+
+    let mut txns: Vec<String> = (bench.server.requests_to("/send/m.room.message/").await)
+        .iter()
+        .map(|r| r.url.path().rsplit('/').next().unwrap().replace("%24", "$"))
+        .collect();
+    txns.dedup();
+    assert_eq!(
+        txns,
+        ["plenum-edit-$link-before-1", "plenum-edit-$link-before-2"]
+    );
+    let sent = bench.server.sent().await;
+    for edit in &sent {
+        assert_eq!(
+            edit.content["m.relates_to"],
+            json!({"rel_type": "m.replace", "event_id": "$link-before"})
+        );
+        assert_eq!(edit.content["m.mentions"], json!({}));
+        assert_eq!(edit.content["m.new_content"]["m.mentions"], json!({}));
+    }
+    assert_eq!(sent[0].content["body"], "* 📋 **moved**");
+    assert_eq!(
+        sent[0].content["m.new_content"]["formatted_body"],
+        "<p>📋 <strong>moved</strong></p>"
+    );
+    assert_eq!(
+        sent.last().unwrap().content["m.new_content"]["body"],
+        "📋 cancelled"
     );
 }

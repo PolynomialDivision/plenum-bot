@@ -125,6 +125,10 @@ struct MatrixChat {
 }
 
 impl MatrixChat {
+    fn new(client: Client, admins: Admins) -> Self {
+        Self { client, admins }
+    }
+
     fn room(&self, room: &RoomId) -> Result<Room> {
         self.client
             .get_room(room)
@@ -460,10 +464,7 @@ async fn main() -> Result<()> {
         plenums,
         tz,
         outline,
-        MatrixChat {
-            client: bot.client.clone(),
-            admins: bot.admin.admin_list().clone(),
-        },
+        MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone()),
         config.pdf.clone(),
         bot.admin.admin_list().clone(),
         state,
@@ -601,10 +602,7 @@ async fn main() -> Result<()> {
         _ => info!("Rooms: no plenum with a group, or [members] off: no room is managed"),
     }
     if let Some((directory, desk)) = link_requests {
-        let chat = MatrixChat {
-            client: bot.client.clone(),
-            admins: bot.admin.admin_list().clone(),
-        };
+        let chat = MatrixChat::new(bot.client.clone(), bot.admin.admin_list().clone());
         let (bot, engine) = (bot.clone(), Arc::clone(&engine));
         let state_path = store_path.join("state.json");
         supervise_ticking(

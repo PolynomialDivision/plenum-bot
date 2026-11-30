@@ -53,6 +53,9 @@ use tracing::{error, info, warn};
 
 #[path = "chat_flow.rs"]
 mod chat_flow;
+#[cfg(test)]
+#[path = "takeover_tests.rs"]
+mod takeover_tests;
 pub use chat_flow::{ChatMessage, Origin};
 
 use crate::{
