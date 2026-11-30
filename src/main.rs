@@ -27,6 +27,8 @@ mod outline;
 mod page;
 mod pdf;
 mod plenum_settings;
+#[cfg(test)]
+mod private_chat_tests;
 mod protocol;
 mod schedule;
 mod state;
