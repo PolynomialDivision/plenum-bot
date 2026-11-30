@@ -392,6 +392,13 @@ type PlenumEngine = Engine<Outline, MatrixChat>;
 /// drops them): long enough for those sent while the bot restarted.
 pub(crate) const COMMAND_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
+/// How old a `!top` may be and still be taken (sent while the bot was away: at its start, or
+/// read back from a gap in the sync). It only adds a topic, the ledger takes it once, and its
+/// answer names the meeting it went to; a topic not reached is carried on to the next meeting
+/// anyway (`open_topics`). A day covers a night's outage; older, an answer would be news to
+/// nobody.
+pub(crate) const TOP_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     mxbot_common::health::check_if_asked();
@@ -1104,6 +1111,10 @@ fn inbound(
     bot.inbound()
         .commands(COMMANDS)
         .max_age(Kind::Command, COMMAND_MAX_AGE)
+        .max_age_of("top", TOP_MAX_AGE)
+        // a gap in the sync: what it skipped, a day back (minutes, their edits and deletions,
+        // `!top`; other commands are older than they may be by then)
+        .recover_messages(TOP_MAX_AGE)
         .rooms(Rooms::check_kind({
             let (rooms, own_room, client) = (
                 Arc::clone(&rooms),

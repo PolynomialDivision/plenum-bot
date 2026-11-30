@@ -6,7 +6,11 @@
 //! 📥, their copy waits for the next tick. What the tests read is the bot's state and what it
 //! sent.
 
-use std::{sync::Arc, sync::Mutex, time::Duration};
+use std::{
+    sync::Arc,
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use mxbot_common::{
     matrix_sdk::ruma::{
@@ -202,6 +206,12 @@ require_encryption = false
 /// room encrypted), another room, its own room, a stranger's direct chat and an admin's
 /// direct chat, receiving as `main` does.
 pub(crate) async fn plenum_bot() -> Bench {
+    plenum_bot_with_ledger(None).await
+}
+
+/// [`plenum_bot`] whose ledger was made `since` (it ran then): a recovery hands over what came
+/// after.
+pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let security = mxbot_common::testing::security(SECURITY);
@@ -266,6 +276,14 @@ pub(crate) async fn plenum_bot() -> Bench {
         None,
     ));
     let own_room = Arc::new(OwnRoom::of(&bot.user_id));
+    if let Some(since) = since {
+        crate::inbound(&bot, &engine, &link_desk, &own_room)
+            .clock(move || since)
+            .start()
+            .await
+            .unwrap()
+            .abort();
+    }
     let inbound = crate::inbound(&bot, &engine, &link_desk, &own_room)
         .start()
         .await
@@ -751,7 +769,7 @@ async fn minutes_and_topics_from_commands_and_their_answers() {
                 text("$idea", ALICE, "Fahrradkeller aufräumen"),
                 reply("$top", BEN, "!top", "$idea"),
                 text("$own-top", BEN, "!top Mülltonnen"),
-                old_text("$stale-top", BEN, "!top Zu spät", 20),
+                old_text("$stale-top", BEN, "!top Zu spät", 25 * 60),
             ],
         )
         .await;
@@ -771,4 +789,59 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
     bench.deliver(HOUSE, vec![help.clone()]).await;
     bench.deliver(HOUSE, vec![help]).await;
     assert_eq!(bench.sends().await, [format!("house say {}", help_line())]);
+}
+
+#[tokio::test]
+async fn a_topic_sent_while_the_bot_was_away_is_taken_within_a_day_and_no_other_command() {
+    let bench =
+        plenum_bot_with_ledger(Some(SystemTime::now() - Duration::from_secs(3 * 24 * 3600))).await;
+    // the first sync after a stop: what came meanwhile, as it happened
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                old_text("$top-late", BEN, "!top Fahrräder", 3 * 60),
+                old_text("$help-late", ALICE, "!plenum help", 3 * 60),
+                old_text("$top-stale", BEN, "!top Zu spät", 25 * 60),
+            ],
+        )
+        .await;
+    // a gap in the sync, read back
+    let in_gap = |id: &str, body: &str, minutes: u64| {
+        let mut event = message(id, BEN, json!({"msgtype": "m.text", "body": body}));
+        event["origin_server_ts"] = json!(minutes_ago(minutes));
+        event["room_id"] = json!(HOUSE);
+        event
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/messages$"))
+        .and(wiremock::matchers::query_param("from", "before-the-gap"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "start": "before-the-gap",
+            "chunk": [
+                in_gap("$top-gap", "!top Waschküche", 60),
+                in_gap("$set-gap", "!plenum help", 60),
+            ],
+        })))
+        .mount(bench.server.server().server())
+        .await;
+    mxbot_common::testing::deliver_after_gap(
+        bench.server.server(),
+        &bench.bot.client,
+        &bench.inbound,
+        room(HOUSE),
+        "before-the-gap",
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        bench.pending_tops("house").await,
+        ["Fahrräder (ben)", "Waschküche (ben)"]
+    );
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent.iter().all(|s| s.starts_with("house say 📝 Noted")),
+        "{sent:?}"
+    );
 }

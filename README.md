@@ -188,7 +188,9 @@ server: `!link <username>`.
 
 Several plenums in one room: the key goes along, `!top kitchen-floor-1 dishwasher` (in a room
 with one plenum its key is no key: `!top house rules` is the topic "house rules"). Commands
-older than 15 minutes (sent while the bot was away) are left alone. `!minutes`
+older than 15 minutes (sent while the bot was away) are left alone, except `!top`: a topic sent
+up to a day before the bot reads it (at its start, or from a gap in its sync) is taken, and the
+answer says for which meeting. `!minutes`
 alone (no reply) is the overview, as `!plenum`.
 
 ## Minutes from the chat
