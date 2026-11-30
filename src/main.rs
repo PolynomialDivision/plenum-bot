@@ -740,12 +740,32 @@ async fn link_loop(
 /// The longest a round of the calendar or members loop normally takes, for their health check.
 const SLOW_ROUND: Duration = Duration::from_secs(5 * 60);
 
-/// Every minute, on the minute.
+/// Every minute, on the minute, the first at the start: the engine works out what is due.
 async fn ticker(engine: Arc<PlenumEngine>, alive: Alive) {
     alive.expect_every(Duration::from_secs(60));
-    loop {
+    mxbot_common::schedule::drive(
+        Ticker { engine, alive },
+        None,
+        Duration::from_secs(60),
+        None,
+    )
+    .await
+}
+
+/// The rounds of [`ticker`]: the status file shows the task as declared (ticking), ticked here.
+struct Ticker {
+    engine: Arc<PlenumEngine>,
+    alive: Alive,
+}
+
+impl mxbot_common::schedule::Rounds for Ticker {
+    async fn round(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let alive = &self.alive;
         alive.tick();
-        let report = engine.tick(chrono::Utc::now()).await;
+        let report = self.engine.tick(now).await;
         // a finished tick is a good round (without one, BotTaskLate fires half an hour after
         // every start); what failed in it is reported as such, an outage of the wiki apart
         if !report.failed.is_empty() {
@@ -755,7 +775,8 @@ async fn ticker(engine: Arc<PlenumEngine>, alive: Alive) {
         } else {
             alive.ok();
         }
-        tokio::time::sleep(until_next_minute(chrono::Utc::now())).await;
+        let now = chrono::Utc::now();
+        Some(now + until_next_minute(now))
     }
 }
 
