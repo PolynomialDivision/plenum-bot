@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     engine::Chat as _,
-    inbound_tests::{plenum_bot, room, user, Bench},
+    inbound_tests::{plenum_bot, plenum_bot_on_tokio_clock, room, text, user, Bench},
     link_delivery::{self, Desk},
     state::{LinkOutcome, State},
 };
@@ -245,4 +245,121 @@ async fn a_message_to_a_person_whose_direct_chat_is_unencrypted_goes_into_a_new_
     assert!(said_in(&bench, PAULA_DM).await.is_empty());
     assert_eq!(asked(&bench, "POST", "/createRoom").await, 1);
     assert_eq!(said_in(&bench, SECOND).await, ["👋 Hallo"]);
+}
+
+/// The server's `/state` of `chat` from now on: the bot joined, `who` invited, encrypted (a chat
+/// the bot opened that waits for them).
+async fn waiting_for(bench: &Bench, chat: &str, who: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{chat}/state"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            {"type": "m.room.member", "state_key": mxbot_common::testing::BOT_USER,
+             "sender": mxbot_common::testing::BOT_USER, "content": {"membership": "join"},
+             "event_id": "$m-bot", "origin_server_ts": 0},
+            {"type": "m.room.member", "state_key": who,
+             "sender": mxbot_common::testing::BOT_USER, "content": {"membership": "invite"},
+             "event_id": "$m-who", "origin_server_ts": 0},
+            {"type": "m.room.encryption", "state_key": "", "sender": mxbot_common::testing::BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ])))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+}
+
+/// Two messages to a person who has not joined the chat the first one opened: both go into that
+/// chat, no second `createRoom` (as before the register).
+#[tokio::test]
+async fn two_messages_to_a_person_who_has_not_joined_yet_go_into_one_chat() {
+    let bench = plenum_bot().await;
+    with_paulas_chat(&bench).await;
+    // her old chat is not encrypted: the first message opens a new one
+    bench
+        .engine
+        .chat
+        .message_person(user(PAULA), "👋 Hallo", "test-hello")
+        .await
+        .unwrap();
+    assert_eq!(asked(&bench, "POST", "/createRoom").await, 1);
+    // the sync brings the new chat as her direct chat; she is invited, not joined
+    bench
+        .server
+        .direct(&bench.bot, room(SECOND), user(PAULA))
+        .await;
+    waiting_for(&bench, SECOND, PAULA).await;
+    bench
+        .engine
+        .chat
+        .message_person(user(PAULA), "👋 Noch einmal", "test-again")
+        .await
+        .unwrap();
+    assert_eq!(
+        asked(&bench, "POST", "/createRoom").await,
+        1,
+        "no second chat"
+    );
+    assert_eq!(
+        said_in(&bench, SECOND).await,
+        ["👋 Hallo", "👋 Noch einmal"]
+    );
+}
+
+const LINK_ELSEWHERE: &str =
+    "🔒 `!link` bitte nur in einem Direktchat mit mir: der Code ist nur für dich.";
+
+/// `!link` in a chat of two that is not private (not encrypted): where it works, no code
+/// (before: the code, the room had two members).
+#[tokio::test]
+async fn no_link_code_in_a_chat_of_two_that_is_not_private() {
+    let bench = plenum_bot().await;
+    with_paulas_chat(&bench).await;
+    bench
+        .deliver(PAULA_DM, vec![text("$link-open", PAULA, "!link paula")])
+        .await;
+    assert_eq!(said_in(&bench, PAULA_DM).await, [LINK_ELSEWHERE]);
+}
+
+/// `!link` in her private chat while the server cannot say whether it is private: no code now
+/// (before: the code without asking), the code once it can say.
+#[tokio::test]
+async fn a_link_code_while_the_server_cannot_say_comes_later() {
+    let bench = plenum_bot_on_tokio_clock().await;
+    with_paulas_chat(&bench).await;
+    let down = bench
+        .server
+        .private_state(room(PAULA_DM), user(PAULA))
+        .await;
+    down.set(true);
+    bench
+        .holds(
+            PAULA_DM,
+            json!({"type": "m.room.message", "event_id": "$link-unsure", "sender": PAULA,
+                   "content": {"msgtype": "m.text", "body": "!link paula"}}),
+        )
+        .await;
+    bench
+        .deliver(PAULA_DM, vec![text("$link-unsure", PAULA, "!link paula")])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(said_in(&bench, PAULA_DM).await.is_empty(), "no code yet");
+    down.set(false);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let mut said = Vec::new();
+    for _ in 0..100 {
+        said = said_in(&bench, PAULA_DM).await;
+        if !said.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("🔗 Code für das Hauskonto"), "{said:?}");
 }

@@ -29,7 +29,8 @@ directory:
   chosen is invited: with `ask_to_choose` the bot writes to them (house account and verified
   links, German, at most three times, two weeks apart) where to choose (`choose_url`), in
   their private chat with the bot (a direct chat the bot finds private: both joined, nobody
-  else, encrypted; else a new encrypted one inviting them; while the server cannot say, the
+  else, encrypted; or one it opened that waits for them to join; else a new encrypted one
+  inviting them; while the server cannot say, the
   next round);
 - **kept**: one account per member, the one they chose; while they have not chosen (or their
   choice cannot be used), every account the directory knows as theirs (the house account,
@@ -110,8 +111,9 @@ decide that. An unreadable value is ignored (debug log), never a failed read.
 Mentions in the summaries (`@Name` in the wiki) ping the person's chosen account, else their
 house account: a mention is no invitation.
 
-**Linking another account.** From an account on another server, `!link <username>` in a direct
-chat with the bot answers with the link code for that house user and that account
+**Linking another account.** From an account on another server, `!link <username>` in a private
+chat with the bot (just the two, encrypted; while the server cannot say, a little later; anywhere
+else it says where) answers with the link code for that house user and that account
 (mxbot-common `link`), to be entered in the identity provider's flow (`choose_url`) while
 logged in as that user. House accounts are refused, five codes per account and hour, old
 messages are ignored, and the code is never logged. The key is `MATRIX_LINK_KEY` in the
@@ -122,8 +124,8 @@ gets a link request (`[directory] link_request_attribute`, `matrix_link_request`
 "at"}`). With `[directory]` and `MATRIX_LINK_KEY` the bot reads the requests every 20 s
 (Authentik filtered to the users with one), and for each fresh one (younger than 30 minutes)
 opens a direct chat with that account (an existing private one, else a new encrypted one
-inviting it; while the server cannot say whether the existing one is private, none, and it asks
-again next round) saying which house login asked ("🔗 Die Haus-Anmeldung `<login>` möchte dieses
+inviting it; one that waits for the account to join is taken, not a second one; while the server
+cannot say whether the existing one is private, none, and it asks again next round) saying which house login asked ("🔗 Die Haus-Anmeldung `<login>` möchte dieses
 Matrix-Konto `…` verknüpfen"), and once the account has joined sends the code of the current
 slot, the same as `!link` gives. The account may be anyone's, so the messages name only the
 login (as code, which the person cannot change), never the name they show (which they edit

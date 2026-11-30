@@ -13,6 +13,10 @@
 //! person names in the identity provider's flow gets an invitation and that code without
 //! `!link` (`link_delivery`).
 
+// tokio's test clock (`test-util`, a dev-dependency feature, which a build of all targets turns
+// on for the bot too) nests the bot's futures deeper than the compiler's default layout depth.
+#![recursion_limit = "256"]
+
 mod calendar;
 mod commands;
 mod config;
@@ -46,7 +50,9 @@ use anyhow::{Context, Result};
 use mxbot_common::{
     admin::Admins,
     command::{Commands, Spec},
-    dispatch::{self, Call, Edit, Event, InboundBuilder, Kind, Read, Redaction, Rooms, Said},
+    dispatch::{
+        self, Call, Edit, Event, InboundBuilder, Kind, Outcome, Read, Redaction, Rooms, Said,
+    },
     format::{Message, Text},
     live::{Edited, Given, Live, View},
     matrix_sdk::{
@@ -155,13 +161,14 @@ impl MatrixChat {
             .with_context(|| format!("not in room {room} (make matrix-rooms joins it)"))
     }
 
-    /// `user`'s private chat with the bot: theirs when it is private now, else a new one
-    /// inviting them; `None` while the server cannot say whether theirs is private (nothing
+    /// `user`'s private chat with the bot: theirs when it is private now, or one that waits for
+    /// them to join (no second one beside it), else a new one inviting them; `None` while the server cannot say whether theirs is private (nothing
     /// opened).
     async fn private_chat(&self, user: &UserId) -> Result<Option<Room>> {
         Ok(match self.chats.open(user).await? {
             private::Opened::Existing(room)
             | private::Opened::Reinvited(room)
+            | private::Opened::Waiting(room)
             | private::Opened::Created(room) => Some(room),
             private::Opened::Unsure => None,
         })
@@ -1282,23 +1289,45 @@ async fn on_command(
     rooms: &HashSet<OwnedRoomId>,
     event: &Event,
     said: Said,
+) -> Outcome {
+    let room = &event.room;
+    let body = said.body.as_str();
+    // `!link` from an account on another server, in its private chat with the bot (the one
+    // verdict; anywhere else it only says where). The code is in the answer only, never in the
+    // log. While the server cannot say whether the chat is private, the command comes again.
+    if LinkDesk::asks(body) {
+        let direct = !rooms.contains(room.room_id())
+            && match engine.chat.chats.check(room, &event.sender).await {
+                private::Privacy::Private => true,
+                private::Privacy::NotPrivate(_) => false,
+                private::Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
+            };
+        if let Some(answer) = link_desk.answer(&event.sender, body, direct, SystemTime::now()) {
+            info!(user = %event.sender, room = %room.room_id(), direct, "!link answered");
+            let answer = message(&answer, &[]);
+            if let Err(e) = send::post(room, &answer, &SendKey::fresh()).await {
+                error!("Answering in {} failed: {e}", room.room_id());
+            }
+            return Outcome::Done;
+        }
+    }
+    answer_command(bot, engine, rooms, event, said).await;
+    Outcome::Done
+}
+
+/// A command of the bot's other than `!link` ([`on_command`]).
+async fn answer_command(
+    bot: &Bot,
+    engine: &PlenumEngine,
+    rooms: &HashSet<OwnedRoomId>,
+    event: &Event,
+    said: Said,
 ) {
     let room = &event.room;
     let now = chrono::Utc::now();
     let sent_at = sent_at(event, now);
     let in_plenum_room = rooms.contains(room.room_id());
     let body = said.body.as_str();
-    // `!link` from an account on another server, in a direct chat (anywhere else it only says
-    // where). The code is in the answer only, never in the log.
-    let direct = !in_plenum_room && room.active_members_count() == 2;
-    if let Some(answer) = link_desk.answer(&event.sender, body, direct, SystemTime::now()) {
-        info!(user = %event.sender, room = %room.room_id(), direct, "!link answered");
-        let answer = message(&answer, &[]);
-        if let Err(e) = send::post(room, &answer, &SendKey::fresh()).await {
-            error!("Answering in {} failed: {e}", room.room_id());
-        }
-        return;
-    }
     let keys: Vec<&str> = engine
         .plenums
         .iter()

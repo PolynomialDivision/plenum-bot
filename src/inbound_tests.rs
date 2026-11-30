@@ -213,6 +213,16 @@ pub(crate) async fn plenum_bot() -> Bench {
 /// [`plenum_bot`] whose ledger was made `since` (it ran then): a recovery hands over what came
 /// after.
 pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
+    plenum_bot_with(since, false).await
+}
+
+/// [`plenum_bot`] whose pipeline's clock goes with tokio's (for a test that waits for an event
+/// to come again).
+pub(crate) async fn plenum_bot_on_tokio_clock() -> Bench {
+    plenum_bot_with(None, true).await
+}
+
+async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let security = mxbot_common::testing::security(SECURITY);
@@ -225,6 +235,10 @@ pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
         .admin_dm(&bot, room(STRANGER_DM), user(STRANGER))
         .await;
     server.admin_dm(&bot, room(ADMIN_DM), user(ADMIN)).await;
+    // the stranger's chat is private, as the server says (`!link` asks)
+    let _ = server
+        .private_state(room(STRANGER_DM), user(STRANGER))
+        .await;
     sync_timeline(
         server.server(),
         &bot.client,
@@ -286,10 +300,12 @@ pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
             .unwrap()
             .abort();
     }
-    let inbound = crate::inbound(&bot, &engine, &link_desk, &own_room)
-        .start()
-        .await
-        .unwrap();
+    let mut inbound = crate::inbound(&bot, &engine, &link_desk, &own_room);
+    if tokio_clock {
+        let (base, start) = (SystemTime::now(), tokio::time::Instant::now());
+        inbound = inbound.clock(move || base + start.elapsed());
+    }
+    let inbound = inbound.start().await.unwrap();
     Bench {
         server,
         bot,

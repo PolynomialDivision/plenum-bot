@@ -68,8 +68,15 @@ impl LinkDesk {
         self.key.as_deref()
     }
 
-    /// The answer to `body` from `sender`, when it is `!link`. `direct`: the room is a direct
-    /// chat of the bot and `sender`. A `!link` older than [`crate::COMMAND_MAX_AGE`] never
+    /// Whether `body` is `!link` (with whatever follows).
+    pub fn asks(body: &str) -> bool {
+        body.split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("!link"))
+    }
+
+    /// The answer to `body` from `sender`, when it is `!link`. `direct`: the room is the private
+    /// chat of the bot and `sender` (the one verdict). A `!link` older than [`crate::COMMAND_MAX_AGE`] never
     /// comes here (the pipeline drops it).
     pub fn answer(
         &self,
@@ -78,10 +85,11 @@ impl LinkDesk {
         direct: bool,
         now: SystemTime,
     ) -> Option<String> {
-        let mut words = body.split_whitespace();
-        if !words.next()?.eq_ignore_ascii_case("!link") {
+        if !Self::asks(body) {
             return None;
         }
+        let mut words = body.split_whitespace();
+        words.next();
         let args: Vec<&str> = words.collect();
         if !direct {
             return Some(

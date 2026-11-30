@@ -31,6 +31,8 @@ tempfile = "3"
 # The mock homeserver (mxbot_common::testing) for the tests of what reaches the bot.
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "markdown", "testing"] }
 toml     = "1"
+# The test clock, for the tests that wait for an event to come again (`Outcome::RetryIn`).
+tokio    = { version = "1", features = ["test-util"] }
 
 # A panic anywhere ends the bot and Docker restarts it, as a supervised task
 # that ends does (mxbot_common::supervise).
