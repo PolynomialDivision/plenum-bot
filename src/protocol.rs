@@ -1119,6 +1119,7 @@ mod tests {
             organizers: HashSet::new(),
             group: None,
             require_group: None,
+            manage_room: true,
             access: crate::config::Access::House,
             publication: crate::config::Publication::Full,
             messages: crate::config::Messages::All,

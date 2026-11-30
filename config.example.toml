@@ -92,6 +92,7 @@ name = "Kitchen plenum ground floor"
 room = "!kitchen:example.org"
 collection = "Kitchen ground floor"
 group = "kitchen-floor-0"   # its room and its editors follow this directory group
+# manage_room = false       # nobody is invited to its room or removed from it (the editors still follow the group)
 access = "members"                # everyone reads, the group writes (house | members | private)
 # require_group = "residents"     # only who is in this group too counts; default for members
 #                                 # and private: the house plenum's group; "" for none. For

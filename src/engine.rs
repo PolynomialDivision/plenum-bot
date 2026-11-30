@@ -2957,7 +2957,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// The rooms the members' sync manages, each with its plenums: every plenum in the room
-    /// has a group (a room with a plenum without one, the house chat, is left alone).
+    /// has a group (a room with a plenum without one, the house chat, is left alone) and none
+    /// says `manage_room = false`.
     fn managed_rooms(&self) -> Vec<(OwnedRoomId, Vec<&Plenum>)> {
         let mut rooms: Vec<OwnedRoomId> = self.plenums.iter().map(|p| p.room.clone()).collect();
         rooms.sort();
@@ -2968,7 +2969,17 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 let here = self.plenums_in(&room);
                 (room, here)
             })
-            .filter(|(_, here)| here.iter().all(|p| p.group.is_some()))
+            .filter(|(_, here)| here.iter().all(|p| p.group.is_some() && p.manage_room))
+            .collect()
+    }
+
+    /// The plenums with a group whose room is not to be managed (`manage_room = false`), by
+    /// name: nobody is invited to their rooms or removed from them.
+    fn unmanaged_rooms(&self) -> Vec<&str> {
+        self.plenums
+            .iter()
+            .filter(|p| p.group.is_some() && !p.manage_room)
+            .map(|p| p.name.as_str())
             .collect()
     }
 
@@ -3503,7 +3514,17 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 stays.join("\n")
             )
         };
-        format!("{held}{handed}{stays}\n\n{read}")
+        let unmanaged = self.unmanaged_rooms();
+        let unmanaged = if unmanaged.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nNot managed (`manage_room = false`): {}. Nobody is invited to these rooms \
+                 or removed from them.",
+                unmanaged.join(", ")
+            )
+        };
+        format!("{held}{handed}{stays}{unmanaged}\n\n{read}")
     }
 
     /// `!members confirm <room> <digest>`: the room's held removals go once, at once if the
@@ -4569,6 +4590,7 @@ mod tests {
             organizers: HashSet::new(),
             group: None,
             require_group: None,
+            manage_room: true,
             access: Access::House,
             publication: Publication::Full,
             messages: crate::config::Messages::All,
@@ -6542,6 +6564,7 @@ mod tests {
         assert_eq!(rule(&guests).require, ["guests"]);
         let open = Plenum {
             require_group: None,
+            manage_room: true,
             ..kitchen3()
         };
         assert!(rule(&open).require.is_empty());
@@ -6777,6 +6800,66 @@ mod tests {
         )
         .await;
         assert!(e.chat.removed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_room_that_is_not_to_be_managed_is_left_as_it_is() {
+        let e = managing(vec![
+            Plenum {
+                manage_room: false,
+                ..house_with_group()
+            },
+            kitchen3(),
+        ]);
+        // Eve is in no group; Anna (house and kitchen) is in neither room yet
+        e.chat.members.lock().unwrap().extend([
+            in_room("!house:x", "@plenum-bot:x", true),
+            in_room("!house:x", "@eve:x", false),
+            in_room("!k3:x", "@plenum-bot:x", true),
+            in_room("!k3:x", "@ben:x", false),
+            in_room("!k3:x", "@eve:x", false),
+        ]);
+        let people = vec![
+            resident("anna", &["residents", "kitchen-floor-3"]),
+            resident("ben", &["residents", "kitchen-floor-3"]),
+        ];
+        let now = at(2026, 10, 22, 10, 0);
+        sync(&e, house_read(people, now), now).await;
+        // the house's room: nobody invited, nobody removed
+        assert_eq!(
+            members_of(&e, "!house:x"),
+            set_of(&["@plenum-bot:x", "@eve:x"])
+        );
+        assert!(removed_from(&e, "!house:x").is_empty());
+        // the kitchen's room still follows its group
+        assert_eq!(
+            members_of(&e, "!k3:x"),
+            set_of(&["@plenum-bot:x", "@anna:x", "@ben:x"])
+        );
+        assert_eq!(removed_from(&e, "!k3:x"), ["@eve:x"]);
+        // the admins see which room is left alone, and cannot confirm removals in it
+        let dm: OwnedRoomId = "!dm:x".try_into().unwrap();
+        let overview = e
+            .command_in(&dm, &anna(), Command::Members, now, Scope::AdminDm)
+            .await;
+        assert!(
+            overview.contains("Not managed (`manage_room = false`): House plenum"),
+            "{overview}"
+        );
+        assert!(!overview.contains("Kitchen plenum 3rd floor"), "{overview}");
+        let answer = e
+            .command_in(
+                &dm,
+                &anna(),
+                Command::ConfirmRemovals {
+                    room: "house".into(),
+                    digest: "1a2b3c4d".into(),
+                },
+                now,
+                Scope::AdminDm,
+            )
+            .await;
+        assert!(answer.contains("No room whose members I keep"), "{answer}");
     }
 
     fn kitchen3() -> Plenum {

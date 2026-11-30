@@ -494,6 +494,11 @@ pub struct PlenumConfig {
     /// it has one; `""`: no such rule.
     #[serde(default)]
     pub require_group: Option<String>,
+    /// false: the bot neither invites to the plenum's room nor removes from it (the wiki's
+    /// editors still follow `group`, and a room shared with such a plenum is left alone too).
+    /// Default true.
+    #[serde(default = "yes")]
+    pub manage_room: bool,
     #[serde(default)]
     pub access: Access,
     /// What of its meetings' minutes goes into its room, unless set for a meeting in the chat
@@ -519,6 +524,8 @@ pub struct Plenum {
     pub group: Option<String>,
     /// Only the members of `group` who are in this group too count (None: all of them).
     pub require_group: Option<String>,
+    /// The room's members follow `group` (false: nobody is invited to it or removed from it).
+    pub manage_room: bool,
     pub access: Access,
     /// For a meeting nobody set it for.
     pub publication: Publication,
@@ -697,6 +704,7 @@ impl Config {
                 organizers,
                 group,
                 require_group,
+                manage_room: p.manage_room,
                 access: p.access,
                 publication: p.publication.unwrap_or(self.defaults.publication),
                 messages: (self.pages.plenum.get(&p.key))
@@ -1044,6 +1052,20 @@ access = "members"
         format!(
             "[[plenum]]\nkey = '{key}'\nname = '{key}'\nroom = '!{key}:x'\ncollection = '{key}'\n{extra}\n"
         )
+    }
+
+    #[test]
+    fn a_plenums_room_is_managed_unless_it_says_no() {
+        let c = parse(&format!(
+            "{DIRECTORY}{}{}",
+            grouped("house", "group = 'residents'\nmanage_room = false"),
+            grouped("finance", "group = 'finance'\naccess = 'private'"),
+        ));
+        let ps = c.plenums().unwrap();
+        let managed: Vec<bool> = ps.iter().map(|p| p.manage_room).collect();
+        assert_eq!(managed, [false, true]);
+        // its group is still read: the wiki's editors and who may write to the bot follow it
+        assert!(directory_groups(&ps).contains("residents"));
     }
 
     #[test]

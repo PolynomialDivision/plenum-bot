@@ -187,6 +187,7 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         organizers: Default::default(),
         group: None,
         require_group: None,
+        manage_room: true,
         access: Access::House,
         publication: Publication::Full,
         messages: Messages::All,

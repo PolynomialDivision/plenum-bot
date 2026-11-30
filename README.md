@@ -14,7 +14,10 @@ A plenum may belong to a directory group (`group`): its room's members follow th
 (`[directory]`, `[members]`; mxbot-common `membership`, house-infra docs/HOUSE-DIRECTORY.md),
 and the group writes in its collection (`access`: `house` everyone writes, `members` everyone
 reads and the group writes, `private` only the group; "everyone" is the house plenum's group
-in the wiki, "In Outline": the house group). Per room, from one read of the
+in the wiki, "In Outline": the house group). With `manage_room = false` on a plenum the
+bot leaves its room's members alone: nobody is invited to it or removed from it (a room it
+shares with another plenum too), the wiki still follows the group, and `!members` names the
+room as not managed. Per managed room, from one read of the
 directory:
 
 - **invited**: the account each member *chose* for the house (`matrix_preferred`: their house

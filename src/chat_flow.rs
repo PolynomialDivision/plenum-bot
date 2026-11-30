@@ -1619,6 +1619,7 @@ pub(crate) mod tests {
             organizers: HashSet::new(),
             group: None,
             require_group: None,
+            manage_room: true,
             access: Access::House,
             publication: Publication::Full,
             messages: Messages::All,
