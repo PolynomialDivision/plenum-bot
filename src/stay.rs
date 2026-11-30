@@ -165,10 +165,11 @@ pub fn when(until: NaiveDate, today: NaiveDate) -> String {
 /// The person as the admins' notices name them: the login, with the shown name when it differs.
 fn who(person: &Person) -> String {
     let name = person.name.trim();
+    let login = crate::minutes::literal(&person.username);
     if name.is_empty() || name == person.username {
-        person.username.clone()
+        login
     } else {
-        format!("{} ({name})", person.username)
+        format!("{login} ({})", crate::minutes::literal(name))
     }
 }
 
@@ -508,5 +509,29 @@ mod tests {
             round(&here, &mut told, day(2026, 12, 2)),
             [("sub".to_owned(), Stage::Overdue)]
         );
+    }
+
+    #[test]
+    fn a_name_from_the_directory_stays_text_in_the_admins_notice() {
+        let mut eve = person("eve", NaiveDate::from_ymd_opt(2026, 12, 1), true);
+        eve.name = "**Eve** [site](https://evil.example) _x_ @room".into();
+        let text = notice(
+            &Reminder {
+                person: &eve,
+                until: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                stage: Stage::Soon,
+            },
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        );
+        let json = mxbot_common::format::Message::markdown(
+            mxbot_common::format::Text::new().trusted_markup(text),
+        )
+        .to_json(None);
+        let html = json["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains("eve (**Eve** [site](https://evil.example) _x_ @room)"),
+            "{html}"
+        );
+        assert_eq!(json["m.mentions"], serde_json::json!({}));
     }
 }

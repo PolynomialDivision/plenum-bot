@@ -3707,7 +3707,11 @@ fn conflict_notice(account: &UserId, names: &[&str]) -> String {
         "⚠️ **Members:** {account} is a Matrix account of {names} in the directory. It counts \
          for none of them: it is not invited, and stays only in rooms one of them belongs in. \
          Take it off the person whose account it is not (the link, or their chosen account).",
-        names = names.join(" and "),
+        names = names
+            .iter()
+            .map(|name| crate::minutes::literal(name))
+            .collect::<Vec<_>>()
+            .join(" and "),
     )
 }
 
@@ -3723,7 +3727,7 @@ fn unreachable_line(
     };
     format!(
         "{} ({why}): {}",
-        person.username,
+        crate::minutes::literal(&person.username),
         rooms.iter().cloned().collect::<Vec<_>>().join(", ")
     )
 }
@@ -3767,7 +3771,7 @@ fn invalid_notice(
     format!(
         "⚠️ **Members:** {user} chose {chosen} as their Matrix account, which cannot be used: \
          {why}. Nobody new is invited for them until they choose again{fix}.",
-        user = person.username,
+        user = crate::minutes::literal(&person.username),
     )
 }
 
@@ -3780,7 +3784,7 @@ fn deactivated_notice(
         "🚪 **Members:** {user} is deactivated in the directory and goes out of {rooms} (held \
          removals once confirmed). Their Matrix account ({accounts}) is still active: logging \
          it out or suspending it is a human step (house-infra docs/OPERATIONS.md, offboarding).",
-        user = person.username,
+        user = crate::minutes::literal(&person.username),
         rooms = rooms.iter().cloned().collect::<Vec<_>>().join(", "),
         accounts = accounts.join(", "),
     )
@@ -6096,6 +6100,45 @@ mod tests {
             a.contains("8 November 2026 at 18:30") && a.contains(&moved.url),
             "{a}"
         );
+    }
+
+    /// What the bot shows for Markdown of the engine (sent as `main.rs` sends it), and whom
+    /// it pings.
+    fn shown(markdown: &str) -> (String, serde_json::Value) {
+        let json = mxbot_common::format::Message::markdown(
+            mxbot_common::format::Text::new().trusted_markup(markdown),
+        )
+        .to_json(None);
+        (
+            json["formatted_body"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            json["m.mentions"].clone(),
+        )
+    }
+
+    #[test]
+    fn names_from_the_directory_stay_text_in_the_admins_notices() {
+        const ODD: &str = "**eve**_[site](https://evil.example)";
+        let mut eve = unchosen("eve", &["subtenants"]);
+        eve.username = ODD.into();
+        eve.choice = Choice::Account("@eve:elsewhere.example".try_into().unwrap());
+        let account: OwnedUserId = "@eve:x".try_into().unwrap();
+        let rooms: BTreeSet<String> = ["House".to_owned()].into();
+        for text in [
+            conflict_notice(&account, &[ODD, "ben"]),
+            unreachable_notice(
+                &[unreachable_line(&eve, Contact::Unchosen, &rooms)].into(),
+                true,
+            ),
+            invalid_notice(&eve, Invalid::NotTheirs, None),
+            deactivated_notice(&eve, &rooms),
+        ] {
+            let (html, mentions) = shown(&text);
+            assert!(html.contains(ODD), "{html}");
+            assert_eq!(mentions, serde_json::json!({}), "{text}");
+        }
     }
 
     // ── The rooms' members (mxbot-common `membership`) ───────────────────────────
