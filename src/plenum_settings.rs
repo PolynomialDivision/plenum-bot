@@ -316,6 +316,27 @@ mod tests {
     }
 
     #[test]
+    fn who_changed_a_setting_is_named_as_text() {
+        let text = change_text(
+            &base(),
+            "**Eve** [x](https://evil.example) @room",
+            "reminder",
+            "30",
+            "60",
+        );
+        let json = mxbot_common::format::Message::markdown(
+            mxbot_common::format::Text::new().trusted_markup(text),
+        )
+        .to_json(None);
+        let html = json["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains("**Eve** [x](https://evil.example) @room changed"),
+            "{html}"
+        );
+        assert_eq!(json["m.mentions"], serde_json::json!({}));
+    }
+
+    #[test]
     fn a_number_takes_only_the_unit_that_fits() {
         assert_eq!(normalize("reminder", "30 min").unwrap(), "30");
         assert_eq!(normalize("reminder", "30 minutes").unwrap(), "30");

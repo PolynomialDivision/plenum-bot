@@ -1385,6 +1385,41 @@ Nobody wanted to talk about the cellar.";
     }
 
     #[test]
+    fn what_the_reply_quotes_from_the_minutes_stays_text() {
+        let odd = "Protokoll Hausplenum\nBeschluss: **alle** zahlen [hier](https://evil.example) @room\nAufgabe: _Eve_ @eve:example.org räumt auf";
+        let r = read(odd);
+        let text = receipt(&Receipt {
+            plenum: "House plenum",
+            meeting: None,
+            day: day(2026, 11, 15),
+            link: None,
+            read: &r,
+            house_reads: false,
+            withdrawn: false,
+            unused_day: Some("**1.12.**".into()),
+            messages: 1,
+        });
+        let json = mxbot_common::format::Message::markdown(
+            mxbot_common::format::Text::new().trusted_markup(text.clone()),
+        )
+        .to_json(None);
+        let html = json["formatted_body"].as_str().unwrap();
+        // as read (the reading drops the emphasis people type), shown as it is
+        for quoted in [
+            "alle zahlen [hier](https://evil.example) @room",
+            "Eve_ @eve:example.org räumt auf",
+            "(**1.12.**)",
+        ] {
+            assert!(html.contains(quoted), "{quoted} in {html}");
+        }
+        assert!(
+            !html.contains("<a ") && !html.contains("<strong>") && !html.contains("<em>"),
+            "{html}"
+        );
+        assert_eq!(json["m.mentions"], serde_json::json!({}));
+    }
+
+    #[test]
     fn the_reply_says_what_was_read_and_nothing_else() {
         let r = read(SAMPLE);
         let base = Receipt {

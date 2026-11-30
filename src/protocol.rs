@@ -1340,6 +1340,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_wiki_mention_of_a_known_person_pings_in_the_chat() {
+        let ben: OwnedUserId = "@ben:house.org".try_into().unwrap();
+        let known = {
+            let ben = ben.clone();
+            move |label: &str| (label == "Ben").then(|| ben.clone())
+        };
+        // what someone typed into the wiki: a Matrix ID, a pill link, @room, raw HTML
+        let (text, users) = for_matrix(
+            "- @[Ben](mention://a1/user/u1) asks @eve:house.org and \
+             [Eve](https://matrix.to/#/@eve:house.org), @room <b>loud</b>",
+            &known,
+        );
+        assert_eq!(users, vec![ben.clone()]);
+        // as the bot sends it (`send_mentioning`: `message` in main.rs)
+        let json = users
+            .iter()
+            .fold(
+                mxbot_common::format::Message::markdown(
+                    mxbot_common::format::Text::new().trusted_markup(text),
+                ),
+                |m, u| m.mention(u),
+            )
+            .to_json(None);
+        assert_eq!(
+            json["m.mentions"],
+            serde_json::json!({"user_ids": ["@ben:house.org"]})
+        );
+        let html = json["formatted_body"].as_str().unwrap();
+        assert!(html.contains("&lt;b&gt;loud&lt;/b&gt;"), "{html}");
+    }
+
+    #[test]
     fn a_shift_enter_break_continues_a_decision_or_a_task() {
         let doc = "Decision: bins go out on Sunday,\\nthe paper on Monday.\n- [ ] Ben: ask\\nby Friday\nResult: ok\\nDecision: second\n";
         let o = extract(doc);
