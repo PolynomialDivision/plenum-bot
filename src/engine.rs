@@ -50,10 +50,8 @@ use mxbot_common::{
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-#[path = "chat_flow.rs"]
 mod chat_flow;
 #[cfg(test)]
-#[path = "takeover_tests.rs"]
 mod takeover_tests;
 pub use chat_flow::{ChatMessage, Origin};
 
