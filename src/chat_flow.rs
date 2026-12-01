@@ -260,6 +260,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         self.message(room, m, now).await;
     }
 
+    /// Whether message `target` in `room` is taken as minutes (its sender kept with it).
+    pub async fn is_taken(&self, room: &RoomId, target: &str) -> bool {
+        let st = self.state.lock().await;
+        (self.plenums_in(room).into_iter()).any(|base| {
+            self.find_taken(&st, &self.effective(&st, base), target)
+                .is_some()
+        })
+    }
+
     /// A message deleted in the room: withdrawn when it was minutes.
     pub async fn redacted(&self, room: &RoomId, target: &str, now: DateTime<Utc>) {
         let mut st = self.state.lock().await;

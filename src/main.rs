@@ -51,7 +51,8 @@ use mxbot_common::{
     admin::Admins,
     command::{Commands, Spec},
     dispatch::{
-        self, Call, Edit, Event, InboundBuilder, Kind, Outcome, Read, Redaction, Rooms, Said,
+        self, Call, Edit, Event, InboundBuilder, Kind, Original, Outcome, Read, Redaction, Rooms,
+        Said,
     },
     format::{Message, Text},
     live::{Edited, Given, Live, View},
@@ -1272,26 +1273,37 @@ async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
 }
 
 /// An edit in a plenum's room (its new text, from `m.new_content`): taken minutes follow it,
-/// and one that makes a message minutes takes it.
-async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) {
+/// and one that makes a message minutes takes it. An edit counts only by the original's sender:
+/// for taken minutes the engine has the sender; for a message not taken the server is asked
+/// (while it cannot say, the edit comes again).
+async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
     if event.console || !matches!(edit.new_content.msgtype, MessageType::Text(_)) {
-        return;
+        return Outcome::Done;
     }
     if !minutes_from(engine, &event.sender) {
-        return;
+        return Outcome::Done;
     }
     let room = &event.room;
     let now = chrono::Utc::now();
-    let name = name_of(room, &event.sender).await;
     // an edit that makes minutes of a message: answered in that message's own thread
     // (unreadable: its own)
-    let thread = if minutes::is_minutes(&edit.body) {
-        room_message(room, &edit.target)
-            .await
-            .map(|o| mxbot_common::send::thread_root(&o).to_string())
-    } else {
+    let thread = if !minutes::is_minutes(&edit.body)
+        || engine.is_taken(room.room_id(), edit.target.as_str()).await
+    {
         None
+    } else {
+        match edit.original(event).await {
+            Original::BySender(original) => match original.raw().deserialize() {
+                Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncMessageLikeEvent::Original(o),
+                ))) => Some(mxbot_common::send::thread_root(&o).to_string()),
+                _ => None,
+            },
+            Original::NotBySender => return Outcome::Done,
+            Original::Unsure => return Outcome::RetryIn(private::ASK_AGAIN),
+        }
     };
+    let name = name_of(room, &event.sender).await;
     engine
         .edited_in_thread(
             room.room_id(),
@@ -1304,6 +1316,7 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) {
             now,
         )
         .await;
+    Outcome::Done
 }
 
 /// A command of the bot's (`said`: the message, its text without a reply's fallback), from a

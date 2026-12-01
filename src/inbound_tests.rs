@@ -591,6 +591,103 @@ async fn what_is_taken_as_minutes_followed_and_withdrawn_and_what_not() {
     );
 }
 
+/// Alice's note `$notes`, as the server holds it.
+async fn alices_notes(bench: &Bench) {
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$notes", "sender": ALICE,
+                   "content": {"msgtype": "m.text", "body": "Notizen"}}),
+        )
+        .await;
+    bench
+        .deliver(HOUSE, vec![text("$notes", ALICE, "Notizen")])
+        .await;
+}
+
+/// An edit counts only by the sender of the message it edits (the server refuses no other's,
+/// clients do not show it): Ben's edit makes no minutes of Alice's message, hers does.
+#[tokio::test]
+async fn an_edit_by_another_makes_no_minutes_of_a_message() {
+    let bench = plenum_bot().await;
+    alices_notes(&bench).await;
+    bench
+        .deliver(HOUSE, vec![edit("$bens-edit", BEN, "$notes", MINUTES)])
+        .await;
+    assert_eq!(bench.minutes("house").await, Vec::<String>::new());
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+
+    bench
+        .deliver(HOUSE, vec![edit("$alices-edit", ALICE, "$notes", MINUTES)])
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [format!("$notes {ALICE}: {}", MINUTES.replace('\n', " / "))]
+    );
+    assert_eq!(bench.sends().await, ["house react 📥 on $notes"]);
+}
+
+/// While on, `/event` answers 503 (a homeserver restarting); above every other answer.
+#[derive(Clone, Default)]
+struct EventsDown(Arc<std::sync::atomic::AtomicBool>);
+
+impl wiremock::Match for EventsDown {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+            && request.method.as_str() == "GET"
+            && request.url.path().contains("/event/")
+    }
+}
+
+/// An edit that would make minutes of a message whose sender the server cannot say yet: taken
+/// once it can (before: taken without asking).
+#[tokio::test]
+async fn an_edit_whose_original_the_server_cannot_show_yet_makes_minutes_once_it_can() {
+    let bench = plenum_bot_on_tokio_clock().await;
+    alices_notes(&bench).await;
+    let down = EventsDown::default();
+    down.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    wiremock::Mock::given(down.clone())
+        .respond_with(mxbot_common::testing::matrix_error(503, "M_UNKNOWN"))
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$alices-edit", "sender": ALICE,
+                   "content": {"msgtype": "m.text", "body": format!("* {MINUTES}"),
+                               "m.new_content": {"msgtype": "m.text", "body": MINUTES},
+                               "m.relates_to": {"rel_type": "m.replace", "event_id": "$notes"}}}),
+        )
+        .await;
+    bench
+        .deliver(HOUSE, vec![edit("$alices-edit", ALICE, "$notes", MINUTES)])
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bench.minutes("house").await, Vec::<String>::new());
+
+    down.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let mut minutes = Vec::new();
+    for _ in 0..100 {
+        minutes = bench.minutes("house").await;
+        if !minutes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        minutes,
+        [format!("$notes {ALICE}: {}", MINUTES.replace('\n', " / "))]
+    );
+}
+
 #[tokio::test]
 async fn which_commands_are_answered_where() {
     let bench = plenum_bot().await;
