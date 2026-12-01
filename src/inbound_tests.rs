@@ -695,6 +695,51 @@ async fn an_edit_whose_original_the_server_cannot_show_yet_makes_minutes_once_it
 }
 
 #[tokio::test]
+async fn from_the_admins_chat_only_their_commands_count() {
+    let bench = plenum_bot().await;
+    bench
+        .holds(
+            ADMIN_DM,
+            json!({"type": "m.room.message", "event_id": "$dm-minutes", "sender": ADMIN,
+                   "content": {"msgtype": "m.text", "body": MINUTES}}),
+        )
+        .await;
+    // minutes, their edit and a 📌 from the admin's chat: nothing taken, nothing said
+    bench
+        .deliver(
+            ADMIN_DM,
+            vec![
+                text("$dm-minutes", ADMIN, MINUTES),
+                edit(
+                    "$dm-edit",
+                    ADMIN,
+                    "$dm-minutes",
+                    &format!("{MINUTES}\nmehr"),
+                ),
+                reaction("$dm-pin", ADMIN, "$dm-minutes", "📌"),
+            ],
+        )
+        .await;
+    assert_eq!(bench.minutes("house").await, Vec::<String>::new());
+    assert_eq!(bench.pending_tops("house").await, Vec::<String>::new());
+    assert_eq!(bench.sends().await, Vec::<String>::new());
+    // their commands are answered there, the console's by the console
+    bench
+        .deliver(ADMIN_DM, vec![text("$dm-help", ADMIN, "!plenum help")])
+        .await;
+    assert_eq!(
+        bench.sends().await,
+        [format!("admin-dm say {}", help_line())]
+    );
+    bench
+        .deliver(ADMIN_DM, vec![text("$dm-status", ADMIN, "!admin status")])
+        .await;
+    let sent = bench.sends().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("admin-dm say 🤖"), "{sent:?}");
+}
+
+#[tokio::test]
 async fn which_commands_are_answered_where() {
     let bench = plenum_bot().await;
     let help = help_line();
