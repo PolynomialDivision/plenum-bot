@@ -1013,10 +1013,7 @@ fn is_pin(raw: &mxbot_common::matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent>
 /// server cannot show the message, the 📌 comes again. Taking it back takes nothing back, as
 /// deleting a `!top` does not.
 async fn on_pin(me: &UserId, engine: &PlenumEngine, event: &Event, reaction: Reaction) -> Outcome {
-    if !engine.pin_topics
-        || event.console
-        || !mxbot_common::reaction::is_one_of(&reaction.key, &[PIN])
-    {
+    if !engine.pin_topics || !mxbot_common::reaction::is_one_of(&reaction.key, &[PIN]) {
         return Outcome::Done;
     }
     let room = &event.room;
@@ -1207,6 +1204,8 @@ fn inbound(
         // a gap in the sync: what it skipped, a day back (minutes, their edits and deletions,
         // `!top` and 📌; other commands are older than they may be by then)
         .recover_messages(TOP_MAX_AGE)
+        // from an admin's direct chat only their commands: no minutes, edits or 📌 from there
+        .console_commands_only()
         .rooms(Rooms::check_command({
             let (rooms, own_room, client, pins) = (
                 Arc::clone(&rooms),
@@ -1273,8 +1272,8 @@ fn inbound(
 /// deletions from a plenum's room, and with `pins` a 📌 there ([`on_pin`]); a command there and
 /// in the bot's own room ([`OwnRoom`]);
 /// `!link` anywhere (a direct chat from an account the directory knows takes only that, and
-/// elsewhere it says where to ask). What the admin console passed from an admin's direct chat
-/// counts anyway (the pipeline).
+/// elsewhere it says where to ask). An admin's `!` text from their direct chat counts anyway
+/// (the console, `console_commands_only`); their other events there do not.
 async fn takes(
     rooms: &HashSet<OwnedRoomId>,
     own_room: &OwnRoom,
@@ -1321,11 +1320,10 @@ fn thread_of(event: &Event, said: &Said) -> String {
     said.thread_root().unwrap_or(&event.event_id).to_string()
 }
 
-/// A message in a plenum's room that is no command: taken when it is minutes. Not what the
-/// console passed from an admin's chat (commands only there), no text but `m.text`, no `!…`
-/// the bot does not know.
+/// A message in a plenum's room that is no command: taken when it is minutes. No text but
+/// `m.text`, no `!…` the bot does not know (an admin's from their chat comes here too).
 async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
-    if event.console || !said.is_text() || said.body.trim_start().starts_with('!') {
+    if !said.is_text() || said.body.trim_start().starts_with('!') {
         return;
     }
     if !minutes_from(engine, &event.sender) || !minutes::is_minutes(&said.body) {
@@ -1348,7 +1346,7 @@ async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
 /// for taken minutes the engine has the sender; for a message not taken the server is asked
 /// (while it cannot say, the edit comes again).
 async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
-    if event.console || !matches!(edit.new_content.msgtype, MessageType::Text(_)) {
+    if !matches!(edit.new_content.msgtype, MessageType::Text(_)) {
         return Outcome::Done;
     }
     if !minutes_from(engine, &event.sender) {
