@@ -32,6 +32,12 @@
 //! `patch` (only the marker line is replaced), everything else is appended. A full rewrite
 //! would go through Outline's Markdown, which does not survive every text (a literal `[x]`
 //! comes back as a checkbox).
+//!
+//! The parts, each in its own file under `engine/`: `meetings.rs` (the calendar, the meetings'
+//! steps, their commands), `close.rs` (the close of the minutes), `areas.rs` (the wiki areas),
+//! `settings.rs` (a plenum's own settings), `members.rs` (the rooms' members), `handovers.rs`
+//! (what people and admins hear about their accounts) and `chat_flow.rs` (minutes from the
+//! chat); their tests are under `engine/tests/`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

@@ -3,20 +3,13 @@ use super::*;
 use chrono::{Datelike, TimeZone};
 use mxbot_common::directory::{Link, Person as DirPerson};
 
-mod pages;
-
-mod publication;
-
-mod meetings;
-
-mod close;
-
-mod handovers;
-
-mod members;
-
 mod areas;
-
+mod close;
+mod handovers;
+mod meetings;
+mod members;
+mod pages;
+mod publication;
 mod settings;
 
 fn plenum(key: &str, name: &str, room: &str) -> Plenum {

@@ -1,7 +1,7 @@
 //! Minutes from the chat (docs/CHAT-MINUTES.md): a message that is minutes is taken, copied
 //! into a document of its own below the meeting's page, followed when it is edited or deleted,
 //! and read for decisions, tasks and postponed topics. The engine's steps for it, in an `impl`
-//! of their own; `engine.rs` calls them from its tick, its close and its commands.
+//! of their own; the engine calls them from its tick, its close and its commands.
 //!
 //! As everywhere in the bot, every step saves before its side effect: the copy's document ID
 //! before it is made, each transaction ID before it is sent. What is left to do is marked

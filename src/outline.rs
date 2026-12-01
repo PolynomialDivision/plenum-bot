@@ -1175,7 +1175,7 @@ mod collection_rules {
         let wiki = FakeOutline::with_groups(&["residents"]);
         for access in [Access::Members, Access::Private] {
             let id = wiki.add(&format!("{access:?}"), None, &[]);
-            // hourly: the collection, then the plenum's group (as engine.rs setup() does)
+            // hourly: the collection, then the plenum's group (as engine/areas.rs setup() does)
             for round in 0..3 {
                 ensure(&wiki, Some(&id), &format!("{access:?}"), access, HOUSE).await;
                 assert!(grant_group(&wiki, &id, "residents").await.unwrap());
@@ -2056,7 +2056,7 @@ mod against_outline {
                 Some(finance_group.as_str()),
             ),
         ];
-        // as engine.rs setup() does it
+        // as engine/areas.rs setup() does it
         async fn setup(
             wiki: &Outline,
             known: Option<&str>,
