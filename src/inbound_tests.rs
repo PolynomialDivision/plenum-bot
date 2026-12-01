@@ -978,6 +978,64 @@ async fn minutes_by_answer_read_as_the_senders_latest_edit() {
     );
 }
 
+/// The sender's latest edit is found on a later page of the edits too (before: only the first
+/// page was read, and a message whose first page held only another's edits counted as sent).
+#[tokio::test]
+async fn minutes_by_answer_read_the_senders_edit_from_a_later_page() {
+    let bench = plenum_bot().await;
+    let at = minutes_ago(5);
+    let edit_of = |id: &str, sender: &str, after: u64, body: &str| {
+        json!({"type": "m.room.message", "event_id": id, "sender": sender, "room_id": HOUSE,
+               "origin_server_ts": at + after,
+               "content": {"msgtype": "m.text", "body": format!("* {body}"),
+                           "m.new_content": {"msgtype": "m.text", "body": body},
+                           "m.relates_to": {"rel_type": "m.replace", "event_id": "$paged"}}})
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/relations/(%24|\$)paged/"))
+        .and(wiremock::matchers::query_param("from", "page-2"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+                edit_of("$alices-edit", ALICE, 1_000, "Protokoll, letzte Fassung"),
+            ]})),
+        )
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/relations/(%24|\$)paged/"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+                edit_of("$bens-edit", BEN, 2_000, "Bens Fassung"),
+            ], "next_batch": "page-2"})),
+        )
+        .with_priority(2)
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$paged", "sender": ALICE,
+                   "content": {"msgtype": "m.text", "body": "Notizen"}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$paged", ALICE, "Notizen"),
+                reply("$take-paged", BEN, "!minutes", "$paged"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [format!(
+            "$paged {ALICE} (taken by {BEN}): Protokoll, letzte Fassung"
+        )]
+    );
+}
+
 #[tokio::test]
 async fn a_command_the_server_sends_twice_is_answered_once() {
     let bench = plenum_bot().await;
