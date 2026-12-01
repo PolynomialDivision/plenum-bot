@@ -1113,3 +1113,50 @@ async fn an_edit_to_the_text_the_message_shows_already_is_not_sent() {
         .unwrap();
     assert_eq!(bench.server.sent().await.len(), 1);
 }
+
+/// A notice for the admins goes into the admin's direct chat only (not the stranger's, not a
+/// plenum's room), as Markdown, with the transaction ID `txn_for("{key}:{room}")` the engine's
+/// key gives; without an admin's direct chat it is an error and goes nowhere.
+#[tokio::test]
+async fn a_notice_for_the_admins_goes_into_their_direct_chats_with_the_engines_key() {
+    use crate::engine::Chat as _;
+    let bench = plenum_bot().await;
+    bench
+        .engine
+        .chat
+        .tell_admins("**Held**: two removals", "members-hold:!r:1")
+        .await
+        .unwrap();
+    let sent = bench.server.sent().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].room.as_str(), ADMIN_DM);
+    assert_eq!(
+        sent[0].content,
+        json!({"msgtype": "m.text", "body": "**Held**: two removals",
+               "format": "org.matrix.custom.html",
+               "formatted_body": "<p><strong>Held</strong>: two removals</p>",
+               "m.mentions": {}})
+    );
+    let txns: Vec<String> = (bench.server.server().server().received_requests().await)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "PUT" && r.url.path().contains("/send/"))
+        .map(|r| r.url.path().rsplit('/').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        txns,
+        [mxbot_common::send::txn_for(&format!("members-hold:!r:1:{ADMIN_DM}")).to_string()]
+    );
+
+    // no admin with a direct chat: an error, nothing sent
+    let nobody = MatrixChat::new(
+        bench.bot.client.clone(),
+        mxbot_common::admin::Admins::new([user("@nobody:example.org").to_owned()].into()),
+        bench.bot.privacy(),
+    );
+    assert!(nobody
+        .tell_admins("**Held**", "members-hold:!r:2")
+        .await
+        .is_err());
+    assert_eq!(bench.server.sent().await.len(), 1);
+}
