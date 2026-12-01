@@ -10,9 +10,12 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use mxbot_common::membership::{Notices, Remembered};
-
-use crate::{calendar::Occurrence, config::Publication, schedule::MeetingKey};
+use crate::{
+    calendar::Occurrence,
+    config::Publication,
+    membership::{Notices, Remembered},
+    schedule::MeetingKey,
+};
 
 /// Meetings kept per plenum; older ones are dropped (their protocols stay in Outline).
 const KEEP_MEETINGS: usize = 60;

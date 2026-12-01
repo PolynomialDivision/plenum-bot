@@ -11,9 +11,10 @@ use mxbot_common::{
     config::{MatrixConfig, SecurityConfig},
     directory::DirectoryConfig,
     matrix_sdk::ruma::{OwnedRoomId, OwnedUserId},
-    membership::Grace,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::membership::Grace;
 
 /// Environment variable with the Outline API key (overrides `[outline] api_key`).
 pub const API_KEY_ENV: &str = "OUTLINE_API_KEY";
@@ -169,7 +170,7 @@ pub const HANDOVER_DAYS_MAX: u32 = 365;
 pub const STAY_REMINDER_DAYS_MAX: u32 = 365;
 
 /// The rooms of plenums with a group follow it: the chosen account of each member is invited,
-/// accounts of nobody in it are removed (mxbot-common `membership`).
+/// accounts of nobody in it are removed (`crate::membership`).
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct MembersConfig {
@@ -184,7 +185,7 @@ pub struct MembersConfig {
     /// `house-matrix-accounts`), for that message and the answer to `!link`.
     pub choose_url: Option<String>,
     /// After a member chose an account, their other accounts in a room stay this many days
-    /// after the chosen one joined it (mxbot-common `membership::Grace`)…
+    /// after the chosen one joined it (`crate::membership::Grace`)…
     pub handover_days: u32,
     /// …and this many days at most after the bot first saw the choice, joined or not.
     pub handover_max_days: u32,

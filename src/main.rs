@@ -26,6 +26,7 @@ mod former;
 mod inbound_tests;
 mod link_delivery;
 mod linking;
+mod membership;
 mod minutes;
 mod outline;
 mod page;
@@ -70,7 +71,6 @@ use mxbot_common::{
         Client, Room, RoomMemberships, RoomState,
     },
     media::Attachment,
-    membership::Member,
     outbox::memory::MemoryStore,
     pins::{self, PinOutcome, Pins},
     private,
@@ -85,6 +85,7 @@ use crate::{
     engine::{Chat, ChatMessage, Engine, Notice, Origin, Scope, Sender},
     link_delivery::LinkChat,
     linking::LinkDesk,
+    membership::Member,
     outline::Outline,
     state::State,
 };

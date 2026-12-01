@@ -11,7 +11,7 @@ Nextcloud calendar. Design: docs/PLENUM-PAGES.md. With `[minutes] from_chat` min
 a message in the room are taken into the wiki too (docs/CHAT-MINUTES.md).
 
 A plenum may belong to a directory group (`group`): its room's members follow the group
-(`[directory]`, `[members]`; mxbot-common `membership`, house-infra docs/HOUSE-DIRECTORY.md),
+(`[directory]`, `[members]`; `src/membership.rs`, house-infra docs/HOUSE-DIRECTORY.md),
 and the group writes in its collection (`access`: `house` everyone writes, `members` everyone
 reads and the group writes, `private` only the group; "everyone" is the house plenum's group
 in the wiki, "In Outline": the house group). With `manage_room = false` on a plenum the

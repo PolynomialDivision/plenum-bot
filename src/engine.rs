@@ -23,7 +23,7 @@
 //! protocols are filed under, and an overview the bot writes anew whenever it changes (the
 //! next dates, open tasks, the latest decisions). Open tasks of a closed protocol go into the
 //! next one as a checklist. A plenum with a group also keeps its room's members in line with
-//! it (`sync_members`, mxbot-common `membership`): one account per person and room, the one
+//! it (`sync_members`, `crate::membership`): one account per person and room, the one
 //! they chose, with a handover for the others that never removes a person's last account in
 //! the room (the chosen one is invited once more per handover when it is not there, and the
 //! others stay while it is neither joined nor invited).
@@ -46,7 +46,6 @@ use mxbot_common::{
     admin::Admins,
     directory::{Choice, Contact, Invalid, People, Snapshot},
     matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId},
-    membership::{self, Confirm, Gate, Member, Presence, Rule},
 };
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -62,7 +61,9 @@ use crate::{
     calendar::Occurrence,
     commands::{Command, When},
     config::{self, Access, Messages, PdfConfig, Plenum, Publication},
-    former, page, plenum_settings,
+    former,
+    membership::{self, Confirm, Gate, Member, Presence, Rule},
+    page, plenum_settings,
     protocol::{self, PdfNote},
     schedule::{self, MeetingKey},
     state::{Carried, CarriedTopic, LinkMessage, Meeting, State, Top},
@@ -3001,7 +3002,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .collect()
     }
 
-    /// The rooms of plenums with a group follow it (mxbot-common `membership`): the chosen
+    /// The rooms of plenums with a group follow it (`crate::membership`): the chosen
     /// account of everyone in a plenum's group (and its `require_group`) is invited once and
     /// is the one that stays; their other accounts stay for the handover (`grace`, and after
     /// it while the chosen one is neither joined nor invited), all of them while they have not
@@ -3667,7 +3668,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 }
 
-/// The rule of a plenum's room (mxbot-common `membership::Rule`): its group, and who of it
+/// The rule of a plenum's room (`crate::membership::Rule`): its group, and who of it
 /// counts: its `require_group`. A kitchen (access `members`) that requires the house's group
 /// (`house`, the default) takes the members who live here, so `subtenant_groups` count too;
 /// the house plenum's room (its own group, no requirement) and a private plenum's (finance)
@@ -6205,7 +6206,7 @@ mod tests {
         }
     }
 
-    // ── The rooms' members (mxbot-common `membership`) ───────────────────────────
+    // ── The rooms' members (`crate::membership`) ─────────────────────────────────
 
     /// Someone in the directory who has not chosen an account: house account `@<name>:x`.
     fn unchosen(name: &str, groups: &[&str]) -> DirPerson {
