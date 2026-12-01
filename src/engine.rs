@@ -359,6 +359,9 @@ pub struct Engine<W, C> {
     accounts_by_name: std::sync::Mutex<HashMap<String, Option<OwnedUserId>>>,
     /// `[minutes]`: minutes from the chat (`chat_flow.rs`).
     pub minutes: config::MinutesConfig,
+    /// `[topics] pin_reaction`: 📌 on a message in a plenum's room makes it a topic, as `!top`
+    /// as a reply to it does ([`Self::pin`]).
+    pub pin_topics: bool,
     pub(crate) state: Mutex<State>,
     state_path: PathBuf,
     /// The plenums whose area was checked since the start: a restart (a deploy with a new
@@ -417,6 +420,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             calendar_url: None,
             accounts_by_name: std::sync::Mutex::new(HashMap::new()),
             minutes: config::MinutesConfig::default(),
+            pin_topics: true,
             state: Mutex::new(state),
             state_path,
             areas_checked: std::sync::Mutex::new(HashSet::new()),
@@ -584,7 +588,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
         let mut st = self.state.lock().await;
         let answer = match cmd {
-            Command::Help => help(),
+            Command::Help => help(self.pin_topics),
             // `!minutes` as a reply: the message it answers is minutes
             Command::Overview(key) if origin.replied.is_some() => {
                 self.take_command(&mut st, room, sender, key.as_deref(), None, origin, now)
@@ -662,8 +666,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 }
 
-pub fn help() -> String {
-    "📋 **Plenum bot**\n\n\
+/// The help (`!plenum help`); `pin`: with the line for 📌 ([`Engine::pin_topics`]).
+pub fn help(pin: bool) -> String {
+    let pin = if pin {
+        "📌 on a message: the same as replying to it with `!top`\n"
+    } else {
+        ""
+    };
+    format!(
+        "📋 **Plenum bot**\n\n\
      Each meeting has a page in the wiki: its topics, prepared there, and its minutes. Add a \
      topic as a heading under \"Topics\"; at the plenum its result goes after \"Result:\", \
      a decision as a line starting with \"Decision:\". A topic whose result stays empty \
@@ -671,6 +682,7 @@ pub fn help() -> String {
      `!plenum`: the next plenum and its page\n\
      `!top <topic>`: a topic onto the next page (the next lines: what it is about); or reply \
      to a message with `!top`\n\
+     {pin}\
      `!plenum settings`: what the bot posts here and when (`!plenum set <name> <value>`, \
      `!plenum reset <name>`)\n\
      `!minutes done`: close the page now (result, decisions, PDF)\n\
@@ -688,7 +700,7 @@ pub fn help() -> String {
      The meetings are in the plenum's Nextcloud calendar: add, move or cancel them there, or \
      make a series; the bot follows it. With several plenums in a room, add the key: \
      `!top kitchen-floor-1 dishwasher`."
-        .to_owned()
+    )
 }
 
 /// Shared by the tests of this module.

@@ -213,16 +213,21 @@ pub(crate) async fn plenum_bot() -> Bench {
 /// [`plenum_bot`] whose ledger was made `since` (it ran then): a recovery hands over what came
 /// after.
 pub(crate) async fn plenum_bot_with_ledger(since: Option<SystemTime>) -> Bench {
-    plenum_bot_with(since, false).await
+    plenum_bot_with(since, false, true).await
+}
+
+/// [`plenum_bot`] with `[topics] pin_reaction = false`.
+pub(crate) async fn plenum_bot_without_pins() -> Bench {
+    plenum_bot_with(None, false, false).await
 }
 
 /// [`plenum_bot`] whose pipeline's clock goes with tokio's (for a test that waits for an event
 /// to come again).
 pub(crate) async fn plenum_bot_on_tokio_clock() -> Bench {
-    plenum_bot_with(None, true).await
+    plenum_bot_with(None, true, true).await
 }
 
-async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool) -> Bench {
+async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool, pins: bool) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let security = mxbot_common::testing::security(SECURITY);
@@ -285,6 +290,7 @@ async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool) -> Bench 
     );
     engine.minutes.from_chat = true;
     engine.keep = [user(KEEPER).to_owned()].into();
+    engine.pin_topics = pins;
     let engine = Arc::new(engine);
     let link_desk = Arc::new(LinkDesk::new(
         Some(b"test-key".to_vec()),
@@ -439,7 +445,7 @@ fn describe(sent: &Sent) -> String {
 
 /// The first line of `!plenum help`.
 fn help_line() -> String {
-    crate::engine::help().lines().next().unwrap().to_owned()
+    crate::engine::help(true).lines().next().unwrap().to_owned()
 }
 
 #[tokio::test]
@@ -629,7 +635,7 @@ async fn an_edit_by_another_makes_no_minutes_of_a_message() {
 
 /// While on, `/event` answers 503 (a homeserver restarting); above every other answer.
 #[derive(Clone, Default)]
-struct EventsDown(Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct EventsDown(pub(crate) Arc<std::sync::atomic::AtomicBool>);
 
 impl wiremock::Match for EventsDown {
     fn matches(&self, request: &wiremock::Request) -> bool {

@@ -2324,7 +2324,7 @@ async fn a_carried_topic_the_bot_cannot_see_on_the_page_is_written_once() {
 
 #[test]
 fn the_help_has_the_chat_minutes() {
-    let h = help();
+    let h = help(true);
     for cmd in [
         "`!minutes` as a reply",
         "`!minutes undo`",

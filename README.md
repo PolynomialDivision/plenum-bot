@@ -182,6 +182,7 @@ container's `TZ`.
 | `!minutes link` | only the link to them |
 | `!minutes full` | the summary again, as usual |
 | `!top` as a reply | the message it answers is the topic (by its author) |
+| 📌 on a message | the same as `!top` as a reply to it, answered in reply to the message (`[topics] pin_reaction`, on by default). Not on the bot's own messages, only on text; a second 📌 or `!top` for the same message adds nothing (a second 📌 gets no answer). Taking the 📌 back takes nothing back, as deleting a `!top` does not |
 | `!minutes` as a reply | the message it answers is the minutes (with `[minutes] from_chat`; below); `!minutes <day>`: of that day's meeting, also to move filed minutes (for the same people as `undo`) |
 | `!minutes`, a line break, the minutes | the same in one message |
 | `!minutes undo` | as a reply, or for your latest: not the minutes after all (its sender, who filed it, the organizers, the admins) |
@@ -197,9 +198,9 @@ server: `!link <username>`.
 
 Several plenums in one room: the key goes along, `!top kitchen-floor-1 dishwasher` (in a room
 with one plenum its key is no key: `!top house rules` is the topic "house rules"). Commands
-older than 15 minutes (sent while the bot was away) are left alone, except `!top`: a topic sent
-up to a day before the bot reads it (at its start, or from a gap in its sync) is taken, and the
-answer says for which meeting. `!minutes`
+older than 15 minutes (sent while the bot was away) are left alone, except `!top` and 📌: a
+topic sent up to a day before the bot reads it (at its start, or from a gap in its sync) is
+taken, and the answer says for which meeting. `!minutes`
 alone (no reply) is the overview, as `!plenum`.
 
 ## Minutes from the chat

@@ -44,6 +44,24 @@ pub struct Config {
     /// as `[pages]`.
     #[serde(default)]
     pub minutes: MinutesConfig,
+    /// Topics from the chat besides `!top`. Top-level for the same reason as `[pages]`.
+    #[serde(default)]
+    pub topics: TopicsConfig,
+}
+
+/// `[topics]`: on by default.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct TopicsConfig {
+    /// 📌 on a message in a plenum's room makes it a topic, as `!top` as a reply to it does;
+    /// false: 📌 does nothing.
+    pub pin_reaction: bool,
+}
+
+impl Default for TopicsConfig {
+    fn default() -> Self {
+        Self { pin_reaction: true }
+    }
 }
 
 /// The longest `[minutes] wait_days` and `nudge_days`.
@@ -880,6 +898,7 @@ readers = ["calendar-bot"]
         c.members.check().unwrap();
         c.minutes.check().unwrap();
         assert!(!c.minutes.from_chat, "off unless switched on");
+        assert!(c.topics.pin_reaction);
     }
 
     #[test]
@@ -898,6 +917,20 @@ readers = ["calendar-bot"]
         let c = parse(&format!("[minutes]\nwait_days = 31\n{plenum}"));
         assert!(c.minutes.check().is_err());
         let wrong = format!("{BASE}[minutes]\nfrom_chats = true\n{plenum}");
+        assert!(
+            toml::from_str::<Config>(&wrong).is_err(),
+            "unknown keys refused"
+        );
+    }
+
+    #[test]
+    fn a_pin_is_a_topic_unless_switched_off() {
+        let plenum = "[[plenum]]\nkey = \"house\"\nname = \"House plenum\"\n\
+                      room = \"!house:example.org\"\ncollection = \"House plenum\"\n";
+        assert!(parse(plenum).topics.pin_reaction);
+        let off = parse(&format!("[topics]\npin_reaction = false\n{plenum}"));
+        assert!(!off.topics.pin_reaction);
+        let wrong = format!("{BASE}[topics]\npin = false\n{plenum}");
         assert!(
             toml::from_str::<Config>(&wrong).is_err(),
             "unknown keys refused"

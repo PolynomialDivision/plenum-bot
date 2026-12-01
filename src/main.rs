@@ -54,21 +54,23 @@ use mxbot_common::{
     admin::Admins,
     command::{Commands, Spec},
     dispatch::{
-        self, Call, Edit, Event, InboundBuilder, Kind, Original, Outcome, Read, Redaction, Rooms,
-        Said,
+        self, Call, Edit, Event, InboundBuilder, Kind, Original, Outcome, Reaction, Read,
+        Redaction, Rooms, Said,
     },
     format::{Message, Text},
     live::{Edited, Given, Live, View},
     matrix_sdk::{
         room::RoomMember,
         ruma::{
+            api::error::ErrorKind,
             events::{
                 room::message::{
                     MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
                 },
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             },
-            OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, UserId,
+            EventId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId,
+            UserId,
         },
         Client, Room, RoomMemberships, RoomState,
     },
@@ -481,6 +483,7 @@ async fn main() -> Result<()> {
         state_path,
     );
     engine.minutes = config.minutes.clone();
+    engine.pin_topics = config.topics.pin_reaction;
     // never removed from a room, and never taken as minutes by themselves
     engine.keep = keep;
     if !config.calendar.web_url.trim().is_empty() {
@@ -924,35 +927,129 @@ async fn replied_topic(
     let Some(Relation::Reply(reply)) = &said.content.relates_to else {
         return None;
     };
-    let event = match room.event(&reply.in_reply_to.event_id, None).await {
-        Ok(e) => e,
+    let topic = match topic_of(room, &reply.in_reply_to.event_id).await {
+        Ok(topic) => topic?,
         Err(e) => {
             warn!("The message a !top answers could not be read: {e}");
             return None;
         }
     };
+    let command = match key {
+        Some(k) => format!("!top {k} {}", topic.text),
+        None => format!("!top {}", topic.text),
+    };
+    Some((command, topic.author))
+}
+
+/// A message as a topic (`!top` as a reply to it, 📌 on it).
+struct Topic {
+    /// Its text, trimmed.
+    text: String,
+    /// The name the room shows for its sender.
+    author: String,
+    sender: OwnedUserId,
+    /// Its thread's root, or the message itself.
+    thread: OwnedEventId,
+}
+
+/// The message `target` in `room` as a topic, read from the server. None: no text (media, a
+/// notice, an empty or deleted message) or not there; Err: the server could not say.
+async fn topic_of(
+    room: &Room,
+    target: &EventId,
+) -> Result<Option<Topic>, mxbot_common::matrix_sdk::Error> {
+    let event = match room.event(target, None).await {
+        Ok(e) => e,
+        Err(e) if matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
     let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
         SyncMessageLikeEvent::Original(original),
     ))) = event.raw().deserialize()
     else {
-        return None;
+        return Ok(None);
     };
+    let thread = mxbot_common::send::thread_root(&original);
     let Some(Read::Said(said)) = dispatch::read_message(original.content) else {
-        return None;
+        return Ok(None);
     };
-    let topic = said.body.trim();
-    if !said.is_text() || topic.is_empty() {
-        return None;
+    let text = said.body.trim();
+    if !said.is_text() || text.is_empty() {
+        return Ok(None);
     }
     let author = mxbot_common::format::fetch_names(room, &[original.sender.as_str()])
         .await
         .remove(original.sender.as_str())
         .unwrap_or_else(|| original.sender.localpart().to_owned());
-    let command = match key {
-        Some(k) => format!("!top {k} {topic}"),
-        None => format!("!top {topic}"),
+    Ok(Some(Topic {
+        text: text.to_owned(),
+        author,
+        sender: original.sender,
+        thread,
+    }))
+}
+
+/// The reaction that makes a message a topic ([`on_pin`]).
+const PIN: &str = "📌";
+
+/// Whether a reaction event (as it came) is a [`PIN`].
+fn is_pin(raw: &mxbot_common::matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent>) -> bool {
+    raw.get_field::<serde_json::Value>("content")
+        .ok()
+        .flatten()
+        .and_then(|content| {
+            (content["m.relates_to"]["key"].as_str())
+                .map(|key| mxbot_common::reaction::is_one_of(key, &[PIN]))
+        })
+        .unwrap_or(false)
+}
+
+/// 📌 on a message in a plenum's room (`[topics] pin_reaction`): the message is a topic, as
+/// `!top` as a reply to it makes it, and the bot answers as it does there, in reply to the
+/// message. Nothing when the topic is there already (a second 📌, a `!top` for it), for the
+/// bot's own messages (a 📌 there keeps a link at hand) and for anything but text. While the
+/// server cannot show the message, the 📌 comes again. Taking it back takes nothing back, as
+/// deleting a `!top` does not.
+async fn on_pin(me: &UserId, engine: &PlenumEngine, event: &Event, reaction: Reaction) -> Outcome {
+    if !engine.pin_topics
+        || event.console
+        || !mxbot_common::reaction::is_one_of(&reaction.key, &[PIN])
+    {
+        return Outcome::Done;
+    }
+    let room = &event.room;
+    let topic = match topic_of(room, &reaction.target).await {
+        Ok(Some(topic)) if topic.sender != me => topic,
+        Ok(_) => return Outcome::Done,
+        Err(e) => {
+            warn!("The message a 📌 is on could not be read (asked again later): {e}");
+            return Outcome::RetryIn(private::ASK_AGAIN);
+        }
     };
-    Some((command, author))
+    let Some(answer) = engine
+        .pin(
+            room.room_id(),
+            &topic.author,
+            &topic.text,
+            chrono::Utc::now(),
+        )
+        .await
+    else {
+        return Outcome::Done;
+    };
+    info!(room = %room.room_id(), "A message with 📌 is a topic");
+    let content = if topic.thread == reaction.target {
+        message(&answer, &[]).reply_to(&reaction.target)
+    } else {
+        message(&answer, &[]).thread_reply(&topic.thread, &reaction.target)
+    };
+    let key = SendKey::new("plenum:pin", &event.event_id);
+    if let Err(e) = send::post(room, &content, &key).await {
+        error!("Answering in {} failed: {e}", room.room_id());
+    }
+    Outcome::Done
 }
 
 /// The text of a message `read_message` read: a new text message's (its reply fallback
@@ -1105,19 +1202,22 @@ fn inbound(
         .commands(COMMANDS)
         .max_age(Kind::Command, COMMAND_MAX_AGE)
         .max_age_of("top", TOP_MAX_AGE)
+        // a 📌 is a `!top` (`on_pin`): as old as one may be
+        .max_age(Kind::Reaction, TOP_MAX_AGE)
         // a gap in the sync: what it skipped, a day back (minutes, their edits and deletions,
-        // `!top`; other commands are older than they may be by then)
+        // `!top` and 📌; other commands are older than they may be by then)
         .recover_messages(TOP_MAX_AGE)
         .rooms(Rooms::check_command({
-            let (rooms, own_room, client) = (
+            let (rooms, own_room, client, pins) = (
                 Arc::clone(&rooms),
                 Arc::clone(own_room),
                 bot.client.clone(),
+                engine.pin_topics,
             );
             move |event: Event, kind: Kind, call: Option<Call>| {
                 let (rooms, own_room, client) =
                     (Arc::clone(&rooms), Arc::clone(&own_room), client.clone());
-                async move { takes(&rooms, &own_room, &client, &event, kind, call).await }
+                async move { takes(&rooms, &own_room, &client, &event, kind, call, pins).await }
             }
         }))
         .on_message({
@@ -1146,6 +1246,13 @@ fn inbound(
                 async move { on_command(&bot, &engine, &link_desk, &rooms, &event, command.said).await }
             }
         })
+        .on_reaction({
+            let (me, engine) = (bot.user_id.clone(), Arc::clone(engine));
+            move |event: Event, reaction: Reaction| {
+                let (me, engine) = (me.clone(), Arc::clone(&engine));
+                async move { on_pin(&me, &engine, &event, reaction).await }
+            }
+        })
         // A deleted minutes message is withdrawn (docs/CHAT-MINUTES.md).
         .on_redaction({
             let engine = Arc::clone(engine);
@@ -1163,7 +1270,8 @@ fn inbound(
 }
 
 /// Whether the bot takes an event of `kind` from its room: minutes (messages), their edits and
-/// deletions from a plenum's room; a command there and in the bot's own room ([`OwnRoom`]);
+/// deletions from a plenum's room, and with `pins` a 📌 there ([`on_pin`]); a command there and
+/// in the bot's own room ([`OwnRoom`]);
 /// `!link` anywhere (a direct chat from an account the directory knows takes only that, and
 /// elsewhere it says where to ask). What the admin console passed from an admin's direct chat
 /// counts anyway (the pipeline).
@@ -1174,12 +1282,14 @@ async fn takes(
     event: &Event,
     kind: Kind,
     call: Option<Call>,
+    pins: bool,
 ) -> bool {
     let room = event.room.room_id();
     match kind {
         Kind::Message | Kind::Command | Kind::Edit | Kind::Redaction if rooms.contains(room) => {
             true
         }
+        Kind::Reaction => pins && rooms.contains(room) && is_pin(&event.raw),
         Kind::Command => {
             is_link(call.as_ref()) || takes_commands(room, own_room.id(client).await.as_deref())
         }

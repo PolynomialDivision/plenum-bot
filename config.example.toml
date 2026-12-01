@@ -80,6 +80,10 @@ nudge_days = 2      # one reminder that no minutes came, this long after the mee
 pin = true          # pin the latest minutes message in the room
 template = true     # post the fill-in template after the reminder (messages all only)
 
+# Topics from the chat besides `!top`.
+[topics]
+pin_reaction = true   # 📌 on a message makes it a topic, as `!top` as a reply to it (false: 📌 does nothing)
+
 [[plenum]]
 key = "house"
 name = "House plenum"

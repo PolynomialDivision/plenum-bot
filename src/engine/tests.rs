@@ -9,6 +9,7 @@ mod handovers;
 mod meetings;
 mod members;
 mod pages;
+mod pins;
 mod publication;
 mod settings;
 

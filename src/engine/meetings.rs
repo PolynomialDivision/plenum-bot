@@ -786,21 +786,25 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// A chat item into a page made already: a topic block on a page written in topics, an
-    /// agenda line on one of the old template. None: the page is gone.
-    async fn add_top_to(&self, doc_id: &str, top: &Top) -> Result<Option<()>> {
+    /// agenda line on one of the old template. None: the page is gone; `Some(false)`: the item
+    /// is on it already.
+    async fn add_top_to(&self, doc_id: &str, top: &Top) -> Result<Option<bool>> {
         let Some(doc) = self.wiki.doc(doc_id).await? else {
             return Ok(None);
         };
         if !page::has_topics(&doc.text) {
-            return self.add_lines(doc_id, &[protocol::top_line(top)]).await;
+            let line = protocol::top_line(top);
+            let new = !protocol::contains_line(&doc.text, &line);
+            return Ok(self.add_lines(doc_id, &[line]).await?.map(|()| new));
         }
         let block = page::topic_block(top);
         // after a restart the same item is not added twice (its heading and its author)
         let head: String = block.split("\n\n").take(2).collect::<Vec<_>>().join("\n\n");
-        if !protocol::contains_line(&doc.text, &head) {
-            self.add_block(&doc, &block).await?;
+        if protocol::contains_line(&doc.text, &head) {
+            return Ok(Some(false));
         }
-        Ok(Some(()))
+        self.add_block(&doc, &block).await?;
+        Ok(Some(true))
     }
 
     /// Agenda lines into a protocol people may be writing in: each in place of the marker
@@ -1067,9 +1071,46 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         text: &str,
         now: DateTime<Utc>,
     ) -> String {
+        self.add_topic(st, p, &sender.name, text, now).await.0
+    }
+
+    /// 📌 on a message in `room` ([`Engine::pin_topics`]): the message (`text`, by its author
+    /// `by`) is a topic, as `!top` as a reply to it makes it, with the same answer. None when
+    /// there is nothing to say: the topic is there already (a second 📌, a `!top` for the same
+    /// message).
+    pub async fn pin(
+        &self,
+        room: &RoomId,
+        by: &str,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let mut st = self.state.lock().await;
+        let answer = match self.pick(room, None) {
+            Ok(p) => match self.add_topic(&mut st, p, by, text, now).await {
+                (answer, true) => Some(answer),
+                (_, false) => None,
+            },
+            Err(e) => Some(e),
+        };
+        self.save_or_log(&st).await;
+        answer
+    }
+
+    /// A topic `text` by `by` onto the next page of `p` (`!top`, 📌): the answer, and whether
+    /// it is worth saying (false: the topic was there already). The same topic (its text and
+    /// author) is not added twice, neither while it waits for the page nor on the page.
+    pub(super) async fn add_topic(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        by: &str,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> (String, bool) {
         let top = Top {
             text: text.to_owned(),
-            by: sender.name.clone(),
+            by: by.to_owned(),
             at: now,
         };
         // The open protocol of the next meeting, if it exists already.
@@ -1087,12 +1128,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 })
         });
         let Some((key, doc_id, link)) = target else {
-            st.plenums
+            let pending = &mut st
+                .plenums
                 .get_mut(&p.key)
                 .expect("next_meeting made it")
-                .pending_tops
-                .push(top);
-            return match self.next_meeting(st, p, now) {
+                .pending_tops;
+            let new = !pending.iter().any(|t| t.text == top.text && t.by == top.by);
+            if new {
+                pending.push(top);
+            }
+            let answer = match self.next_meeting(st, p, now) {
                 Some((_, start)) => format!(
                     "📝 Noted for {} on {}. The topic goes onto its page as soon as the page is open.",
                     p.name,
@@ -1100,21 +1145,28 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 ),
                 None => format!("📝 Noted. {} has no meeting in the calendar yet; the topic goes onto the next page.", p.name),
             };
+            return (answer, new);
         };
         match self.add_top_to(&doc_id, &top).await {
-            Ok(Some(())) => {
-                info!(plenum = %p.key, meeting = %key, "Agenda item added");
-                match link {
+            Ok(Some(new)) => {
+                if new {
+                    info!(plenum = %p.key, meeting = %key, "Agenda item added");
+                }
+                let answer = match link {
                     Some(link) => format!("✅ On the page: {link}"),
                     None => "✅ On the page. The meeting is confidential: its page is in the \
                              wiki, not here."
                         .to_owned(),
-                }
+                };
+                (answer, new)
             }
-            Ok(None) => "⚠️ The minutes were deleted. Please ask the admins.".to_owned(),
+            Ok(None) => (
+                "⚠️ The minutes were deleted. Please ask the admins.".to_owned(),
+                true,
+            ),
             Err(e) => {
                 warn!(plenum = %p.key, "Agenda item: {e:#}");
-                "⚠️ The item could not be added just now. Please write it into the minutes directly, or try again in a moment.".to_owned()
+                ("⚠️ The item could not be added just now. Please write it into the minutes directly, or try again in a moment.".to_owned(), true)
             }
         }
     }
