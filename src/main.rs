@@ -57,10 +57,9 @@ use mxbot_common::{
     format::{Message, Text},
     live::{Edited, Given, Live, View},
     matrix_sdk::{
-        room::{IncludeRelations, RelationsOptions, RoomMember},
+        room::RoomMember,
         ruma::{
             events::{
-                relation::RelationType,
                 room::message::{
                     MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
                 },
@@ -1008,24 +1007,6 @@ fn minutes_target(said: &Said, command: &Command, from_chat: bool) -> Option<Own
     said.thread_root().filter(|_| about_minutes).cloned()
 }
 
-/// The text `original` shows now: its sender's latest edit among `edits`, else None.
-fn latest_edit(
-    original: &OriginalSyncRoomMessageEvent,
-    edits: impl IntoIterator<Item = OriginalSyncRoomMessageEvent>,
-) -> Option<String> {
-    edits
-        .into_iter()
-        .filter(|e| e.sender == original.sender)
-        .filter_map(|e| match text_of(&e.content) {
-            Some((Some(target), body)) if target == original.event_id => {
-                Some((e.origin_server_ts, body))
-            }
-            _ => None,
-        })
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, body)| body)
-}
-
 /// A message of the room as the bot can read it.
 async fn room_message(room: &Room, id: &OwnedEventId) -> Option<OriginalSyncRoomMessageEvent> {
     let event = match room.event(id, None).await {
@@ -1043,28 +1024,16 @@ async fn room_message(room: &Room, id: &OwnedEventId) -> Option<OriginalSyncRoom
     }
 }
 
-/// The edits of `original` the homeserver has (the newest ten; decrypted by the SDK). None
-/// read: the message counts as it was sent.
-async fn edits_of(
-    room: &Room,
-    original: &OriginalSyncRoomMessageEvent,
-) -> Vec<OriginalSyncRoomMessageEvent> {
-    let opts = RelationsOptions {
-        include_relations: IncludeRelations::RelationsOfType(RelationType::Replacement),
-        ..Default::default()
-    };
-    match room.relations(original.event_id.clone(), opts).await {
-        Ok(relations) => (relations.chunk.iter())
-            .filter_map(|e| match e.raw().deserialize() {
-                Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-                    SyncMessageLikeEvent::Original(edit),
-                ))) => Some(edit),
-                _ => None,
-            })
-            .collect(),
+/// The text `original` shows now: its sender's latest edit to text, as the server has the
+/// edits; None: not edited, or the edits could not be read (the message counts as it was sent).
+async fn latest_edit(room: &Room, original: &OriginalSyncRoomMessageEvent) -> Option<String> {
+    match dispatch::edits(room, &original.event_id, &original.sender).await {
+        Ok(edits) => (edits.into_iter())
+            .find(|e| matches!(e.edit.new_content.msgtype, MessageType::Text(_)))
+            .map(|e| e.edit.body),
         Err(e) => {
             warn!("The edits of a message could not be read (taken as it was sent): {e}");
-            Vec::new()
+            None
         }
     }
 }
@@ -1098,7 +1067,7 @@ async fn replied_minutes(
     let Some((None, body)) = text_of(&original.content) else {
         return Err("Only a text message can be minutes.".to_owned());
     };
-    let body = latest_edit(&original, edits_of(room, &original).await).unwrap_or(body);
+    let body = latest_edit(room, &original).await.unwrap_or(body);
     Ok(Some(ChatMessage {
         event: original.event_id.to_string(),
         thread: mxbot_common::send::thread_root(&original).to_string(),
@@ -1639,45 +1608,6 @@ mod tests {
         assert_eq!(
             minutes_target(&said(&ev), &bare, true).unwrap().as_str(),
             "$other"
-        );
-    }
-
-    #[test]
-    fn a_message_reads_as_its_senders_latest_edit() {
-        let original = message_event(serde_json::json!({"msgtype": "m.text", "body": "Notes"}));
-        let edit =
-            |sender: &str, at: u64, target: &str, body: &str| -> OriginalSyncRoomMessageEvent {
-                serde_json::from_value(serde_json::json!({
-                    "type": "m.room.message",
-                    "event_id": format!("$edit{at}"),
-                    "sender": sender,
-                    "origin_server_ts": at,
-                    "content": {
-                        "msgtype": "m.text",
-                        "body": format!("* {body}"),
-                        "m.new_content": {"msgtype": "m.text", "body": body},
-                        "m.relates_to": {"rel_type": "m.replace", "event_id": target},
-                    },
-                }))
-                .unwrap()
-            };
-        let anna = "@anna:example.org";
-        assert_eq!(latest_edit(&original, Vec::new()), None);
-        let edits = vec![
-            edit(anna, 1_800_000_002_000, "$new", "Protokoll, zweite Fassung"),
-            edit(anna, 1_800_000_001_000, "$new", "Protokoll, erste Fassung"),
-            // not the sender's, and not of this message
-            edit(
-                "@ben:example.org",
-                1_800_000_009_000,
-                "$new",
-                "Bens Fassung",
-            ),
-            edit(anna, 1_800_000_009_000, "$else", "eine andere Nachricht"),
-        ];
-        assert_eq!(
-            latest_edit(&original, edits).as_deref(),
-            Some("Protokoll, zweite Fassung")
         );
     }
 
