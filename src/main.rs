@@ -74,7 +74,6 @@ use mxbot_common::{
     outbox::memory::MemoryStore,
     pins::{self, PinOutcome, Pins},
     private,
-    rooms::admin_dm_partner,
     send::{self, SendKey},
     supervise::{supervise_ticking, Alive},
     Bot,
@@ -333,25 +332,15 @@ impl Chat for MatrixChat {
     }
 
     async fn tell_admins(&self, markdown: &str, key: &str) -> Result<()> {
-        let rooms: Vec<Room> = self
-            .client
-            .joined_rooms()
-            .into_iter()
-            .filter(|r| admin_dm_partner(r, &self.admins.current()).is_some())
-            .collect();
-        if rooms.is_empty() {
-            anyhow::bail!("no admin has a direct chat with me");
-        }
-        let mut sent = false;
-        for room in &rooms {
-            match self.send_keyed(room, markdown, key).await {
-                Ok(()) => sent = true,
-                Err(e) => warn!(room = %room.room_id(), "A notice to an admin failed: {e:#}"),
-            }
-        }
-        if !sent {
-            anyhow::bail!("no admin's direct chat took the notice");
-        }
+        // the ID as before: txn_for("{key}:{room}")
+        let key = SendKey::made(key);
+        send::tell_admins(
+            &self.client,
+            &self.admins.current(),
+            &message(markdown, &[]),
+            &key,
+        )
+        .await?;
         Ok(())
     }
 
