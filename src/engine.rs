@@ -341,7 +341,8 @@ pub struct Engine<W, C> {
     /// How old the directory's last good read may be before no room changes
     /// (`[directory] stale_after_minutes`).
     pub stale_after: std::time::Duration,
-    /// `[members] subtenant_groups`: they live here too, for the kitchens' rooms ([`room_rule`]).
+    /// `[members] subtenant_groups`: they live here too, for the kitchens' rooms
+    /// ([`members::room_rule`]).
     pub subtenant_groups: Vec<String>,
     /// `[members] stay_reminder_days`: the admins hear of a stay's end this many days before
     /// ([`crate::stay`]).
