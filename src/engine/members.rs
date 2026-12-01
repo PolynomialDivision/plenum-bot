@@ -2,6 +2,7 @@
 //! managed rooms, the removals held for an admin (`!members`, `!members confirm`) and
 //! the end of a stay.
 
+use super::handovers::HandoverNews;
 use super::*;
 
 impl<W: Wiki, C: Chat> Engine<W, C> {
