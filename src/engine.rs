@@ -7783,6 +7783,105 @@ mod tests {
         assert!(e.state.lock().await.rooms["!house:x"].hold.is_none());
     }
 
+    /// The guard against removing many at once at its edges: in a room of `humans` (but the
+    /// bot and the kept accounts), of whom `leaving` are no longer in the group, they go while
+    /// they are at most `max(2, humans / 5)`; one more and nobody goes, the admins are told
+    /// once. A directory that cannot be read removes nobody, however few.
+    #[tokio::test]
+    async fn the_mass_removal_guard_at_its_edges() {
+        // (humans, leaving, limit, they go)
+        for (humans, leaving, limit, go) in [
+            // small rooms: two go, even all of a room of two
+            (1, 1, 2, true),
+            (2, 2, 2, true),
+            (3, 2, 2, true),
+            (3, 3, 2, false),
+            (9, 2, 2, true),
+            (9, 3, 2, false),
+            // exactly 20 %, and one more
+            (10, 2, 2, true),
+            (10, 3, 2, false),
+            (14, 2, 2, true),
+            (14, 3, 2, false),
+            (15, 3, 3, true),
+            (15, 4, 3, false),
+            (25, 5, 5, true),
+            (25, 6, 5, false),
+            // nobody to remove
+            (0, 0, 2, true),
+            (4, 0, 2, true),
+        ] {
+            let case = format!("{humans} people, {leaving} leaving");
+            let e = managing(vec![kitchen()]);
+            for i in 0..humans {
+                e.chat
+                    .members
+                    .lock()
+                    .unwrap()
+                    .push(in_room("!k1:x", &format!("@p{i}:x"), false));
+            }
+            let people = (leaving..humans)
+                .map(|i| resident(&format!("p{i}"), &["kitchen-floor-1"]))
+                .collect();
+            let now = at(2026, 10, 22, 10, 0);
+            sync(&e, house_read(people, now), now).await;
+            let removed = removed_from(&e, "!k1:x");
+            let notes = admin_notes(&e);
+            let hold = e
+                .state
+                .lock()
+                .await
+                .rooms
+                .get("!k1:x")
+                .and_then(|r| r.hold.clone());
+            if go {
+                assert_eq!(removed.len(), leaving, "{case}");
+                assert!(notes.is_empty(), "{case}: {notes:?}");
+                assert!(hold.is_none(), "{case}");
+            } else {
+                assert!(removed.is_empty(), "{case}: {removed:?}");
+                assert_eq!(notes.len(), 1, "{case}: {notes:?}");
+                assert!(
+                    notes[0].contains(&format!(
+                        "{leaving} removals held** in Kitchen plenum 1st floor (!k1:x): more \
+                         than {limit} at once ({humans} people in the room)"
+                    )),
+                    "{case}: {}",
+                    notes[0]
+                );
+                assert_eq!(hold.map(|h| h.accounts.len()), Some(leaving), "{case}");
+            }
+        }
+        // the directory cannot be read (the read failed, or the last good one is too old):
+        // nobody goes, not even one of three
+        let e = managing(vec![kitchen()]);
+        for who in ["@p0:x", "@p1:x", "@p2:x"] {
+            e.chat
+                .members
+                .lock()
+                .unwrap()
+                .push(in_room("!k1:x", who, false));
+        }
+        let people = || {
+            vec![
+                resident("p1", &["kitchen-floor-1"]),
+                resident("p2", &["kitchen-floor-1"]),
+            ]
+        };
+        let now = at(2026, 10, 22, 10, 0);
+        assert!(e
+            .sync_members_after(Err(anyhow::anyhow!("reading the directory: 503")), now)
+            .await
+            .is_err());
+        let old = house_read(people(), now - Duration::minutes(61));
+        assert!(e.sync_members(&old, now).await.is_err());
+        assert!(removed_from(&e, "!k1:x").is_empty());
+        assert!(admin_notes(&e).is_empty());
+        // read again: the one goes
+        sync(&e, house_read(people(), now), now).await;
+        assert_eq!(removed_from(&e, "!k1:x"), ["@p0:x"]);
+    }
+
     #[tokio::test]
     async fn a_restart_between_rounds_repeats_nothing() {
         let mut t = setup(vec![house_with_group(), kitchen()]);
