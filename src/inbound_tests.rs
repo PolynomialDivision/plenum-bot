@@ -897,6 +897,87 @@ async fn minutes_and_topics_from_commands_and_their_answers() {
     assert!(sent.iter().all(|s| s.starts_with("house say ")), "{sent:?}");
 }
 
+/// `!minutes` as the answer to a message takes the message as it reads now: its sender's latest
+/// edit to text (another's edit, an edit to a notice and an older edit do not count); when the
+/// server does not list its edits, as it was sent.
+#[tokio::test]
+async fn minutes_by_answer_read_as_the_senders_latest_edit() {
+    let bench = plenum_bot().await;
+    let at = minutes_ago(5);
+    let edit_of = |id: &str, sender: &str, after: u64, msgtype: &str, body: &str| {
+        json!({"type": "m.room.message", "event_id": id, "sender": sender, "room_id": HOUSE,
+               "origin_server_ts": at + after,
+               "content": {"msgtype": msgtype, "body": format!("* {body}"),
+                           "m.new_content": {"msgtype": msgtype, "body": body},
+                           "m.relates_to": {"rel_type": "m.replace", "event_id": "$notes"}}})
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"/relations/(%24|\$)notes/m\.replace",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+                edit_of("$bens-edit", BEN, 9_000, "m.text", "Bens Fassung"),
+                edit_of("$as-notice", ALICE, 3_000, "m.notice", "Als Hinweis"),
+                edit_of("$first", ALICE, 1_000, "m.text", "Protokoll, erste Fassung"),
+                edit_of("$second", ALICE, 2_000, "m.text", "Protokoll, zweite Fassung"),
+            ]})),
+        )
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$notes", "sender": ALICE,
+                   "content": {"msgtype": "m.text", "body": "Notizen"}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$notes", ALICE, "Notizen"),
+                reply("$take", BEN, "!minutes", "$notes"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bench.minutes("house").await,
+        [format!(
+            "$notes {ALICE} (taken by {BEN}): Protokoll, zweite Fassung"
+        )]
+    );
+
+    // the server does not list the edits of another message: taken as it was sent
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/relations/(%24|\$)draft/"))
+        .respond_with(mxbot_common::testing::matrix_error(403, "M_FORBIDDEN"))
+        .mount(bench.server.server().server())
+        .await;
+    bench
+        .holds(
+            HOUSE,
+            json!({"type": "m.room.message", "event_id": "$draft", "sender": ALICE,
+                   "content": {"msgtype": "m.text", "body": "Entwurf"}}),
+        )
+        .await;
+    bench
+        .deliver(
+            HOUSE,
+            vec![
+                text("$draft", ALICE, "Entwurf"),
+                reply("$take-draft", BEN, "!minutes", "$draft"),
+            ],
+        )
+        .await;
+    let minutes = bench.minutes("house").await;
+    assert_eq!(
+        minutes.last().unwrap(),
+        &format!("$draft {ALICE} (taken by {BEN}): Entwurf"),
+        "{minutes:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_command_the_server_sends_twice_is_answered_once() {
     let bench = plenum_bot().await;
