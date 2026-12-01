@@ -31,6 +31,8 @@ mod minutes;
 mod outline;
 mod page;
 mod pdf;
+#[cfg(test)]
+mod pin_tests;
 mod plenum_settings;
 #[cfg(test)]
 mod private_chat_tests;
