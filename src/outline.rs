@@ -1,8 +1,8 @@
 //! The Outline API (`POST <url>/api/<method>`, JSON, `Authorization: Bearer <key>`), only
 //! the calls the bot needs. Checked against Outline 1.11.0 (2026-10-20): a document can be
 //! created with an ID of our own, `documents.update` with `lastRevision` answers 409 when
-//! someone changed the document meanwhile, a deleted document still answers `documents.info`
-//! (with `deletedAt`), and an attachment is a `attachments.create` plus a multipart upload.
+//! someone changed the document meanwhile, and a deleted document still answers
+//! `documents.info` (with `deletedAt`).
 //!
 //! The house group (2026-10-31, subtenants): with [`Outline::with_house_group`], nothing the bot
 //! makes is open to the whole workspace. Outline 1.12.0 self-hosted has no guest role (its
@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -158,23 +158,6 @@ fn permission(access: Access) -> Option<&'static str> {
         Access::Members => Some("read"),
         Access::Private => None,
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Upload {
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    upload_url: Option<String>,
-    #[serde(default)]
-    form: serde_json::Map<String, Value>,
-    attachment: Attachment,
-}
-
-#[derive(Deserialize)]
-struct Attachment {
-    url: String,
 }
 
 /// How long a connection to Outline may take to open.
@@ -663,59 +646,6 @@ impl Wiki for Outline {
         Ok(())
     }
 
-    async fn attach(
-        &self,
-        doc_id: &str,
-        name: &str,
-        content_type: &str,
-        bytes: Vec<u8>,
-    ) -> Result<String> {
-        let up: Upload = self
-            .call(
-                "attachments.create",
-                json!({"name": name, "documentId": doc_id, "contentType": content_type,
-                       "size": bytes.len()}),
-            )
-            .await?;
-        let url = match (up.mode.as_deref(), up.upload_url) {
-            (Some("post") | None, Some(u)) => u,
-            (mode, _) => {
-                return Err(anyhow!(
-                    "Outline attachments.create: upload mode {mode:?} is not supported"
-                ))
-            }
-        };
-        let url = if url.starts_with('/') {
-            format!("{}{url}", self.base)
-        } else {
-            url
-        };
-        // The key only goes to Outline itself (with S3 storage the upload goes elsewhere and is
-        // authorised by the signed form fields).
-        let ours = url.starts_with(&format!("{}/", self.base));
-        let mut form = reqwest::multipart::Form::new();
-        for (k, v) in up.form {
-            let v = match v {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
-            form = form.text(k, v);
-        }
-        let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name(name.to_owned())
-            .mime_str(content_type)?;
-        form = form.part("file", part);
-        let mut request = self.http.post(url).multipart(form);
-        if ours {
-            request = request.bearer_auth(&self.key);
-        }
-        let resp = request.send().await.context("Outline upload")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("Outline upload: {}", resp.status()));
-        }
-        Ok(up.attachment.url)
-    }
-
     fn link(&self, path: &str) -> String {
         if path.starts_with("http://") || path.starts_with("https://") {
             path.to_owned()
@@ -726,6 +656,14 @@ impl Wiki for Outline {
 
     async fn delete(&self, id: &str) -> Result<bool> {
         match self.call_ok("documents.delete", json!({"id": id})).await {
+            Ok(()) => Ok(true),
+            Err(e) if status_of(&e) == Some(404) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn archive(&self, id: &str) -> Result<bool> {
+        match self.call_ok("documents.archive", json!({"id": id})).await {
             Ok(()) => Ok(true),
             Err(e) if status_of(&e) == Some(404) => Ok(false),
             Err(e) => Err(e),
@@ -1199,13 +1137,13 @@ mod collection_rules {
 }
 
 /// Against a real Outline (`cargo test -- --ignored`, with `OUTLINE_IT_URL` and
-/// `OUTLINE_IT_KEY`): a whole meeting, from the template to the PDF, in a new collection.
+/// `OUTLINE_IT_KEY`): a whole meeting, from the template to the close, in a new collection.
 #[cfg(test)]
 mod against_outline {
     use super::*;
     use crate::{
         commands,
-        config::{PdfConfig, Plenum},
+        config::Plenum,
         engine::{fakes::FakeChat, Engine, Sender},
         state::State,
     };
@@ -1284,22 +1222,12 @@ mod against_outline {
             room_settings: true,
             page_after_days: None,
         };
-        let fonts = ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF"]
-            .into_iter()
-            .find(|d| std::path::Path::new(d).join("DejaVuSans.ttf").exists())
-            .expect("DejaVu fonts")
-            .to_owned();
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(
             vec![plenum],
             "Europe/Berlin".parse().unwrap(),
             wiki,
             FakeChat::default(),
-            PdfConfig {
-                enabled: true,
-                font_dir: fonts,
-                post_to_room: true,
-            },
             HashSet::new(),
             State::default(),
             dir.path().join("state.json"),
@@ -1339,7 +1267,7 @@ mod against_outline {
         let doc = listed(&engine.wiki, &col, "House plenum 2026-11-01").await;
         assert!(
             doc.text
-                .contains("### Müll trennen\n\n**From:** Anna (from the chat)\n\n**Result:**"),
+                .contains("### Müll trennen\n\n**From:** Anna (from the chat)\n\n**Background**\n\n**Outcome**"),
             "{}",
             doc.text
         );
@@ -1355,7 +1283,7 @@ mod against_outline {
         assert!(doc.text.contains("### Müll trennen"), "{}", doc.text);
         assert!(
             doc.text.contains(&format!(
-                "### Kaffeemaschine\n\n**From:** Anna (from the chat)\n\n**Result:**\n\n{marker}"
+                "### Kaffeemaschine\n\n**From:** Anna (from the chat)\n\n**Background**\n\n**Outcome**\n\n{marker}"
             )),
             "{}",
             doc.text
@@ -1403,7 +1331,6 @@ mod against_outline {
         assert!(summary.contains("- Gelbe Tonne in den Hof."), "{summary}");
         assert!(!summary.contains("Mallory"), "{summary}");
         assert!(summary.contains("- Ben: Schild malen"), "{summary}");
-        assert_eq!(engine.chat.files.lock().unwrap().len(), 1);
 
         let decisions = listed(&engine.wiki, &col, "House plenum: Decisions").await;
         assert!(
@@ -1412,9 +1339,10 @@ mod against_outline {
             decisions.text
         );
         let doc = engine.wiki.doc(&doc.id).await.unwrap().unwrap();
-        assert!(doc.text.contains("The minutes as a PDF:"), "{}", doc.text);
+        // no PDF: no link line, no attachment
+        assert!(!doc.text.contains(crate::page::PDF_LINE), "{}", doc.text);
         assert!(
-            doc.text.contains("(/api/attachments.redirect?id="),
+            !doc.text.contains("/api/attachments.redirect"),
             "{}",
             doc.text
         );
@@ -1473,51 +1401,166 @@ mod against_outline {
             "Minutes\n- [ ] Ben: order the bins\n- [x] Cara: the rota\n- a point\n  - a deeper one",
             "Minutes\nCode:\n```\nline one\n\nline [x] three\n```\nafter it",
             "Minutes\n:::warning\nnot a notice\n:::\n@[Ben](mention://1/user/2) and ![a plan](https://example.org/p.png) and [odd](javascript:x)",
+            // a quote, a table, numbers with separators, an emoji marker, a heading
+            "Minutes\n> Die Tür bleibt zu\n> sagt der Vermieter\n## Garten\n✅ 1,5 € pro Monat ab 1.12.\n| a | b |\n|---|---|\n| 1 | 2 |\n➡️ Ben: 10:30 - 12:00 *aufräumen*",
         ];
-        let doc_id = uuid::Uuid::new_v4().to_string();
-        let first = minutes::copy_text(&[&taken(samples[0])], tz);
-        let made = wiki
-            .create_doc(
-                &doc_id,
-                &col,
-                Some(&page),
-                "House plenum 2026-11-15: Chat minutes",
-                &first,
+        // the section goes onto the meeting's page below its result marker (docs/CHAT-MINUTES.md §2)
+        let page_text = format!(
+            "**House plenum** · Sunday, 15 November 2026, 19:00\n\n{}\n\n## Topics\n\n### Bins\n\nWritten by a person.",
+            crate::page::RESULT_MARKER
+        );
+        wiki.replace(&page, &page_text).await.unwrap();
+        let room = "!house:example.org";
+        let section = |messages: &[&Taken], merged: &crate::merge::Merged| {
+            let notice = minutes::section_notice(messages, tz, room, merged.ahead);
+            crate::page::section(&notice, &merged.text)
+        };
+        // the section as the wiki has it: all of it (what a patch finds) and its minutes
+        let read = |back: &str| {
+            let s = crate::page::chat_section(back).expect("the section is found again");
+            (back[s.range].to_owned(), back[s.body].to_owned())
+        };
+        let one = taken(samples[0]);
+        let body = minutes::section_body(&[&one], tz, room, "House plenum");
+        let merged = crate::merge::merge(&[], &body, "");
+        let first = section(&[&one], &merged);
+        assert!(wiki
+            .patch(
+                &page,
+                crate::page::RESULT_MARKER,
+                &format!("{}\n\n{first}", crate::page::RESULT_MARKER)
             )
             .await
-            .unwrap();
-        assert_eq!(made.parent_id.as_deref(), Some(page.as_str()));
-        let back = wiki.doc(&doc_id).await.unwrap().expect("the copy");
-        eprintln!("--- made:\n{}\n---", back.text);
-        assert_eq!(
-            fingerprint(&made.text),
-            fingerprint(&back.text),
-            "create gives back what it stores"
+            .unwrap());
+        let back = page_text_of(&wiki, &page, "section made").await;
+        let (mut whole, mut kept) = read(&back);
+        assert!(merged.is(&kept), "the words survive: {kept}");
+        let mut pairs = merged.pairs(&kept);
+        assert!(
+            pairs.iter().all(|p| p.wiki.is_some()),
+            "every line of the message is a line of the section: {pairs:?}"
         );
-        assert_eq!(
-            fingerprint(&first),
-            fingerprint(&back.text),
-            "the letters survive"
-        );
+        assert!(back.contains("Written by a person."));
         for sample in &samples[1..] {
-            let text = minutes::copy_text(&[&taken(samples[0]), &taken(sample)], tz);
-            wiki.replace(&doc_id, &text).await.unwrap();
-            let back = wiki.doc(&doc_id).await.unwrap().expect("the copy");
-            eprintln!("--- replaced:\n{}\n---", back.text);
-            assert_eq!(fingerprint(&text), fingerprint(&back.text), "{sample}");
-            assert!(!back.text.contains("mention://") && !back.text.contains("javascript:"));
-            // read again: Outline gives the same text a second time
-            let again = wiki.doc(&doc_id).await.unwrap().unwrap();
-            assert_eq!(fingerprint(&again.text), fingerprint(&back.text));
+            // a second message: carried in as a change of the lines (docs/CHAT-MINUTES.md §2)
+            let two = taken(sample);
+            let body = minutes::section_body(&[&one, &two], tz, room, "House plenum");
+            let merged = crate::merge::merge(&pairs, &body, &kept);
+            assert!(
+                merged.skipped.is_empty() && !merged.ahead,
+                "{sample}: {merged:?}"
+            );
+            let text = section(&[&one, &two], &merged);
+            // the patch finds the section by the text Outline gave back (several blocks)
+            assert!(wiki.patch(&page, &whole, &text).await.unwrap(), "{sample}");
+            let back = page_text_of(&wiki, &page, "section replaced").await;
+            (whole, kept) = read(&back);
+            assert!(merged.is(&kept), "{sample}: {kept}");
+            assert_eq!(fingerprint(&text), fingerprint(&whole), "{sample}");
+            assert!(!kept.contains("mention://") && !kept.contains("javascript:"));
+            assert!(
+                back.contains("Written by a person."),
+                "the rest of the page stays"
+            );
+            // written again from what the wiki gave back: nothing to change (no loop)
+            let again = crate::merge::merge(&merged.pairs(&kept), &body, &kept);
+            assert!(!again.changed && !again.ahead, "{sample}: {again:?}");
+            // back to the first message alone for the next sample
+            let body = minutes::section_body(&[&one], tz, room, "House plenum");
+            let merged = crate::merge::merge(&again.pairs(&kept), &body, &kept);
+            let text = section(&[&one], &merged);
+            assert!(
+                wiki.patch(&page, &whole, &text).await.unwrap(),
+                "{sample}: back"
+            );
+            let back = page_text_of(&wiki, &page, "section back").await;
+            (whole, kept) = read(&back);
+            pairs = merged.pairs(&kept);
+            assert!(
+                pairs.iter().all(|p| p.wiki.is_some()),
+                "{sample}: {pairs:?}"
+            );
         }
-        let stored = fingerprint(&wiki.doc(&doc_id).await.unwrap().unwrap().text);
-        // someone changes it in the wiki: not the bot's any more
-        wiki.append(&doc_id, "\n\nAdded by a person.")
+        // a person writes elsewhere on the page: the section reads the same
+        wiki.append(&page, "\n\nA later note.").await.unwrap();
+        let back = page_text_of(&wiki, &page, "note added").await;
+        assert!(back.contains(&whole), "the section reads the same");
+        // a person changes a line of the section and adds one; the message changes another
+        // line and that very line: the first goes in, the second is skipped, theirs stay
+        let theirs = kept
+            .replacen("Fahrradkeller", "Der Fahrradkeller", 1)
+            .replacen(
+                "Vertagt: Werkzeugregal",
+                "Vertagt: Werkzeugregal\n\nA line by a person.",
+                1,
+            );
+        assert!(wiki.patch(&page, &kept, &theirs).await.unwrap());
+        // (a write with the text read before is not applied: no blind overwrite)
+        assert!(
+            !wiki.patch(&page, &whole, "gone").await.unwrap(),
+            "not found: changed"
+        );
+        let back = page_text_of(&wiki, &page, "changed by a person").await;
+        let (whole, kept) = read(&back);
+        let edited = taken(
+            &samples[0]
+                .replace("bis 30.11.", "bis 15.12.")
+                .replace("Fahrradkeller: zu voll", "Fahrradkeller: viel zu voll"),
+        );
+        let body = minutes::section_body(&[&edited], tz, room, "House plenum");
+        let merged = crate::merge::merge(&pairs, &body, &kept);
+        assert_eq!(merged.skipped.len(), 1, "{merged:?}");
+        assert!(merged.ahead);
+        assert!(wiki
+            .patch(&page, &whole, &section(&[&edited], &merged))
             .await
-            .unwrap();
-        let changed = wiki.doc(&doc_id).await.unwrap().unwrap();
-        assert_ne!(fingerprint(&changed.text), stored);
+            .unwrap());
+        let back = page_text_of(&wiki, &page, "merged").await;
+        let (whole, kept) = read(&back);
+        assert!(kept.contains("Der Fahrradkeller") && kept.contains("A line by a person."));
+        assert!(
+            kept.contains("15.12") && !kept.contains("30.11") && !kept.contains("viel zu voll")
+        );
+        assert!(whole.contains("changed here since"));
+        // a rule a person puts into the section does not end it: it ends at its end line
+        let ruled = kept.replacen("A line by a person.", "---\n\nA line by a person.", 1);
+        assert!(wiki.patch(&page, &kept, &ruled).await.unwrap());
+        let back = page_text_of(&wiki, &page, "a rule put into the section").await;
+        let (whole, kept) = read(&back);
+        assert!(kept.contains("A line by a person."), "{kept}");
+        assert_eq!(back.matches(crate::page::SECTION_END).count(), 1, "{back}");
+        // withdrawn after people changed it: the bot's own lines come off, the lines people
+        // changed or added stay under the withdrawn notice (as `withdraw_section` writes
+        // it), found again as such and never read
+        let pairs = merged.pairs(&kept);
+        let merged = crate::merge::merge(&pairs, "", &kept);
+        assert!(
+            merged.text.contains("Der Fahrradkeller")
+                && merged.text.contains("A line by a person.")
+                && !merged.text.contains("15.12"),
+            "{merged:?}"
+        );
+        let rest = crate::page::section(minutes::WITHDRAWN_NOTICE, &merged.text);
+        assert!(wiki.patch(&page, &whole, &rest).await.unwrap());
+        let back = page_text_of(&wiki, &page, "section taken off").await;
+        assert!(crate::page::chat_section(&back).is_none());
+        assert!(back.contains(minutes::WITHDRAWN_LINE), "{back}");
+        let left = crate::page::withdrawn_section(&back).expect("found again");
+        assert!(back[left.body].contains("A line by a person."));
+        let read = crate::page::without_box(&back);
+        assert!(!read.contains("A line by a person.") && !read.contains("Fahrradkeller"));
+        assert!(back.contains("Written by a person.") && back.contains("A later note."));
         // into the trash: gone for the bot
+        let doc_id = uuid::Uuid::new_v4().to_string();
+        wiki.create_doc(
+            &doc_id,
+            &col,
+            Some(&page),
+            "House plenum 2026-11-16",
+            &first,
+        )
+        .await
+        .unwrap();
         assert!(wiki.delete(&doc_id).await.unwrap());
         assert!(wiki.doc(&doc_id).await.unwrap().is_none());
         // deleted again, from the trash: nothing to delete (the bot reads before it deletes,
@@ -1527,6 +1570,60 @@ mod against_outline {
             .delete(&uuid::Uuid::new_v4().to_string())
             .await
             .unwrap());
+
+        // the page's note that its minutes went into the room: its line is found as read and
+        // replaced by the one that says when the message was updated (`follow.rs`)
+        let noted = uuid::Uuid::new_v4().to_string();
+        let link = minutes::matrix_link(room, "$ev1:example.org", "@bot:example.org");
+        let at = chrono::Utc::now().with_timezone(&tz);
+        let note = protocol::publication_note(at, &link, false, None);
+        wiki.create_doc(
+            &noted,
+            &col,
+            None,
+            "House plenum 2026-11-17",
+            &format!("**House plenum**\n\n{note}\n\n## Topics\n\n### Bins\n"),
+        )
+        .await
+        .unwrap();
+        let back = page_text_of(&wiki, &noted, "publication note").await;
+        // what the closed page gives (`follow.rs`) before the bot's write to it
+        let gives = |text: &str| {
+            (
+                crate::page::topics(text),
+                protocol::extract(text),
+                crate::page::without_box(text),
+            )
+        };
+        let before = gives(&back);
+        let line = (back.lines())
+            .find(|l| l.contains(protocol::PUBLICATION_MARK) && l.contains("ev1:example.org"))
+            .expect("the note's line with the event in it")
+            .to_owned();
+        let updated = protocol::publication_note(at, &link, false, Some(at));
+        let want = updated.lines().nth(1).unwrap();
+        assert!(wiki.patch(&noted, &line, want).await.unwrap(), "{line}");
+        let back = page_text_of(&wiki, &noted, "publication note updated").await;
+        assert_eq!(
+            back.matches(protocol::PUBLICATION_MARK).count(),
+            1,
+            "{back}"
+        );
+        assert!(back.contains(", updated on "), "{back}");
+        assert!(back.contains("## Topics"), "{back}");
+        // the bot's own write changes nothing the page gives, so it never makes the bot
+        // follow the page again; and a page read twice gives the same
+        assert_eq!(gives(&back), before, "{back}");
+        let again = page_text_of(&wiki, &noted, "read again").await;
+        assert_eq!(again, back);
+        // archived: still read, and known as archived (nothing is written to it then)
+        assert!(wiki.archive(&noted).await.unwrap());
+        let archived = wiki
+            .doc(&noted)
+            .await
+            .unwrap()
+            .expect("an archived page is read");
+        assert!(archived.archived);
 
         // the chat template: its code block comes back with its lines
         let tpl = uuid::Uuid::new_v4().to_string();
@@ -1547,6 +1644,10 @@ mod against_outline {
             protocol::DEFAULT_CHAT_TEMPLATE
         );
         assert_eq!(fingerprint(&doc.text), fingerprint(&back.text));
+    }
+
+    async fn page_text_of(wiki: &Outline, id: &str, step: &str) -> String {
+        page_text(wiki, id, step).await
     }
 
     /// A page's text as Outline gives it back, printed (its normalisations are what this is
@@ -1654,7 +1755,7 @@ mod against_outline {
         let at = text.find("Fahrräder im Hof").unwrap();
         let result = text[at..]
             .lines()
-            .find(|l| l.replace('*', "").trim() == "Result:")
+            .find(|l| l.replace('*', "").trim() == "Outcome")
             .expect("the first topic's result line")
             .to_owned();
         eprintln!("--- result line as Outline gives it: {result:?}");
@@ -1663,7 +1764,7 @@ mod against_outline {
                 &id,
                 &result,
                 &format!(
-                    "{result} Sie kommen an die Mauer.\\\nZweite Zeile nach Shift-Enter\n\n\
+                    "{result}\n\nSie kommen an die Mauer.\\\nZweite Zeile nach Shift-Enter\n\n\
                      Decision: Anna kauft einen Ständer bis Dezember."
                 ),
             )
@@ -1828,11 +1929,6 @@ mod against_outline {
             "Europe/Berlin".parse().unwrap(),
             wiki,
             FakeChat::default(),
-            PdfConfig {
-                enabled: false,
-                font_dir: String::new(),
-                post_to_room: false,
-            },
             HashSet::new(),
             State::default(),
             dir.path().join("state.json"),
@@ -1982,11 +2078,6 @@ mod against_outline {
             "Europe/Berlin".parse().unwrap(),
             Outline::new(&url, &url, &key, Duration::from_secs(30)).unwrap(),
             FakeChat::default(),
-            PdfConfig {
-                enabled: false,
-                font_dir: String::new(),
-                post_to_room: false,
-            },
             HashSet::new(),
             state,
             dir.path().join("state.json"),

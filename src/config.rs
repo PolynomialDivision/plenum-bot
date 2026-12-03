@@ -1,5 +1,5 @@
 //! The config file: `[matrix]` and `[security]` (mxbot-common), `[outline]`, `[calendar]`
-//! (the plenums' Nextcloud calendars, where the dates are), `[defaults]`, `[pdf]`,
+//! (the plenums' Nextcloud calendars, where the dates are), `[defaults]`,
 //! `[directory]` (who is in which group), `[members]` (the rooms' members follow the groups)
 //! and one `[[plenum]]` table per plenum.
 
@@ -28,8 +28,14 @@ pub struct Config {
     pub calendar: CalendarConfig,
     #[serde(default)]
     pub defaults: Defaults,
+    /// Not used any more: the bot makes no PDFs (removed on 2026-12-03). The table is still
+    /// taken, whatever is in it, and main.rs warns once at the start: the deployed file keeps
+    /// `[pdf] enabled = false` for a while, so that an image from before makes no PDFs either
+    /// (after a rollback too), and that file must not stop this version from starting. Read
+    /// as a value, not skipped: `MXBOT_STRICT_CONFIG` refuses a table the config only skips
+    /// (`serde::de::IgnoredAny`) like one it does not know.
     #[serde(default)]
-    pub pdf: PdfConfig,
+    pub pdf: Option<serde_json::Value>,
     #[serde(default)]
     pub directory: Option<DirectoryConfig>,
     #[serde(default)]
@@ -117,7 +123,7 @@ impl MinutesConfig {
 pub enum Messages {
     /// Only the link to a meeting's new page; a move or a cancellation edits that message.
     Quiet,
-    /// The link, the reminder, cancellations and moves, the summary and the PDF.
+    /// The link, the reminder, cancellations and moves, the summary.
     #[default]
     All,
 }
@@ -373,14 +379,14 @@ pub enum Access {
 #[serde(rename_all = "lowercase")]
 pub enum Publication {
     /// The link before the meeting, a summary after it (decisions, open tasks, who has a
-    /// task is mentioned) and the PDF: how it always was.
+    /// task is mentioned): how it always was.
     #[default]
     Full,
     /// Only the links: the announcement, the reminder and that the minutes are closed, with
-    /// the link to them; no decisions, tasks or PDF.
+    /// the link to them; no decisions or tasks.
     Link,
     /// Nothing from the wiki: when the meeting is, that it is cancelled or closed, without a
-    /// link, an agenda count, a summary or the PDF.
+    /// link, an agenda count or a summary.
     Confidential,
 }
 
@@ -433,7 +439,7 @@ pub struct Defaults {
     /// A reminder this many minutes before the start; 0 = none.
     pub remind_minutes: u32,
     pub duration_minutes: u32,
-    /// The protocol is closed (decisions collected, PDF, summary) this many hours after the
+    /// The protocol is closed (decisions collected, summary) this many hours after the
     /// end, unless someone says `!minutes done` earlier.
     pub close_after_hours: u32,
     /// What of a meeting's minutes goes into the chat, unless it is set for the meeting
@@ -450,26 +456,6 @@ impl Default for Defaults {
             duration_minutes: 120,
             close_after_hours: 12,
             publication: Publication::Full,
-        }
-    }
-}
-
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields, default)]
-pub struct PdfConfig {
-    pub enabled: bool,
-    /// DejaVuSans.ttf and DejaVuSans-Bold.ttf (Debian: fonts-dejavu-core).
-    pub font_dir: String,
-    /// Also send the PDF into the plenum's room (besides attaching it to the protocol).
-    pub post_to_room: bool,
-}
-
-impl Default for PdfConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            font_dir: "/usr/share/fonts/truetype/dejavu".to_owned(),
-            post_to_room: true,
         }
     }
 }
@@ -899,6 +885,81 @@ readers = ["calendar-bot"]
         c.minutes.check().unwrap();
         assert!(!c.minutes.from_chat, "off unless switched on");
         assert!(c.topics.pin_reaction);
+        assert!(c.pdf.is_none(), "the example has no [pdf] any more");
+    }
+
+    /// The bot makes no PDFs; a file that still has the table (the deployed one says
+    /// `enabled = false` for the image from before) is taken all the same.
+    #[test]
+    fn a_config_that_still_has_a_pdf_table_is_accepted() {
+        let plenum = "[[plenum]]\nkey = \"house\"\nname = \"House plenum\"\n\
+                      room = \"!house:example.org\"\ncollection = \"House plenum\"\n";
+        assert!(parse(plenum).pdf.is_none(), "no table, no warning");
+        for table in [
+            "[pdf]\nenabled = false\n",
+            "[pdf]\nenabled = true\nfont_dir = \"/usr/share/fonts/truetype/dejavu\"\npost_to_room = true\n",
+            "[pdf]\n",
+            "[pdf]\nsomething_else = 1\n",
+        ] {
+            let c = parse(&format!("{table}{plenum}"));
+            assert!(c.pdf.is_some(), "{table}");
+            assert_eq!(c.plenums().unwrap().len(), 1, "{table}");
+        }
+        // the other tables still refuse what they do not know
+        let wrong = format!("{BASE}[defaults]\npdf = true\n{plenum}");
+        assert!(toml::from_str::<Config>(&wrong).is_err());
+    }
+
+    /// As the bot is started in production: the file read by `load_toml` with
+    /// `MXBOT_STRICT_CONFIG` set, which refuses every key the config does not read (a field
+    /// that only skips its value counts as not read). In a process of its own, the variable
+    /// being the process's: this test starts itself once more with it set.
+    #[test]
+    fn a_config_that_still_has_a_pdf_table_starts_under_strict_config() {
+        const CHILD: &str = "PLENUM_TEST_STRICT_CONFIG_DIR";
+        let plenum = "[[plenum]]\nkey = \"house\"\nname = \"House plenum\"\n\
+                      room = \"!house:example.org\"\ncollection = \"House plenum\"\n";
+        let tables = [
+            ("off", "[pdf]\nenabled = false\n"),
+            (
+                "old",
+                "[pdf]\nenabled = true\nfont_dir = \"/usr/share/fonts\"\npost_to_room = true\n",
+            ),
+            ("empty", "[pdf]\n"),
+        ];
+        if let Ok(dir) = std::env::var(CHILD) {
+            assert!(std::env::var(mxbot_common::config::STRICT_CONFIG_ENV).is_ok());
+            let load = |name: &str| {
+                let path = std::path::Path::new(&dir).join(format!("{name}.toml"));
+                mxbot_common::config::load_toml::<Config>(&path)
+            };
+            for (name, _) in tables {
+                let c = load(name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                assert!(c.pdf.is_some(), "{name}");
+            }
+            // (strict it is: a table nobody reads stops the start)
+            let e = load("typo").err().expect("refused").to_string();
+            assert!(e.contains("unknown keys: pdfs"), "{e}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, table) in tables {
+            let file = dir.path().join(format!("{name}.toml"));
+            std::fs::write(file, format!("{BASE}{table}{plenum}")).unwrap();
+        }
+        let typo = format!("{BASE}[pdfs]\nenabled = false\n{plenum}");
+        std::fs::write(dir.path().join("typo.toml"), typo).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::a_config_that_still_has_a_pdf_table_starts_under_strict_config",
+            ])
+            .env(mxbot_common::config::STRICT_CONFIG_ENV, "1")
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[test]

@@ -48,12 +48,11 @@ async fn quiet_posts_only_the_link_and_edits_it() {
         shown.contains("Monday, 2 November") && shown.contains("moved from"),
         "{shown}"
     );
-    // no reminder, nothing after the meeting, no PDF; the page has its result all the same
+    // no reminder, nothing after the meeting; the page has its result all the same
     for (d, h, m) in [(2, 18, 30), (2, 19, 0), (3, 9, 0), (3, 9, 1), (3, 10, 0)] {
         e.tick(at(2026, 11, d, h, m)).await;
     }
     assert_eq!(e.chat.kinds(), [Notice::Link]);
-    assert!(e.chat.files.lock().unwrap().is_empty());
     let doc = e.wiki.by_title("House plenum 2026-11-02").unwrap();
     assert!(page::has_box(&doc.text), "{}", doc.text);
     assert!(
@@ -112,7 +111,6 @@ async fn all_tags_every_message_and_quiet_passes_only_the_link() {
             Notice::Reminder,
             Notice::Cancelled,
             Notice::Summary,
-            Notice::Pdf,
             Notice::Setting,
         ] {
             assert_eq!(

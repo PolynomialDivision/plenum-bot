@@ -251,7 +251,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                     &collection,
                     &p.chat_template_title(),
                     &protocol::chat_template_doc_text(),
-                    &[],
+                    &former::chat_templates(),
                     ps.chat_template_doc_id.as_deref(),
                     &mut ps.written,
                 )

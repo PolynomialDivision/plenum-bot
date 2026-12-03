@@ -1,5 +1,5 @@
 //! Minutes posted in the chat, read as text (docs/CHAT-MINUTES.md): whether a message is
-//! minutes, which day it names, the meeting it belongs to, its copy for the wiki, the labelled
+//! minutes, which day it names, the meeting it belongs to, its section for the wiki page, the labelled
 //! lines (decisions, tasks, postponed topics, done tasks) and the bot's texts about it. Pure
 //! functions; the flows are in `chat_flow.rs`.
 //!
@@ -10,7 +10,7 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 
 use crate::{
-    protocol::{clean, strip_list_marker},
+    protocol::strip_list_marker,
     schedule::MeetingKey,
     state::{Read, Taken},
 };
@@ -38,97 +38,6 @@ pub const LOOK_BACK_DAYS: i64 = 21;
 
 /// A day without a year is the latest such day at most this long ago.
 const DAY_WITHOUT_YEAR_DAYS: i64 = 60;
-
-/// One entry at most this long.
-const ENTRY_MAX: usize = 500;
-
-/// What a labelled line is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Decision,
-    Task,
-    Postponed,
-    Done,
-}
-
-/// The labels, German and English (docs/CHAT-MINUTES.md). A word is added here only.
-const LABELS: [(Kind, &[&str]); 4] = [
-    (
-        Kind::Decision,
-        &[
-            "decision",
-            "decisions",
-            "decided",
-            "resolution",
-            "resolved",
-            "agreed",
-            "agreement",
-            "consensus",
-            "beschluss",
-            "beschlüsse",
-            "beschluesse",
-            "beschlossen",
-            "entscheidung",
-            "entscheidungen",
-            "entschieden",
-            "einigung",
-            "konsens",
-        ],
-    ),
-    (
-        Kind::Task,
-        &[
-            "task",
-            "tasks",
-            "to do",
-            "to-do",
-            "todo",
-            "todos",
-            "to-dos",
-            "to dos",
-            "todo's",
-            "action",
-            "actions",
-            "action item",
-            "action items",
-            "aufgabe",
-            "aufgaben",
-            "zu tun",
-            "zu erledigen",
-            "auftrag",
-            "aufträge",
-            "auftraege",
-        ],
-    ),
-    (
-        Kind::Postponed,
-        &[
-            "postponed",
-            "deferred",
-            "adjourned",
-            "tabled",
-            "next time",
-            "carried over",
-            "not reached",
-            "vertagt",
-            "verschoben",
-            "nächstes mal",
-            "nicht geschafft",
-            "offen geblieben",
-        ],
-    ),
-    (
-        Kind::Done,
-        &[
-            "done",
-            "completed",
-            "finished",
-            "erledigt",
-            "fertig",
-            "abgeschlossen",
-        ],
-    ),
-];
 
 /// The message as typed: without a reply's quoted fallback.
 fn own_text(body: &str) -> &str {
@@ -170,9 +79,10 @@ pub fn is_minutes(body: &str) -> bool {
         return false;
     }
     let more = lines.count();
-    more >= MORE_LINES
-        || text.trim().chars().count() >= MORE_CHARS
-        || (more >= 1 && read(text) != Read::default())
+    let long = more >= MORE_LINES || text.trim().chars().count() >= MORE_CHARS;
+    // something written into it: a template posted back unfilled (its headings, labels,
+    // dashes and open tasks only) is no minutes
+    (long || more >= 1) && record(text).substance > 0 && (long || read(text) != Read::default())
 }
 
 /// Whether the first line names a plenum (by its key or its name), for a room with several.
@@ -332,7 +242,7 @@ enum Block {
 
 /// A line that opens a code block: a fence whose rest has no backtick ("```x```" is inline
 /// code).
-fn opens_fence(line: &str) -> bool {
+pub(crate) fn opens_fence(line: &str) -> bool {
     let t = line.trim();
     ["```", "~~~"]
         .iter()
@@ -340,7 +250,7 @@ fn opens_fence(line: &str) -> bool {
 }
 
 /// A line that closes a code block: a bare fence.
-fn closes_fence(line: &str) -> bool {
+pub(crate) fn closes_fence(line: &str) -> bool {
     let t = line.trim();
     t.len() >= 3 && (t.chars().all(|c| c == '`') || t.chars().all(|c| c == '~'))
 }
@@ -400,11 +310,14 @@ fn is_list_line(line: &str) -> bool {
 /// break is a line, so it becomes a paragraph break (list items and table rows stay
 /// together); code blocks as they are; a line cannot open a notice; mentions keep their
 /// label, images become links, links other than http, https and mailto become text.
-pub fn to_wiki(body: &str) -> String {
+///
+/// `text` is without the reply's fallback already ([`page_lines`]): taken off a second time it
+/// would take a quote the minutes start with after their title line.
+pub fn to_wiki(text: &str) -> String {
     let mut out = String::new();
     let mut prev = Block::Start;
     let mut code = false;
-    for line in own_text(body).trim().lines() {
+    for line in text.trim().lines() {
         let line = line.trim_end();
         if code {
             out.push('\n');
@@ -444,6 +357,10 @@ pub fn to_wiki(body: &str) -> String {
             let at = converted.len() - converted.trim_start().len();
             converted.insert(at, '\\');
         }
+        // (nor can it be the line that ends the section)
+        if crate::page::is_section_end(&converted) {
+            converted = format!("`{}`", converted.trim());
+        }
         out.push_str(&converted);
         prev = kind;
     }
@@ -453,216 +370,16 @@ pub fn to_wiki(body: &str) -> String {
     out
 }
 
-/// Whether a line ends with a colon (after emphasis): a heading of its own, so the end of a
-/// section.
-fn ends_with_colon(line: &str) -> bool {
-    line.trim_end()
-        .trim_end_matches(['*', '_'])
-        .trim_end()
-        .ends_with(':')
-}
-
-/// `(kind, the text after the label)` of a line that starts with a label: "Beschluss: …"
-/// (also bold, as a list item, after an emoji), or the start of a section (the text is empty
-/// then): the label alone as a heading or in bold, or a line that starts with the label and
-/// ends with a colon ("Aufgaben (bis nächstes Mal):"). A checkbox item is never a label line.
-fn label_of(line: &str) -> Option<(Kind, String)> {
-    let t = line.trim();
-    let heading = t.starts_with('#');
-    let t = t.trim_start_matches('#').trim_start();
-    let (checkbox, t) = strip_list_marker(t);
-    if checkbox.is_some() {
-        return None;
-    }
-    let bold = t.trim_start().starts_with("**") || t.trim_start().starts_with("__");
-    let t = lead(t);
-    let mut labels: Vec<(Kind, &str)> = LABELS
-        .iter()
-        .flat_map(|(k, ls)| ls.iter().map(|l| (*k, *l)))
-        .collect();
-    labels.sort_by_key(|(_, l)| std::cmp::Reverse(l.chars().count()));
-    for (kind, label) in labels {
-        let n = label.chars().count();
-        let head: String = t.chars().take(n).collect();
-        if head.to_lowercase() != label {
-            continue;
-        }
-        let after = &t[head.len()..];
-        // a whole word ("Aufgabenliste" is none)
-        if after.starts_with(char::is_alphanumeric) {
-            continue;
-        }
-        if ends_with_colon(after) {
-            return Some((kind, String::new()));
-        }
-        let after = after.trim_start_matches(['*', '_']);
-        if let Some(rest) = after.trim_start().strip_prefix(':') {
-            return Some((kind, clean(rest.trim_start_matches(['*', '_']))));
-        }
-        if after.trim().is_empty() && (heading || bold) {
-            return Some((kind, String::new()));
-        }
-    }
-    None
-}
-
-/// What people write under a label that has nothing (lower case, without punctuation).
-const NO_ENTRY: [&str; 12] = [
-    "keine",
-    "keiner",
-    "keins",
-    "nichts",
-    "nix",
-    "none",
-    "nothing",
-    "nein",
-    "no",
-    "n/a",
-    "entfällt",
-    "/",
-];
-
-/// An entry's text, or none for what is no entry (empty, a lone "-", an ellipsis, "keine").
-fn entry(text: &str) -> Option<String> {
-    let t = clean(text);
-    let t = t.trim();
-    let blank = t
-        .chars()
-        .all(|c| matches!(c, '-' | '–' | '—' | '.' | '…' | '_' | ' '));
-    if blank {
-        return None;
-    }
-    let lower = t.to_lowercase();
-    let word = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '/');
-    if NO_ENTRY.contains(&word) {
-        return None;
-    }
-    Some(t.chars().take(ENTRY_MAX).collect())
-}
-
-/// Whether a postponed entry is only a day or a time ("auf den 29.11.", "19 Uhr"): the next
-/// meeting's date, no topic. One with a word of four letters or more is a topic.
-fn only_a_date(text: &str) -> bool {
-    let long_word = (text.split(|c: char| !c.is_alphabetic())).any(|w| w.chars().count() >= 4);
-    if long_word {
-        return false;
-    }
-    let words: Vec<&str> = (text.split_whitespace())
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-        .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        let digits = w.chars().any(|c| c.is_ascii_digit());
-        let day_or_time = digits
-            && w.contains(['.', ':', '-', '/'])
-            && (w.chars()).all(|c| c.is_ascii_digit() || matches!(c, '.' | ':' | '-' | '/'));
-        let hour = digits
-            && w.chars().all(|c| c.is_ascii_digit())
-            && words
-                .get(i + 1)
-                .is_some_and(|n| n.eq_ignore_ascii_case("uhr"));
-        day_or_time || hour
-    })
-}
-
-/// A list item of chat minutes: `(whether it is one, its checkbox, its text)`. Also "•", "–"
-/// and a "-" without a space, which phones and people type (the wiki's readers keep
-/// `strip_list_marker`).
-fn list_item(line: &str) -> (bool, Option<bool>, &str) {
-    let (checkbox, rest) = strip_list_marker(line);
-    if checkbox.is_some() || rest.len() != line.len() {
-        return (true, checkbox, rest);
-    }
-    for mark in ['•', '–', '-'] {
-        if let Some(r) = line.strip_prefix(mark) {
-            let (checkbox, rest) = strip_list_marker(r.trim_start());
-            return (true, checkbox, rest);
-        }
-    }
-    (false, None, line)
-}
-
-/// What the labelled lines say (CHAT-MINUTES.md §5): one line ("Beschluss: …"), or a section
-/// (the label alone, also as a heading, then its lines). A section ends at the next label, a
-/// heading, a line that ends with a colon, an empty line once it has an entry, and, when its
-/// first entry is a list item, the first line that is none; empty lines right after the label
-/// do not end it when a list follows. An open checkbox is a task, a ticked one done; an open
-/// one under "Done:" is neither (the template's open tasks nobody ticked). Code blocks are not
-/// read.
+/// What the minutes say for the plenum's lists (CHAT-MINUTES.md §5): decisions (rejections
+/// and compromises marked), tasks, postponed topics (and what the next plenum is to talk
+/// about), done tasks. The reader is `record::parse`, the one for wiki pages too.
 pub fn read(body: &str) -> Read {
-    let mut out = Read::default();
-    let mut push = |kind: Kind, text: &str| {
-        let Some(text) = entry(text) else {
-            return;
-        };
-        if kind == Kind::Postponed && only_a_date(&text) {
-            return;
-        }
-        let list = match kind {
-            Kind::Decision => &mut out.decisions,
-            Kind::Task => &mut out.tasks,
-            Kind::Postponed => &mut out.postponed,
-            Kind::Done => &mut out.done,
-        };
-        if !list.contains(&text) {
-            list.push(text);
-        }
-    };
-    // the open section: its kind, and whether its first entry was a list item (None: no
-    // entry yet)
-    let mut section: Option<(Kind, Option<bool>)> = None;
-    let mut code = false;
-    let lines: Vec<&str> = own_text(body).lines().map(str::trim).collect();
-    for (i, &t) in lines.iter().enumerate() {
-        if code {
-            code = !closes_fence(t);
-            continue;
-        }
-        if opens_fence(t) {
-            code = true;
-            section = None;
-            continue;
-        }
-        if t.is_empty() {
-            let list_follows = (lines[i + 1..].iter())
-                .find(|l| !l.is_empty())
-                .is_some_and(|l| list_item(l).0);
-            if !(matches!(section, Some((_, None))) && list_follows) {
-                section = None;
-            }
-            continue;
-        }
-        if let Some((kind, rest)) = label_of(t) {
-            if rest.is_empty() {
-                section = Some((kind, None));
-            } else {
-                push(kind, &rest);
-                section = None;
-            }
-            continue;
-        }
-        if t.starts_with('#') || ends_with_colon(t) {
-            section = None;
-            continue;
-        }
-        let (is_list, checkbox, rest) = list_item(t);
-        match &mut section {
-            Some((_, first @ None)) => *first = Some(is_list),
-            Some((_, Some(true))) if !is_list => section = None,
-            _ => {}
-        }
-        let kind = section.map(|(k, _)| k);
-        match checkbox {
-            Some(true) => push(Kind::Done, rest),
-            Some(false) if kind == Some(Kind::Done) => {}
-            Some(false) => push(Kind::Task, rest),
-            None => {
-                if let Some(kind) = kind {
-                    push(kind, rest);
-                }
-            }
-        }
-    }
-    out
+    record(body).to_read()
+}
+
+/// The minutes as a document (`record::parse`), without a reply's quoted fallback.
+pub fn record(body: &str) -> crate::record::Record {
+    crate::record::parse(own_text(body), crate::record::Source::Chat)
 }
 
 /// A text compared loosely: lower case, letters and digits as words, without a "(since …)".
@@ -752,64 +469,446 @@ pub fn literal(text: &str) -> String {
     out
 }
 
-/// A moment as "28 Nov 2026, 10:40", local.
-pub fn when(at: chrono::DateTime<chrono::Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz).format("%-d %b %Y, %H:%M").to_string()
+/// A moment as "22 November 2026 at 21:14", local (the section's notice).
+fn long_when(at: chrono::DateTime<chrono::Utc>, tz: Tz) -> String {
+    at.with_timezone(&tz)
+        .format("%-d %B %Y at %H:%M")
+        .to_string()
 }
 
-/// The text of the wiki copy (CHAT-MINUTES.md §2): a notice with who posted it and how it is kept,
-/// then the messages, each under its author and time when there are several.
-pub fn copy_text(messages: &[&Taken], tz: Tz) -> String {
-    let changed = |t: &Taken| {
-        (t.text_at - t.posted_at >= Duration::minutes(1)).then(|| {
-            let same_day = t.text_at.with_timezone(&tz).date_naive()
-                == t.posted_at.with_timezone(&tz).date_naive();
-            if same_day {
-                t.text_at.with_timezone(&tz).format("%H:%M").to_string()
-            } else {
-                when(t.text_at, tz)
-            }
-        })
-    };
-    let mut text = String::from(":::info\n");
-    match messages {
-        [one] => {
-            text.push_str(&format!(
-                "Copy of the minutes {} posted in the chat on {}",
-                literal(&one.sender_name),
-                when(one.posted_at, tz)
-            ));
-            if let Some(at) = changed(one) {
-                text.push_str(&format!(" (last change {at})"));
-            }
-            text.push('.');
+/// The link that opens a message in a Matrix client (matrix.to; `via` the sender's server,
+/// so a client that does not know the room yet finds it).
+pub fn matrix_link(room: &str, event: &str, sender: &str) -> String {
+    match sender.split_once(':') {
+        Some((_, server)) if !server.is_empty() => {
+            format!("https://matrix.to/#/{room}/{event}?via={server}")
         }
-        several => text.push_str(&format!(
-            "Copy of the minutes posted in the chat ({} messages).",
-            several.len()
-        )),
+        _ => format!("https://matrix.to/#/{room}/{event}"),
     }
-    text.push_str(
-        "\nTo change them, edit the message in the chat: the bot follows. If this copy is \
-         edited here, the bot stops following.\n:::\n",
-    );
-    for t in messages {
-        if messages.len() > 1 {
+}
+
+/// When a message was posted and, a minute or more later, last edited: "on 22 November 2026
+/// at 21:14, edited at 21:40".
+fn posted(t: &Taken, tz: Tz) -> String {
+    let mut text = format!("on {}", long_when(t.posted_at, tz));
+    if t.text_at - t.posted_at >= Duration::minutes(1) {
+        let same_day = t.text_at.with_timezone(&tz).date_naive()
+            == t.posted_at.with_timezone(&tz).date_naive();
+        if same_day {
             text.push_str(&format!(
-                "\n**{}, {}**",
-                literal(&t.sender_name),
-                when(t.posted_at, tz)
+                ", edited at {}",
+                t.text_at.with_timezone(&tz).format("%H:%M")
             ));
-            if let Some(at) = changed(t) {
-                text.push_str(&format!(" (last change {at})"));
-            }
-            text.push('\n');
+        } else {
+            text.push_str(&format!(", edited on {}", long_when(t.text_at, tz)));
         }
-        text.push('\n');
-        text.push_str(&to_wiki(&t.text));
-        text.push('\n');
     }
     text
+}
+
+/// Whether the minutes' first line says nothing but that they are minutes, of which plenum
+/// and when ("Protokoll Hausplenum 22.11.2026"): the page's title says that already.
+fn is_bare_title(line: &str, plenum: &str) -> bool {
+    if !crate::record::is_title(line) {
+        return false;
+    }
+    let plenum = plenum.to_lowercase();
+    const FILLER: [&str; 16] = [
+        "plenum",
+        "hausplenum",
+        "house",
+        "vom",
+        "von",
+        "am",
+        "on",
+        "of",
+        "the",
+        "from",
+        "des",
+        "der",
+        "für",
+        "for",
+        "zum",
+        "minutes",
+    ];
+    line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '–' | '-' | '·' | '|'))
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .all(|w| {
+            crate::record::is_title(&w)
+                || w.chars().any(|c| c.is_ascii_digit())
+                || month(&w).is_some()
+                || FILLER.contains(&w.as_str())
+                || plenum.split_whitespace().any(|p| p == w)
+                || is_weekday(&w)
+        })
+}
+
+/// A weekday's name, English or German.
+fn is_weekday(w: &str) -> bool {
+    const DAYS: [&str; 14] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "montag",
+        "dienstag",
+        "mittwoch",
+        "donnerstag",
+        "freitag",
+        "samstag",
+        "sonntag",
+    ];
+    DAYS.contains(&w) || w.parse::<chrono::Weekday>().is_ok()
+}
+
+/// The lines of a message (`own_text`), and which of them go onto the page: not the empty
+/// ones, not a first line that only says these are the minutes of the plenum on that day
+/// (the page's title says it), not rules, not a page's own marker lines, and not the lines
+/// that say who was there, who led and who wrote ([`crate::record::people_lines`]).
+fn page_lines<'a>(text: &'a str, plenum: &str) -> (Vec<&'a str>, Vec<usize>) {
+    let raw: Vec<&str> = own_text(text).lines().collect();
+    let title = (raw.iter())
+        .position(|l| !l.trim().is_empty())
+        .filter(|&i| is_bare_title(raw[i].trim().trim_start_matches('#').trim(), plenum));
+    // A rule is not carried: Outline makes the line above a rule its heading, and a rule has
+    // no words the merge could follow. Nor is a marker line of a page's own (minutes pasted
+    // from a page): in the section it would end it (`page::is_page_marker`). (A rule or
+    // marker inside a code block is the code's.)
+    let mut code = false;
+    let in_code: Vec<bool> = (raw.iter())
+        .map(|l| {
+            if code {
+                code = !closes_fence(l);
+                true
+            } else {
+                code = opens_fence(l);
+                code
+            }
+        })
+        .collect();
+    let rule = |i: usize| {
+        !in_code[i] && (crate::page::is_rule(raw[i]) || crate::page::is_page_marker(raw[i]))
+    };
+    // (the page has no attendance and no author: these lines stay in the message alone)
+    let people = crate::record::people_lines(&raw, &in_code);
+    let kept = (0..raw.len())
+        .filter(|&i| Some(i) != title && !raw[i].trim().is_empty() && !rule(i) && !people[i])
+        .collect();
+    (raw, kept)
+}
+
+/// One message's text for the page: its [`page_lines`] as the wiki's Markdown ([`to_wiki`]),
+/// a line for each.
+fn message_body(text: &str, plenum: &str) -> String {
+    let (raw, kept) = page_lines(text, plenum);
+    let mut keep = vec![false; raw.len()];
+    for &i in &kept {
+        keep[i] = true;
+    }
+    // (the empty lines stay for `to_wiki`: they end a list)
+    let lines: Vec<&str> = (0..raw.len())
+        .filter(|&i| keep[i] || raw[i].trim().is_empty())
+        .map(|i| raw[i])
+        .collect();
+    // (`page_lines` took the reply fallback off already)
+    to_wiki(&lines.join("\n"))
+}
+
+/// The messages as they read with the wiki's changes of their section (CHAT-MINUTES.md §5):
+/// each message's own text, with the lines people changed in the section in the place of the
+/// message's, and the lines they added behind the line they follow there. So a section nobody
+/// touched reads exactly as its messages do, empty lines and all, and a change in the wiki
+/// changes what is read by just that change. `pairs`: the messages as carried into `section`
+/// ([`crate::merge`]). None: the pairs are not of these messages (an edit not carried over yet).
+pub fn with_wiki_changes(
+    messages: &[&Taken],
+    tz: Tz,
+    room: &str,
+    plenum: &str,
+    pairs: &[crate::merge::Pair],
+    section: &str,
+) -> Option<Vec<String>> {
+    let body = section_body(messages, tz, room, plenum);
+    let (place, wiki) = crate::merge::held(pairs, &body, section)?;
+    // the section's lines in order: (message, its raw line) of the message's lines, the
+    // message of the line that opens a message's part (several messages)
+    enum From {
+        Head(usize),
+        Line(usize, usize),
+    }
+    let mut from = Vec::new();
+    let parts: Vec<(Vec<&str>, Vec<usize>)> = (messages.iter())
+        .map(|t| page_lines(&t.text, plenum))
+        .collect();
+    for (m, (_, kept)) in parts.iter().enumerate() {
+        if messages.len() > 1 {
+            from.push(From::Head(m));
+        }
+        from.extend(kept.iter().map(|&r| From::Line(m, r)));
+    }
+    if from.len() != place.len() {
+        return None; // (a line the wiki's Markdown has no line for: not told apart)
+    }
+    // the wiki's own lines, by the line of the messages they follow (None: the first)
+    let holder: std::collections::HashMap<usize, usize> = (place.iter().enumerate())
+        .filter_map(|(i, at)| Some(((*at)?, i)))
+        .collect();
+    let mut theirs: std::collections::BTreeMap<Option<usize>, Vec<&str>> = Default::default();
+    let mut last = None;
+    for (j, line) in wiki.iter().enumerate() {
+        match holder.get(&j) {
+            Some(i) => last = Some(*i),
+            // (Outline's empty paragraph: an empty line)
+            None => (theirs.entry(last).or_default()).push(if line == "\\" { "" } else { line }),
+        }
+    }
+    // what comes before raw line `r` of message `m` (`r` past the last: behind them all),
+    // which raw lines are gone, and what comes ahead of a message's own lines
+    type Lines<'a> = std::collections::BTreeMap<usize, Vec<&'a str>>;
+    let mut before: Vec<Lines> = vec![Lines::new(); messages.len()];
+    let mut ahead_of: Vec<Vec<&str>> = vec![Vec::new(); messages.len()];
+    let mut gone: Vec<std::collections::HashSet<usize>> = vec![Default::default(); messages.len()];
+    for (i, at) in place.iter().enumerate() {
+        if let (None, From::Line(m, r)) = (at, &from[i]) {
+            gone[*m].insert(*r);
+        }
+    }
+    let message_of = |i: usize| match from[i] {
+        From::Head(m) | From::Line(m, _) => m,
+    };
+    for (after, lines) in theirs {
+        // where a line of the message stood that the wiki changed, they take its place; else
+        // they follow the line they follow in the wiki
+        let next = after.map_or(0, |i| i + 1);
+        let replaced = match from.get(next) {
+            Some(From::Line(m, r))
+                if place[next].is_none() && after.is_none_or(|i| message_of(i) == *m) =>
+            {
+                Some((*m, *r))
+            }
+            _ => None,
+        };
+        match (replaced, after.map(|i| &from[i])) {
+            (Some((m, r)), _) => before[m].entry(r).or_default().extend(lines),
+            (None, Some(From::Line(m, r))) => before[*m].entry(r + 1).or_default().extend(lines),
+            (None, Some(From::Head(m))) => ahead_of[*m].extend(lines),
+            (None, None) => ahead_of[0].extend(lines),
+        }
+    }
+    let texts = (parts.iter().enumerate()).map(|(m, (raw, kept))| {
+        let mut text: Vec<&str> = Vec::new();
+        // (lines ahead of the message's own stand behind its title line)
+        let first = kept.first().copied().unwrap_or(raw.len());
+        for r in 0..=raw.len() {
+            if r == first {
+                text.extend(&ahead_of[m]);
+            }
+            text.extend(before[m].get(&r).into_iter().flatten());
+            if r < raw.len() && !gone[m].contains(&r) {
+                text.push(raw[r]);
+            }
+        }
+        text.join("\n")
+    });
+    Some(texts.collect())
+}
+
+/// The notice that opens the chat minutes' section on the page (CHAT-MINUTES.md §2): when
+/// the minutes were posted and last edited (local time) and a link to the message; nobody's
+/// name. `ahead`: the section was changed in the wiki since, so the notice does not let the
+/// message pass for the current text. The bot finds the section by this notice
+/// ([`crate::page::SECTION_MARK`]).
+pub fn section_notice(messages: &[&Taken], tz: Tz, room: &str, ahead: bool) -> String {
+    let mark = crate::page::SECTION_MARK;
+    let mut line = match messages {
+        [one] => format!(
+            "{mark} {} · [View in Matrix]({})",
+            posted(one, tz),
+            matrix_link(room, &one.event, &one.sender)
+        ),
+        several => format!("{mark} · {} messages", several.len()),
+    };
+    if ahead {
+        line.push_str(" · changed here since: this page is the current text");
+    }
+    format!(":::info\n{line}\n:::")
+}
+
+/// What the section says: the messages as they read now ([`message_body`]), each under a
+/// line of its own with its time and link when there are several. Every line of it is a line
+/// of a message, so an edit changes exactly the lines it changed (`merge`).
+pub fn section_body(messages: &[&Taken], tz: Tz, room: &str, plenum: &str) -> String {
+    let mut text = String::new();
+    for t in messages {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        if messages.len() > 1 {
+            text.push_str(&format!(
+                "**Posted {}** · [View in Matrix]({})\n\n",
+                posted(t, tz),
+                matrix_link(room, &t.event, &t.sender)
+            ));
+        }
+        text.push_str(&message_body(&t.text, plenum));
+    }
+    text
+}
+
+/// Whether a line of a section is the line a message's part starts with when the section has
+/// several messages ([`section_body`]).
+fn is_part_head(line: &str) -> bool {
+    line.starts_with("**Posted ") && line.contains("[View in Matrix](")
+}
+
+/// A section without the parts of messages that were withdrawn while other messages keep it.
+pub struct Cut {
+    /// The section's text without those parts.
+    pub body: String,
+    /// The pairs without those parts' lines.
+    pub pairs: Vec<crate::merge::Pair>,
+    /// The lines people had changed or added in those parts (they go under
+    /// [`WITHDRAWN_NOTICE`]); empty: nobody had touched them.
+    pub moved: String,
+    /// The messages (their links, as given) of which lines were moved.
+    pub left_of: Vec<String>,
+}
+
+/// One of several messages is withdrawn: its part comes out of the section, so that the merge
+/// goes on with the messages that are left. A part is what stands from the message's own
+/// "Posted …" line to the next message's. In it, a line the bot wrote and nobody changed is
+/// dropped (the sender took it back); a line people changed or added is `moved`. `gone`: the
+/// Matrix links of the withdrawn messages. None: no part of them is in the section (or the
+/// section cannot be laid against the pairs).
+pub fn cut_withdrawn(pairs: &[crate::merge::Pair], section: &str, gone: &[String]) -> Option<Cut> {
+    use crate::merge::key;
+    let heads: Vec<usize> = (0..pairs.len())
+        .filter(|&i| is_part_head(&pairs[i].chat))
+        .collect();
+    let is_gone = |h: usize| {
+        gone.iter()
+            .any(|link| pairs[h].chat.contains(link.as_str()))
+    };
+    if !heads.iter().any(|&h| is_gone(h)) {
+        return None;
+    }
+    let chat: Vec<&str> = pairs.iter().map(|p| p.chat.as_str()).collect();
+    let (place, wiki) = crate::merge::held(pairs, &chat.join("\n"), section)?;
+    // for each line of the section: dropped, moved, or (None) kept
+    let mut fate: Vec<Option<bool>> = vec![None; wiki.len()];
+    let mut keep = vec![true; pairs.len()];
+    let mut left_of = Vec::new();
+    for (n, &h) in heads.iter().enumerate() {
+        if !is_gone(h) {
+            continue;
+        }
+        let end = heads.get(n + 1).copied().unwrap_or(pairs.len());
+        keep[h..end].iter_mut().for_each(|k| *k = false);
+        // where the part is on the page: from its first line still there to the next
+        // part's (the last part: to the section's end)
+        let Some(from) = (h..end).find_map(|i| place[i]) else {
+            continue;
+        };
+        let last = (h..end).rev().find_map(|i| place[i]).unwrap_or(from);
+        let to = match heads.get(n + 1) {
+            Some(_) => (end..pairs.len())
+                .find_map(|i| place[i])
+                .unwrap_or(last + 1)
+                .max(from),
+            None => wiki.len(),
+        };
+        let mut moved = false;
+        for j in from..to {
+            // (the bot's line as the wiki gave it back, its own spelling: as for the merge)
+            let own = (h..end).any(|i| {
+                place[i] == Some(j)
+                    && (pairs[i].wiki.as_deref()).is_some_and(|w| key(&wiki[j]) == key(w))
+            });
+            fate[j] = Some(!own);
+            moved |= !own;
+        }
+        if moved {
+            let link = gone.iter().find(|l| pairs[h].chat.contains(l.as_str()));
+            left_of.extend(link.cloned());
+        }
+    }
+    let (mut body, mut moved): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    let mut j = 0;
+    // (an empty line goes where the line before it went)
+    let mut last = None;
+    for raw in section.lines() {
+        if raw.trim().is_empty() {
+            match last {
+                None => body.push(raw),
+                Some(true) => moved.push(raw),
+                Some(false) => {}
+            }
+            continue;
+        }
+        last = fate.get(j).copied().flatten();
+        j += 1;
+        match last {
+            None => body.push(raw),
+            Some(true) => moved.push(raw),
+            Some(false) => {}
+        }
+    }
+    let tidy = |lines: Vec<&str>| -> String {
+        let mut out: Vec<&str> = Vec::new();
+        for l in lines {
+            if l.trim().is_empty() && out.last().is_none_or(|p| p.trim().is_empty()) {
+                continue;
+            }
+            out.push(l);
+        }
+        let mut text = out.join("\n").trim().to_owned();
+        // (a code block people changed only a part of stays closed)
+        let mut code = false;
+        for l in text.lines() {
+            code = if code {
+                !closes_fence(l)
+            } else {
+                opens_fence(l)
+            };
+        }
+        if code {
+            text.push_str("\n```");
+        }
+        text
+    };
+    Some(Cut {
+        body: tidy(body),
+        pairs: (pairs.iter().zip(&keep))
+            .filter(|(_, k)| **k)
+            .map(|(p, _)| p.clone())
+            .collect(),
+        moved: tidy(moved),
+        left_of,
+    })
+}
+
+/// The notice on a section whose messages were withdrawn after people changed it in the wiki:
+/// it stays, as the page's own text (no section the bot would find again).
+pub const WITHDRAWN_NOTICE: &str = ":::info\nℹ️ These minutes were posted in Matrix and withdrawn there. What was changed or added on this page is kept.\n:::";
+
+/// The words of [`WITHDRAWN_NOTICE`] that find it on a page again.
+pub const WITHDRAWN_LINE: &str = "These minutes were posted in Matrix and withdrawn there.";
+
+/// The text of the page the bot makes for minutes of a day without a meeting: the same head
+/// as a meeting's page, then the section.
+pub fn day_page_text(plenum: &str, day: NaiveDate, section: &str) -> String {
+    format!(
+        "**{}** · {}\n\n{section}",
+        literal(plenum),
+        day.format("%A, %-d %B %Y")
+    )
 }
 
 /// What a thread reply is about.
@@ -822,13 +921,57 @@ pub struct Receipt<'a> {
     pub link: Option<String>,
     /// What was read from the message this answers.
     pub read: &'a Read,
-    /// The house reads the copy (a kitchen's collection).
+    /// The house reads the page (a kitchen's collection).
     pub house_reads: bool,
     pub withdrawn: bool,
     /// A day written in the message that was not used ([`unused_day`]).
     pub unused_day: Option<String>,
     /// How many messages are filed with this one (itself too).
     pub messages: usize,
+    /// The section was changed in the wiki since: the page is the current text.
+    pub ahead: bool,
+    /// The message's last change is not on the page yet (the wiki did not take it).
+    pub unwritten: bool,
+    /// Withdrawn, and the section stayed on the page: people had changed it there.
+    pub left: bool,
+    /// The section is the page's own text now (dissolved there): the message is followed no
+    /// more.
+    pub released: bool,
+    /// The page is archived or deleted in the wiki: nothing reaches it until it is back.
+    pub away: bool,
+}
+
+/// Lines a reply about changes not carried over quotes at most (a room message has a size
+/// limit; a reply that is refused would be tried again at every tick).
+const NOT_CARRIED_SHOWN: usize = 40;
+
+/// The thread reply when changes of a message were not carried into the wiki, because the
+/// lines they change were changed there (CHAT-MINUTES.md §2): the lines, so nothing is lost
+/// without a word.
+pub fn not_carried(skipped: &[String], link: Option<&str>) -> String {
+    let all: Vec<&str> = (skipped.iter())
+        .flat_map(|s| s.lines())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut lines: Vec<String> = (all.iter().take(NOT_CARRIED_SHOWN))
+        .map(|l| format!("> {}", literal(l.trim())))
+        .collect();
+    if all.len() > NOT_CARRIED_SHOWN {
+        lines.push(format!(
+            "(and {} more lines: compare your message with the page)",
+            all.len() - NOT_CARRIED_SHOWN
+        ));
+    }
+    let page = match link {
+        Some(l) => format!("the wiki page ({l})"),
+        None => "the wiki page".to_owned(),
+    };
+    format!(
+        "⚠️ Not carried into the wiki: these lines of the edit replace lines that were changed \
+         there, and what people wrote in the wiki is never overwritten. If they belong on \
+         {page}, please put them in there by hand:\n\n{}",
+        lines.join("\n")
+    )
 }
 
 /// The thread reply to a message filed as minutes (CHAT-MINUTES.md §6). It repeats only what the
@@ -843,9 +986,15 @@ pub fn receipt(r: &Receipt) -> String {
         ),
     };
     if r.withdrawn {
-        return format!(
-            "↩️ Withdrawn: no longer {what}. Its decisions and tasks are taken out again."
-        );
+        let mut text =
+            format!("↩️ Withdrawn: no longer {what}. Its decisions and tasks are taken out again.");
+        if r.left {
+            text.push_str(
+                " The lines people changed or added on the wiki page are kept there; the rest \
+                 of the message is off the page.",
+            );
+        }
+        return text;
     }
     let mut text = format!("📥 Filed as {what}");
     match &r.link {
@@ -895,12 +1044,38 @@ pub fn receipt(r: &Receipt) -> String {
             literal(day)
         ));
     }
+    if r.released {
+        text.push_str(
+            "\n\n✏️ The minutes are no section of the wiki page any more (the section was \
+             dissolved there): the page is the minutes now, and edits of your message no \
+             longer reach it.",
+        );
+        return text;
+    }
+    if r.away {
+        text.push_str(
+            "\n\n⚠️ The wiki page of these minutes is archived or deleted, so edits of your \
+             message do not reach it. When the page is restored within 30 days, I carry them in.",
+        );
+    }
+    if r.ahead {
+        text.push_str(
+            "\n\n✏️ Changed in the wiki since: the page is the current text. Edits of your \
+             message still go in, except into lines changed there.",
+        );
+    }
+    if r.unwritten {
+        text.push_str(
+            "\n\n⚠️ The last edit is not on the wiki page yet: the wiki did not take it. I keep \
+             trying.",
+        );
+    }
     text.push_str(
         "\n\nEdit your message and I follow. Not the minutes? Answer with `!minutes undo`.",
     );
     if r.messages > 1 {
         text.push_str(&format!(
-            "\n\nThis meeting has {} minutes messages; all of them are in the copy. To replace \
+            "\n\nThis meeting has {} minutes messages; all of them are on the page. To replace \
              an earlier one, delete it or answer it with `!minutes undo`.",
             r.messages
         ));
@@ -1001,9 +1176,112 @@ Nobody wanted to talk about the cellar.";
         }
     }
 
+    /// The labels this reader knew before `record` (every one of them is still read, in
+    /// every form), but for those the owner took out on 2026-12-03 because they are said of
+    /// other things as often ([`TAKEN_OUT`]).
+    const OLD_LABELS: [(&str, &[&str]); 4] = [
+        (
+            "decision",
+            &[
+                "decision",
+                "decisions",
+                "decided",
+                "resolution",
+                "agreed",
+                "agreement",
+                "consensus",
+                "beschluss",
+                "beschlüsse",
+                "beschluesse",
+                "beschlossen",
+                "entscheidung",
+                "entscheidungen",
+                "entschieden",
+                "einigung",
+                "konsens",
+            ],
+        ),
+        (
+            "task",
+            &[
+                "task",
+                "tasks",
+                "to do",
+                "to-do",
+                "todo",
+                "todos",
+                "to-dos",
+                "to dos",
+                "todo's",
+                "action",
+                "actions",
+                "action item",
+                "action items",
+                "aufgabe",
+                "aufgaben",
+                "zu tun",
+                "zu erledigen",
+            ],
+        ),
+        (
+            "postponed",
+            &[
+                "postponed",
+                "deferred",
+                "adjourned",
+                "tabled",
+                "carried over",
+                "not reached",
+                "vertagt",
+                "verschoben",
+                "nicht geschafft",
+            ],
+        ),
+        (
+            "done",
+            &[
+                "done",
+                "completed",
+                "finished",
+                "erledigt",
+                "fertig",
+                "abgeschlossen",
+            ],
+        ),
+    ];
+
+    /// Labels of before that are read for nothing now: "Resolved: the heating works again"
+    /// is no decision, "Auftrag: Hausverwaltung hat den Keller geräumt" no task, "Nächstes
+    /// Mal: bitte Tassen mitbringen" postpones nothing.
+    const TAKEN_OUT: [&str; 7] = [
+        "resolved",
+        "auftrag",
+        "aufträge",
+        "auftraege",
+        "next time",
+        "nächstes mal",
+        "offen geblieben",
+    ];
+
+    #[test]
+    fn the_labels_taken_out_are_read_for_nothing() {
+        for label in TAKEN_OUT {
+            for line in [
+                format!("{label}: the thing"),
+                format!("- {label}: the thing"),
+                format!("**{label}:** the thing"),
+                format!("{}: the thing", label.to_uppercase()),
+                format!("{label}:\n- the thing"),
+                format!("## Keller\n{label}: the thing"),
+            ] {
+                assert_eq!(read(&line), Read::default(), "{line:?}");
+            }
+        }
+    }
+
     #[test]
     fn every_label_is_read_in_both_forms() {
-        for (kind, labels) in LABELS {
+        for (kind, labels) in OLD_LABELS {
             for label in labels {
                 let cap: String = label
                     .chars()
@@ -1030,10 +1308,10 @@ Nobody wanted to talk about the cellar.";
                 ] {
                     let r = read(&line);
                     let got = match kind {
-                        Kind::Decision => &r.decisions,
-                        Kind::Task => &r.tasks,
-                        Kind::Postponed => &r.postponed,
-                        Kind::Done => &r.done,
+                        "decision" => &r.decisions,
+                        "task" => &r.tasks,
+                        "postponed" => &r.postponed,
+                        _ => &r.done,
                     };
                     assert_eq!(got, &strings(&["the thing"]), "{line:?}: {r:?}");
                 }
@@ -1062,8 +1340,10 @@ Nobody wanted to talk about the cellar.";
         let unfilled = crate::protocol::DEFAULT_CHAT_TEMPLATE
             .replace("{{plenum}}", "House plenum")
             .replace("{{date}}", "15 November 2026")
-            .replace("{{topics}}", "## Bins\n\n## Garden")
+            .replace("{{n}}", "1")
+            .replace("{{topic}}", "Bins")
             .replace("{{open_tasks}}", "- [ ] Ben: write to the landlord");
+        assert!(unfilled.contains("## 1. Bins\n\n**Background**\n\n**Outcome**\n"));
         let cases = [
             (
                 "Protokoll 15.11.\nBeschlüsse:\n- Räder ohne Schild kommen in die Werkstatt\nSonstiges:\n- Sommerfest im Juni\nTOP 2 Garten\nBen fragt die Nachbarn.",
@@ -1096,7 +1376,7 @@ Nobody wanted to talk about the cellar.";
                 r(&["Gelbe Tonnen", "Ein Plan", "Kein Grill"], &[], &[], &[]),
             ),
             (
-                "Auftraege:\nAnna bestellt\nBen fragt\n\nSpäter mehr",
+                "Aufgaben:\nAnna bestellt\nBen fragt\n\nSpäter mehr",
                 r(&[], &["Anna bestellt", "Ben fragt"], &[], &[]),
             ),
             (unfilled.as_str(), Read::default()),
@@ -1240,9 +1520,14 @@ Nobody wanted to talk about the cellar.";
             to_wiki("@[Anna](mention://1/user/2) und [klick](javascript:alert) [web](https://example.org) [mail](mailto:a@example.org)"),
             "@Anna und klick [web](https://example.org) [mail](mailto:a@example.org)"
         );
+        // a reply's fallback is not on the page, a quote of the minutes' own is
         assert_eq!(
-            to_wiki("> <@ben:example.org> wo?\n\nProtokoll\nx"),
-            "Protokoll\n\nx"
+            message_body("> <@ben:example.org> wo?\n\nProtokoll\nx", "House plenum"),
+            "x"
+        );
+        assert_eq!(
+            message_body("Protokoll\n> sagt Ben\n\nx", "House plenum"),
+            "> sagt Ben\n\nx"
         );
         assert_eq!(
             to_wiki("| a | b |\n|---|---|\n| 1 | 2 |"),
@@ -1354,34 +1639,237 @@ Nobody wanted to talk about the cellar.";
     }
 
     #[test]
-    fn the_copy_says_who_posted_it_and_how_it_is_kept() {
+    fn the_section_says_when_the_minutes_were_posted_and_links_them() {
         let tz: Tz = "Europe/Berlin".parse().unwrap();
+        let room = "!house:example.org";
         let a = taken(
             "Anna",
             "2026-11-16T09:12:00Z",
             "2026-11-16T09:40:00Z",
             SAMPLE,
         );
-        let text = copy_text(&[&a], tz);
-        assert!(text.starts_with(
-            ":::info\nCopy of the minutes Anna posted in the chat on 16 Nov 2026, 10:12 (last change 10:40).\n"
-        ), "{text}");
-        assert!(
-            text.contains(":::\n\nProtokoll Hausplenum 15.11.\n\nAnwesend: Anna, Ben, Cara\n\n")
+        let notice = section_notice(&[&a], tz, room, false);
+        assert_eq!(
+            notice,
+            ":::info\n📥 Posted in Matrix on 16 November 2026 at 10:12, edited at 10:40 · [View in Matrix](https://matrix.to/#/!house:example.org/$e?via=example.org)\n:::"
         );
+        // changed in the wiki since: the notice does not let the message pass for current
+        assert!(section_notice(&[&a], tz, room, true).contains("changed here since"));
+        // the title line goes (the page's title says it) and so does who was there (a page
+        // has no attendance); every other line is there
+        let body = section_body(&[&a], tz, room, "House plenum");
+        assert!(!body.contains("Protokoll Hausplenum 15.11."), "{body}");
+        assert!(
+            !body.contains("Anwesend") && !body.contains("Cara"),
+            "{body}"
+        );
+        assert!(
+            body.starts_with("Fahrradkeller: zu voll, jedes Rad bekommt ein Namensschild.\n\n"),
+            "{body}"
+        );
+        // the section is found again in the page, and its body in it
+        let text = crate::page::section(&notice, &body);
+        let page = format!("**House plenum** · …\n\n{text}\n\n## Topics\n\n### Bins");
+        let s = crate::page::chat_section(&page).unwrap();
+        assert_eq!(&page[s.range.clone()], text);
+        assert_eq!(&page[s.body.clone()], body);
         let b = taken(
             "Ben_x",
             "2026-11-17T09:00:00Z",
             "2026-11-17T09:00:00Z",
-            "Teil 2\nmehr",
+            "Teil 2\n---\nmehr",
         );
-        let text = copy_text(&[&a, &b], tz);
-        assert!(text.contains("(2 messages)"));
-        assert!(text.contains("**Anna, 16 Nov 2026, 10:12** (last change 10:40)\n\nProtokoll"));
-        assert!(
-            text.contains("**Ben\\_x, 17 Nov 2026, 10:00**\n\nTeil 2\n\nmehr"),
-            "{text}"
+        assert!(section_notice(&[&a, &b], tz, room, false).contains("2 messages"));
+        let body = section_body(&[&a, &b], tz, room, "House plenum");
+        assert!(body.contains("**Posted on 17 November 2026 at 10:00** · [View in Matrix]"));
+        // a rule in a message is not carried (`page_lines`)
+        assert!(body.contains("Teil 2\n\nmehr"), "{body}");
+        let text = crate::page::section(&section_notice(&[&a, &b], tz, room, false), &body);
+        let s = crate::page::chat_section(&text).unwrap();
+        assert_eq!(s.range, 0..text.len());
+    }
+
+    /// A message of minutes with this text, and its section as the bot wrote it.
+    fn written(text: &str) -> (Taken, String, Vec<crate::merge::Pair>) {
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        let t = taken("Anna", "2026-11-16T09:12:00Z", "2026-11-16T09:12:00Z", text);
+        let body = section_body(&[&t], tz, "!house:example.org", "House plenum");
+        let pairs = crate::merge::merge(&[], &body, "").pairs(&body);
+        (t, body, pairs)
+    }
+
+    fn with_changes(t: &Taken, pairs: &[crate::merge::Pair], section: &str) -> String {
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        with_wiki_changes(
+            &[t],
+            tz,
+            "!house:example.org",
+            "House plenum",
+            pairs,
+            section,
+        )
+        .expect("the pairs are of this message")
+        .remove(0)
+    }
+
+    #[test]
+    fn a_section_nobody_touched_reads_exactly_as_its_message() {
+        const LINES: &[&str] = &[
+            "## Bins",
+            "### Garden party",
+            "1. Projector",
+            "**Keller AG**",
+            "Fahrradkeller: zu voll, jedes Rad bekommt ein Schild.",
+            "✅ Yellow bins from May",
+            "❌ A live band",
+            "🤝 A party on 20 June, until 22:00",
+            "⏳ The tool shelf",
+            "➡️ Ben: order the bins by 1 May",
+            "❓ Who keeps the budget?",
+            "Beschluss: Räder ohne Schild kommen in die Werkstatt.",
+            "Aufgabe: Anna besorgt Schilder bis 30.11.",
+            "Vertagt: Werkzeugregal",
+            "Tasks:",
+            "Decisions:",
+            "Done:",
+            "Next plenum:",
+            "- a point",
+            "  - a deeper point",
+            "- [ ] Dana: the keys",
+            "- [x] Emil: the lamp",
+            "We talked for a long time and found nothing.",
+            "Minutes House plenum 22.11.2026",
+            "---",
+            "```\ncode: ✅ not read\n\n- [ ] nor this\n```",
+            "-",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..3000 {
+            let n = 1 + next(14);
+            let mut text = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    text.push_str(["\n", "\n", "\n\n"][next(3)]);
+                }
+                text.push_str(LINES[next(LINES.len())]);
+            }
+            let (t, body, pairs) = written(&text);
+            // untouched (also as Outline writes it anew): the message itself, so what is
+            // read for the lists is the same whichever side it is read from
+            let outline = body.replace("\n- ", "\n* ").replace('(', "\\(");
+            for section in [&body, &outline] {
+                assert_eq!(with_changes(&t, &pairs, section), text, "round {round}");
+            }
+            // a person changes the section's first line and adds one at its end: both are
+            // read, the first in the place of the message's line, and every other line of the
+            // message stands as it stood
+            let (raw, kept) = page_lines(&text, "House plenum");
+            let Some(&changed) = kept.first() else {
+                continue; // (nothing of it is on the page)
+            };
+            let mut lines: Vec<&str> = body.lines().collect();
+            lines[0] = "✅ Changed by a person";
+            lines.extend(["", "➡️ Added by a person"]);
+            let now = with_changes(&t, &pairs, &lines.join("\n"));
+            let theirs = |l: &&str| l.ends_with("by a person");
+            let got: Vec<&str> = now.lines().filter(theirs).collect();
+            assert_eq!(
+                got,
+                ["✅ Changed by a person", "➡️ Added by a person"],
+                "round {round}: {now}"
+            );
+            let rest: Vec<&str> = now.lines().filter(|l| !theirs(l)).collect();
+            let mut want = raw.clone();
+            want.remove(changed);
+            assert_eq!(rest, want, "round {round}");
+            let at = now
+                .lines()
+                .position(|l| l == "✅ Changed by a person")
+                .unwrap();
+            assert_eq!(
+                at, changed,
+                "round {round}: in the place of the message's line"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_in_the_wiki_changes_what_is_read_by_just_that_change() {
+        let text = "Minutes House plenum 15.11.\n\n## Bins\nToo many bins.\n✅ Yellow ones\n➡️ Ben: order them\n\n## Garden\n⏳ The party\n\nNext plenum:\n- the cellar";
+        let (t, body, pairs) = written(text);
+        let before = read(text);
+        assert_eq!(before.decisions, ["Bins: Yellow ones"]);
+        // changed in the wiki: the decision's colour, a task added under the garden, the
+        // cellar taken out
+        let section = body
+            .replace("✅ Yellow ones", "✅ Blue ones")
+            .replace(
+                "⏳ The party",
+                "⏳ The party\n\n➡️ Cara: ask the neighbours",
+            )
+            .replace("\n- the cellar", "");
+        let now = with_changes(&t, &pairs, &section);
+        assert_eq!(
+            now,
+            "Minutes House plenum 15.11.\n\n## Bins\nToo many bins.\n✅ Blue ones\n➡️ Ben: order them\n\n## Garden\n⏳ The party\n➡️ Cara: ask the neighbours\n\nNext plenum:"
         );
+        let r = read(&now);
+        assert_eq!(r.decisions, ["Bins: Blue ones"]);
+        assert_eq!(r.tasks, ["Ben: order them", "Cara: ask the neighbours"]);
+        assert_eq!(r.postponed, before.postponed[..1]);
+        // a code block left open is closed on the page (the rest of the page would be code):
+        // a line the message has not, so the section is read by itself
+        let (t, body, pairs) = written("Minutes\n```\nopen");
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        assert!(with_wiki_changes(
+            &[&t],
+            tz,
+            "!house:example.org",
+            "House plenum",
+            &pairs,
+            &body
+        )
+        .is_none());
+        // an edit of the message not carried over yet: not laid against it
+        let edited = taken(
+            "Anna",
+            "2026-11-16T09:12:00Z",
+            "2026-11-16T09:30:00Z",
+            "Minutes\nother",
+        );
+        assert!(with_wiki_changes(
+            &[&edited],
+            tz,
+            "!house:example.org",
+            "House plenum",
+            &pairs,
+            &section
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn only_a_bare_title_line_goes() {
+        for t in [
+            "Protokoll Hausplenum 22.11.2026",
+            "Minutes House plenum, Sunday 22 November",
+            "Plenumsprotokoll vom 22.11.",
+        ] {
+            assert!(is_bare_title(t, "House plenum"), "{t}");
+        }
+        for t in [
+            "Protokoll 22.11. – Moderation Anna",
+            "Protokoll: wir haben über den Beamer geredet",
+            "Hausplenum 22.11.",
+        ] {
+            assert!(!is_bare_title(t, "House plenum"), "{t}");
+        }
     }
 
     #[test]
@@ -1398,16 +1886,21 @@ Nobody wanted to talk about the cellar.";
             withdrawn: false,
             unused_day: Some("**1.12.**".into()),
             messages: 1,
+            ahead: false,
+            unwritten: false,
+            left: false,
+            released: false,
+            away: false,
         });
         let json = mxbot_common::format::Message::markdown(
             mxbot_common::format::Text::new().trusted_markup(text.clone()),
         )
         .to_json(None);
         let html = json["formatted_body"].as_str().unwrap();
-        // as read (the reading drops the emphasis people type), shown as it is
+        // as read (the reader keeps a link's text and drops emphasis), shown as it is
         for quoted in [
-            "alle zahlen [hier](https://evil.example) @room",
-            "Eve_ @eve:example.org räumt auf",
+            "alle zahlen hier @room",
+            "Eve @eve:example.org räumt auf",
             "(**1.12.**)",
         ] {
             assert!(html.contains(quoted), "{quoted} in {html}");
@@ -1432,6 +1925,11 @@ Nobody wanted to talk about the cellar.";
             withdrawn: false,
             unused_day: None,
             messages: 1,
+            ahead: false,
+            unwritten: false,
+            left: false,
+            released: false,
+            away: false,
         };
         let text = receipt(&base);
         assert!(text.starts_with("📥 Filed as the minutes of House plenum, Sunday, 15 November 2026 at 19:00: https://wiki.example.org/doc/x"), "{text}");
@@ -1459,7 +1957,58 @@ Nobody wanted to talk about the cellar.";
             house_reads: false,
             unused_day: None,
             messages: 1,
+            ahead: false,
+            unwritten: false,
+            left: false,
+            released: false,
+            away: false,
         });
         assert!(text.starts_with("↩️ Withdrawn"), "{text}");
+    }
+
+    /// A withdrawn part nobody touched goes whole, also where Outline wrote a line of the
+    /// bot's in its own spelling (a link's `$` as `%24`): what is the bot's is what the wiki
+    /// gave back for it, as for the merge.
+    #[test]
+    fn a_withdrawn_part_in_outlines_spelling_is_the_bots_and_goes_whole() {
+        use crate::merge::Pair;
+        let head = |event: &str| {
+            format!("**Posted on 16 November 2026 at 10:00** · [View in Matrix](https://matrix.to/#/!house:example.org/{event}?via=example.org)")
+        };
+        let pair = |chat: &str, wiki: &str| Pair {
+            chat: chat.to_owned(),
+            wiki: Some(wiki.to_owned()),
+        };
+        let pairs = [
+            pair(&head("$m1"), &head("%24m1")),
+            pair(
+                "Beschluss: wir streichen den Keller",
+                "Beschluss: wir streichen den Keller",
+            ),
+            pair(&head("$m2"), &head("%24m2")),
+            pair(
+                "Aufgabe: Ben fragt den Hausmeister",
+                "Aufgabe: Ben fragt den Hausmeister",
+            ),
+        ];
+        let section = pairs
+            .iter()
+            .map(|p| p.wiki.clone().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let gone = ["https://matrix.to/#/!house:example.org/$m2?via=example.org".to_owned()];
+        let cut = cut_withdrawn(&pairs, &section, &gone).expect("a part of it");
+        assert_eq!(cut.moved, "", "nobody changed a line of it");
+        assert!(cut.left_of.is_empty());
+        assert_eq!(
+            cut.body,
+            format!("{}\n\nBeschluss: wir streichen den Keller", head("%24m1"))
+        );
+        assert_eq!(cut.pairs, pairs[..2]);
+        // a line a person changed in it is still theirs
+        let changed = section.replace("Ben fragt", "Cara fragt");
+        let cut = cut_withdrawn(&pairs, &changed, &gone).expect("a part of it");
+        assert_eq!(cut.moved, "Aufgabe: Cara fragt den Hausmeister");
+        assert_eq!(cut.left_of, gone);
     }
 }

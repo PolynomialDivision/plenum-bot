@@ -54,7 +54,7 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         );
         // both topics were dealt with (a topic carried on would make December
         // confidential too: a_topic_from_a_confidential_meeting_keeps_the_next_one_quiet)
-        *t = t.replace("**Result:**", "**Result:** done");
+        *t = t.replace("\n**Outcome**", "\n**Outcome**\n\ndone");
     });
     e.tick(at(2026, 11, 2, 9, 0)).await; // the result box (in the wiki only)
     e.tick(at(2026, 11, 2, 9, 1)).await; // closed
@@ -67,10 +67,6 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         }
     }
     assert!(texts[2].contains("are closed") && texts[2].contains("confidential"));
-    assert!(
-        e.chat.files.lock().unwrap().is_empty(),
-        "no PDF in the room"
-    );
     assert!(e.chat.pinged.lock().unwrap().is_empty(), "nobody pinged");
     // The wiki got everything as always.
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
@@ -79,9 +75,6 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         "{}",
         decisions.text
     );
-    if e.pdf.enabled {
-        assert_eq!(e.wiki.attachments.lock().unwrap().len(), 1);
-    }
 
     // The open task comes along to December's minutes, which are shared in full: its
     // summary has December's own task, not the one from the confidential meeting.
@@ -98,12 +91,6 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
     assert!(summary.contains("- Cara: Liste schreiben"), "{summary}");
     assert!(!summary.contains("Tonne"), "{summary}");
     assert!(e.chat.pinged.lock().unwrap().is_empty());
-    if e.pdf.enabled {
-        // December's PDF in the room leaves the task out; the wiki's has it
-        let wiki = e.wiki.attachments.lock().unwrap()[1].2;
-        let room = e.chat.files.lock().unwrap()[0].2;
-        assert!(room < wiki, "room {room} bytes, wiki {wiki}");
-    }
 }
 
 #[tokio::test]
@@ -136,10 +123,6 @@ async fn link_only_shares_the_link_and_nothing_from_the_minutes() {
     );
     assert!(texts[2].contains("are closed"));
     assert!(!texts[2].contains("Kompost") && !texts[2].contains("Tonne"));
-    assert!(
-        e.chat.files.lock().unwrap().is_empty(),
-        "no PDF in the room"
-    );
     let st = e.state.lock().await;
     assert!(
         st.plenums["house"].meetings["house-series#2026-11-01"]
@@ -186,7 +169,6 @@ async fn a_change_reaches_a_close_that_failed_and_holds_after_a_restart() {
     let texts = e.chat.texts();
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts[0].contains("confidential") && !texts[0].contains("Kompost"));
-    assert!(e.chat.files.lock().unwrap().is_empty());
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
     assert_eq!(decisions.text.matches("Kompost kommt").count(), 1);
     e.tick(at(2026, 11, 2, 9, 3)).await;

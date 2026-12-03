@@ -11,8 +11,8 @@
 //!   prepare  (`prepare_days` before: the protocol from the template, chat items added)
 //!   announce (the link in the plenum's room)
 //!   remind   (`remind_minutes` before the start)
-//!   close    (`close_after_hours` after the end, or `!minutes done`: decisions into the
-//!            decision list, the PDF attached and posted, the summary)
+//!   close    (`close_after_hours` after the end, or `!minutes done`: the result box, the
+//!            decisions into the decision list, the summary)
 //! and each step is saved when done, so a restart neither repeats nor skips one. An error in
 //! one meeting is logged and retried at the next tick; the other meetings go on. Everything
 //! runs under one lock: a tick and a command never interleave (a command may wait for a slow
@@ -59,6 +59,7 @@ use tracing::{error, info, warn};
 mod areas;
 mod chat_flow;
 mod close;
+mod follow;
 mod handovers;
 mod meetings;
 mod members;
@@ -70,11 +71,10 @@ pub use chat_flow::{ChatMessage, Origin};
 use crate::{
     calendar::Occurrence,
     commands::{Command, When},
-    config::{self, Access, Messages, PdfConfig, Plenum, Publication},
+    config::{self, Access, Messages, Plenum, Publication},
     former,
     membership::{self, Confirm, Gate, Member, Presence, Rule},
-    page, plenum_settings,
-    protocol::{self, PdfNote},
+    page, plenum_settings, protocol,
     schedule::{self, MeetingKey},
     state::{Carried, CarriedTopic, LinkMessage, Meeting, State, Top},
     stay,
@@ -139,18 +139,13 @@ pub trait Wiki {
     /// is not in it.
     async fn patch(&self, id: &str, find: &str, text: &str) -> Result<bool>;
     async fn append(&self, id: &str, text: &str) -> Result<()>;
-    /// The attachment's URL path.
-    async fn attach(
-        &self,
-        doc_id: &str,
-        name: &str,
-        content_type: &str,
-        bytes: Vec<u8>,
-    ) -> Result<String>;
     /// A URL path as a link people can open.
     fn link(&self, path: &str) -> String;
     /// Into the trash (Outline keeps it 30 days); false when it is gone already.
     async fn delete(&self, id: &str) -> Result<bool>;
+    /// Archived: out of the collection's tree, still readable and restorable at any time;
+    /// false when it is gone.
+    async fn archive(&self, id: &str) -> Result<bool>;
 }
 
 /// The chat (Matrix in production).
@@ -168,14 +163,6 @@ pub trait Chat {
         notice: Notice,
         txn: &str,
     ) -> Result<String>;
-    async fn send_file(
-        &self,
-        room: &RoomId,
-        name: &str,
-        bytes: Vec<u8>,
-        notice: Notice,
-        txn: &str,
-    ) -> Result<()>;
     /// [`Self::send`], giving back the message's event ID (to edit it later).
     async fn post(
         &self,
@@ -252,7 +239,6 @@ pub enum Notice {
     Cancelled,
     /// The summary or the closed note after the meeting.
     Summary,
-    Pdf,
     /// A setting changed from somewhere else (an admin's direct chat).
     Setting,
     /// No chat minutes came for a meeting yet (docs/CHAT-MINUTES.md).
@@ -277,10 +263,6 @@ const AREA_EVERY: Duration = Duration::hours(1);
 
 /// Dates the overview lists.
 const OVERVIEW_DATES: usize = 4;
-
-/// Failed attempts at the PDF (and, separately, at posting it) before it is given up; the
-/// summary then goes out without it and says so.
-const PDF_ATTEMPTS: u32 = 3;
 
 /// What a tick could not do (each is logged as well): the ticker reports it as its health.
 #[derive(Debug, Default)]
@@ -323,7 +305,6 @@ pub struct Engine<W, C> {
     pub tz: Tz,
     pub wiki: W,
     pub chat: C,
-    pub pdf: PdfConfig,
     /// The configured admins and those of `[security] admin_groups` (the members loop keeps
     /// them in line with the directory).
     pub admins: Admins,
@@ -389,13 +370,11 @@ fn meeting<'a>(st: &'a mut State, p: &Plenum, id: &str) -> &'a mut Meeting {
 }
 
 impl<W: Wiki, C: Chat> Engine<W, C> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         plenums: Vec<Plenum>,
         tz: Tz,
         wiki: W,
         chat: C,
-        pdf: PdfConfig,
         admins: impl Into<Admins>,
         state: State,
         state_path: PathBuf,
@@ -405,7 +384,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             tz,
             wiki,
             chat,
-            pdf,
             admins: admins.into(),
             me: None,
             keep: HashSet::new(),
@@ -457,10 +435,14 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         for base in &self.plenums {
             let p = &self.effective(&st, base);
             self.follow_calendar(&mut st, p, now).await;
+            self.check_sections(&mut st, p, now).await;
             if let Err(e) = self.file_pending(&mut st, p, now).await {
                 report.wiki(format!("{}: chat minutes: {e:#}", p.key));
             }
             self.tick_plenum(&mut st, p, now, &mut report).await;
+            if let Err(e) = self.follow_pages(&mut st, p, now).await {
+                report.step(format!("{}: a closed page: {e:#}", p.key), &e);
+            }
             if let Err(e) = self.carry_topics_on(&mut st, p).await {
                 warn!(plenum = %p.key, "Topics onto the next page (again at the next tick): {e:#}");
                 report.wiki(format!("{}: topics onto the next page: {e:#}", p.key));
@@ -584,6 +566,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             (Command::ConfirmRemovals { room, digest }, Scope::AdminDm) => {
                 return vec![self.confirm_removals(room, digest, now).await]
             }
+            (Command::Migrate { .. }, Scope::Room) => {
+                return vec![
+                    "⛔ `!minutes migrate` works in an admin's direct chat with me only."
+                        .to_owned(),
+                ]
+            }
+            (Command::Migrate { apply }, Scope::AdminDm) => {
+                return vec![self.migrate(*apply, now).await]
+            }
             _ => {}
         }
         let mut st = self.state.lock().await;
@@ -656,7 +647,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 }
             }
             Command::Invalid(why) => why,
-            Command::Members | Command::ConfirmRemovals { .. } => {
+            Command::Members | Command::ConfirmRemovals { .. } | Command::Migrate { .. } => {
                 unreachable!("answered above")
             }
         };
@@ -685,7 +676,7 @@ pub fn help(pin: bool) -> String {
      {pin}\
      `!plenum settings`: what the bot posts here and when (`!plenum set <name> <value>`, \
      `!plenum reset <name>`)\n\
-     `!minutes done`: close the page now (result, decisions, PDF)\n\
+     `!minutes done`: close the page now (result, decisions)\n\
      `!minutes confidential`, `!minutes link`, `!minutes full`: nothing from the page in the \
      chat, only the link, or the summary, for the meeting that is on or comes next; for \
      another add its day: `!minutes confidential 14.11.`\n\n\

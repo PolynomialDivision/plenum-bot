@@ -352,7 +352,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// A cancelled meeting's page after its time: all its topics wait for the next page;
-    /// nothing else happens (no decisions list, PDF or message).
+    /// nothing else happens (no decisions list or message).
     async fn close_cancelled(&self, st: &mut State, p: &Plenum, id: &str) -> Result<()> {
         let (doc_id, start, link, shared) = {
             let m = meeting(st, p, id);
@@ -1204,7 +1204,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             _ => "",
         };
         format!(
-            "👍 The page of {} is closed in a moment: its result at the top, the decisions into the list, the PDF{here}.",
+            "👍 The page of {} is closed in a moment: its result at the top, the decisions into the list{here}.",
             start.map(schedule::describe_meeting).unwrap_or_default()
         )
     }

@@ -29,12 +29,18 @@ pub fn templates() -> Vec<String> {
     vec![
         TEMPLATE_2026_10_22.to_owned(),
         TEMPLATE_2026_10_23.to_owned(),
+        TEMPLATE_2026_11_08.to_owned(),
     ]
+}
+
+/// The chat template document's former texts (`protocol::chat_template_doc_text`).
+pub fn chat_templates() -> Vec<String> {
+    vec![chat_template_doc_2026_11_15()]
 }
 
 /// The example minutes' former texts (`protocol::example_doc_text`).
 pub fn examples(plenum: &Plenum) -> Vec<String> {
-    vec![example_2026_10_23(plenum)]
+    vec![example_2026_10_23(plenum), example_2026_11_08(plenum)]
 }
 
 /// 9a98fef to d7075bd
@@ -87,6 +93,138 @@ stays open here is in the next minutes again.
 
 {{open_tasks}}
 ";
+
+/// With the people row (facilitation, minutes, present), until the one-page minutes
+/// (2026-12): people are no part of the template any more.
+const TEMPLATE_2026_11_08: &str = "\
+**{{plenum}}** · {{weekday}}, {{date}}, {{time}}
+
+➕ The bot writes the result here after the plenum (please leave this line).
+
+| Facilitation | Minutes | Present |
+|---|---|---|
+|  |  |  |
+
+## Topics
+
+:::info
+- **A new topic:** type ### and a space, then its title (or the small heading from the + menu).
+- Below it: what it is about; what should come of it (information, a discussion or a decision); your proposal, if you have one.
+- Thoughts and questions: as points under the topic, with your name.
+- As its last line: Result: (filled in at the plenum; a decision on a line of its own that starts with the word Decision and a colon).
+- A topic whose result stays empty comes onto the next page. Not needed any more? Delete it.
+- From the chat: !top and your topic.
+:::
+
+➕ Topics from the chat are added above this line (please leave it).
+
+## Tasks
+
+A task is a checklist item (type [] and a space): who does what by when; type @ and pick the \
+person, Outline shows them a notice. What stays open comes onto the next page.
+
+{{open_tasks}}
+";
+
+/// The chat template with the people lines, until the one-page minutes (2026-12).
+const CHAT_TEMPLATE_2026_11_15: &str = "\
+Minutes {{plenum}} {{date}}
+Present:
+Facilitation:
+Minutes by:
+
+{{topics}}
+
+Decisions:
+-
+
+Tasks:
+-
+
+Postponed:
+-
+
+Done:
+{{open_tasks}}";
+
+fn chat_template_doc_2026_11_15() -> String {
+    format!(
+        "The template the bot posts in the room before each meeting (and on `!minutes \
+         template`): people copy it, fill it in and post it as the minutes. Change the text in \
+         the box below as you like (another language, other labels: see docs/CHAT-MINUTES.md \
+         of the bot); keep {{{{topics}}}} and {{{{open_tasks}}}} where the open page's topics and \
+         the open tasks go (for meetings shared in full only).\n\n```\n{CHAT_TEMPLATE_2026_11_15}\n```\n"
+    )
+}
+
+/// 6c0d0b8 to b320999: with the table of people and "Result:" below each topic.
+fn example_2026_11_08(plenum: &Plenum) -> String {
+    format!(
+        "_An example of finished minutes, to copy from. The real ones are under “{protocols}”; \
+         the bot makes them from the template before each meeting._
+
+**{name}** · Sunday, 1 November 2026, 19:00
+
+:::success
+**Result of the plenum** (filled in by the bot when the minutes were closed)
+
+- ✅ Decided: we ask the landlord for a second yellow bin.
+- ✅ Decided: we buy the compost bin from the house cash box.
+- ⏭️ On the next page: Bike cellar (not reached)
+- 📌 Tasks: Ben: write to the landlord about the second bin by Friday; Cara: buy the compost bin by next Sunday
+:::
+
+| Facilitation | Minutes | Present |
+|---|---|---|
+| Anna | Ben | Anna, Ben, Cara, Dan |
+
+## Topics
+
+### Bins in the yard
+
+**From:** Ben
+
+The yellow bin is often full by Thursday. A second one would fit next to the door. Goal: a decision.
+
+- Dan: or we flatten the boxes better?
+
+**Result:** A second one is needed all the same.
+
+Decision: we ask the landlord for a second yellow bin.
+
+### Compost bin
+
+**From:** Cara
+
+Cara found one for 40 €. Proposal: we buy it from the house cash box.
+
+**Result:** Everyone agrees, Dan would rather have a bigger one next year.
+
+Decision: we buy the compost bin from the house cash box.
+
+### Bike cellar
+
+**From:** Anna (from the chat)
+
+It is too full; old bikes could go. Goal: a discussion.
+
+**Result:**
+
+## Tasks
+
+- [ ] Ben: write to the landlord about the second bin by Friday
+- [ ] Cara: buy the compost bin by next Sunday
+- [x] Dan: put up the new cleaning rota
+
+_The result box at the top is what the bot wrote when the minutes were closed. The two lines \
+starting with “Decision:” went into the list of decisions. “Bike cellar” has an empty result: \
+it came onto the next page by itself. Ben's and Cara's tasks are still open, so they come along \
+too; Dan's is ticked off and done._
+",
+        name = plenum.name,
+        protocols = plenum.protocols_title(),
+    )
+}
 
 /// d7075bd to ab826dd
 fn example_2026_10_23(plenum: &Plenum) -> String {
@@ -156,6 +294,10 @@ mod tests {
         let now = fingerprint(&crate::protocol::example_doc_text(&p));
         assert!(examples(&p).iter().all(|t| fingerprint(t) != now));
         assert!(templates()[1].contains("## Agenda"));
+        assert!(templates()[2].contains("| Facilitation | Minutes | Present |"));
+        let now = fingerprint(&crate::protocol::chat_template_doc_text());
+        assert!(chat_templates().iter().all(|t| fingerprint(t) != now));
+        assert!(chat_templates()[0].contains("Minutes by:"));
         assert!(examples(&p)[0].contains("## Agenda"));
     }
 }

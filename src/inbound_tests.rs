@@ -283,7 +283,6 @@ async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool, pins: boo
             bot.admin.admin_list().clone(),
             bot.privacy(),
         ),
-        Default::default(),
         bot.admin.admin_list().clone(),
         State::default(),
         dir.path().join("state.json"),

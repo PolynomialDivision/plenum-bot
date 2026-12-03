@@ -65,27 +65,120 @@ async fn a_decision_list_that_refuses_the_close_is_reported() {
     );
 }
 
+/// The bot makes no PDFs: a close attaches nothing to the page, appends no line about a file
+/// to it and sends no file into the room. (The wiki and the chat have no call for either any
+/// more; what is checked is what a close leaves on the page and in the room.)
 #[tokio::test]
-async fn a_pdf_that_does_not_reach_the_room_is_still_in_the_wiki() {
+async fn a_close_makes_no_pdf_on_the_page_or_in_the_room() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    if !e.pdf.enabled {
-        return;
+    e.tick(at(2026, 10, 29, 19, 0)).await; // prepared and announced
+    e.tick(at(2026, 11, 1, 18, 30)).await; // the reminder
+    edit_doc(e, "House plenum 2026-11-01", |t| {
+        t.push_str("\nDecision: Kompost kommt.\n- [ ] Ben: Tonne kaufen\n")
+    });
+    e.tick(at(2026, 11, 2, 9, 0)).await; // the result box
+    let boxed = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
+    let writes = *e.wiki.writes.lock().unwrap();
+    e.tick(at(2026, 11, 2, 9, 1)).await; // closed
+    let st = e.state.lock().await;
+    let c = &st.plenums["house"].meetings["house-series#2026-11-01"].close;
+    assert!(c.done && c.summary.done);
+    // nothing about a PDF in the state either
+    assert!(c.pdf_url.is_none() && !c.pdf_linked && !c.pdf_failed);
+    assert!(c.pdf_room.txn.is_none() && !c.pdf_room.done && !c.pdf_room_failed);
+    assert_eq!((c.pdf_attempts, c.pdf_room_attempts), (0, 0));
+    // the page: the note that the summary went into the room, and nothing else added
+    let page = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
+    for no in [page::PDF_LINE, "PDF", ".pdf", "attachments"] {
+        assert!(!page.contains(no), "{no} in {page}");
     }
+    let note = (page.lines())
+        .find(|l| l.starts_with("📤 Summary posted in Matrix"))
+        .expect("the note");
+    assert_eq!(
+        page.replacen(&format!(":::info\n{note}\n:::\n\n"), "", 1),
+        boxed,
+        "only the note was added"
+    );
+    // two writes after the box: the decisions into their list, the note onto the page
+    assert_eq!(*e.wiki.writes.lock().unwrap(), writes + 2);
+    // the room: the announcement, the reminder, the summary; each a text, none a file
+    let texts = e.chat.texts();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(
+        e.chat.kinds(),
+        [Notice::Link, Notice::Reminder, Notice::Summary]
+    );
+    let summary = &texts[2];
+    assert!(summary.contains("- Kompost kommt."), "{summary}");
+    assert!(summary.contains("https://wiki.test/doc/house-plenum-2026-11-01"));
+    assert!(!summary.contains("PDF"), "{summary}");
+    drop(st);
+    // done is done: a later tick adds nothing
+    e.tick(at(2026, 11, 2, 10, 0)).await;
+    assert_eq!(
+        e.wiki.by_title("House plenum 2026-11-01").unwrap().text,
+        page
+    );
+    assert_eq!(e.chat.texts().len(), 3);
+}
+
+/// A close an image from before left unfinished (its PDF attached and linked, the summary not
+/// sent): finished without touching the file's line on the page, and what the state says
+/// about the PDF stays as it was (state.rs: for a rollback).
+#[tokio::test]
+async fn a_close_begun_with_a_pdf_is_finished_and_its_pdf_left_alone() {
+    let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
+    let e = &t.engine;
     e.tick(at(2026, 10, 29, 19, 0)).await;
-    *e.chat.fail_files.lock().unwrap() = true;
-    // one tick for the result box, then the PDF's attempts
-    for minute in 0..=PDF_ATTEMPTS {
-        e.tick(at(2026, 11, 2, 9, minute)).await;
+    let line = format!(
+        "\n\n---\n\n{}\n\n[House plenum 2026-11-01.pdf](/api/attachments.redirect?id=att-1)",
+        page::PDF_LINE
+    );
+    edit_doc(e, "House plenum 2026-11-01", |t| {
+        t.push_str("\nDecision: Kompost kommt.\n");
+        t.push_str(&line);
+    });
+    let key = "house-series#2026-11-01";
+    {
+        let mut st = e.state.lock().await;
+        let c = &mut st
+            .plenums
+            .get_mut("house")
+            .unwrap()
+            .meetings
+            .get_mut(key)
+            .unwrap()
+            .close;
+        c.pdf_url = Some("/api/attachments.redirect?id=att-1".into());
+        c.pdf_linked = true;
+        c.pdf_attempts = 1;
+        c.pdf_room.txn = Some("plenum-t1".into());
+        c.pdf_room_attempts = 2;
     }
+    e.tick(at(2026, 11, 2, 9, 0)).await; // the result box
+    e.tick(at(2026, 11, 2, 9, 1)).await; // closed
+    let st = State::load(&t._dir.path().join("state.json"))
+        .await
+        .unwrap();
+    let c = &st.plenums["house"].meetings[key].close;
+    assert!(c.done);
+    assert_eq!(
+        c.pdf_url.as_deref(),
+        Some("/api/attachments.redirect?id=att-1")
+    );
+    assert!(c.pdf_linked && !c.pdf_failed && !c.pdf_room.done && !c.pdf_room_failed);
+    assert_eq!(c.pdf_room.txn.as_deref(), Some("plenum-t1"));
+    assert_eq!((c.pdf_attempts, c.pdf_room_attempts), (1, 2));
+    let page = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
+    assert_eq!(page.matches(page::PDF_LINE).count(), 1, "{page}");
+    assert!(page.contains(&line), "the line as it was: {page}");
     let summary = e.chat.texts().last().unwrap().clone();
-    assert!(summary.contains("are closed:"), "{summary}");
     assert!(
-        summary.contains("attached to the minutes in the wiki"),
+        summary.contains("- Kompost kommt.") && !summary.contains("PDF"),
         "{summary}"
     );
-    assert!(!summary.contains("could not be made"), "{summary}");
-    assert_eq!(e.wiki.attachments.lock().unwrap().len(), 1, "attached once");
 }
 
 #[tokio::test]

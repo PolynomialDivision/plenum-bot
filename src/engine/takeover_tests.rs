@@ -18,7 +18,7 @@ use super::{
     Engine,
 };
 use crate::{
-    config::{Messages, PdfConfig, Plenum},
+    config::{Messages, Plenum},
     state::State,
     MatrixChat,
 };
@@ -52,11 +52,6 @@ async fn on_matrix(plenums: Vec<Plenum>) -> Matrix {
             bot.admin.admin_list().clone(),
             bot.privacy(),
         ),
-        PdfConfig {
-            enabled: false,
-            font_dir: String::new(),
-            post_to_room: false,
-        },
         HashSet::from(["@admin:example.org".try_into().unwrap()]),
         State::default(),
         dir.path().join("state.json"),

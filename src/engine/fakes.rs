@@ -11,7 +11,6 @@ pub struct FakeWiki {
     /// the wiki's groups, and (collection, group) grants
     pub groups: StdMutex<Vec<String>>,
     pub grants: StdMutex<Vec<(String, String)>>,
-    pub attachments: StdMutex<Vec<(String, String, usize)>>,
     pub fail: StdMutex<bool>,
     /// changes of a document's text (replace, patch, append)
     pub writes: StdMutex<u32>,
@@ -28,6 +27,13 @@ pub struct FakeWiki {
     pub lose_answer: StdMutex<bool>,
     pub lose_read_back: StdMutex<bool>,
     pub fail_next_read: StdMutex<bool>,
+    /// The next documents.create is applied but its answer lost.
+    pub lose_create: StdMutex<bool>,
+    /// The next append is applied but its answer lost.
+    pub lose_append: StdMutex<bool>,
+    /// A person's save that lands between the bot's read and its next patch: this text of
+    /// the document (first) replaced by the second, just before the patch is looked at.
+    pub race: StdMutex<Option<(String, String)>>,
     /// documents.update refused for appends to the document with this title (403)
     pub no_append_to: StdMutex<Option<String>>,
     /// At the next append: a directory made in this file's place, so every save after it
@@ -209,6 +215,9 @@ impl Wiki for FakeWiki {
             parent_id: parent_id.map(str::to_owned),
         };
         docs.push((d.clone(), false));
+        if std::mem::take(&mut *self.lose_create.lock().unwrap()) {
+            anyhow::bail!("operation timed out");
+        }
         Ok(d)
     }
     async fn doc(&self, id: &str) -> Result<Option<Doc>> {
@@ -234,12 +243,21 @@ impl Wiki for FakeWiki {
         if d.archived {
             anyhow::bail!("Outline 403 authorization_error");
         }
+        if let Some((old, new)) = self.race.lock().unwrap().take() {
+            d.text = d.text.replacen(&old, &new, 1);
+        }
         if !d.text.contains(find) {
             return Ok(false);
         }
         d.text = d.text.replacen(find, text, 1);
         *self.writes.lock().unwrap() += 1;
         d.untouched = false;
+        if std::mem::take(&mut *self.lose_answer.lock().unwrap()) {
+            anyhow::bail!("operation timed out");
+        }
+        if std::mem::take(&mut *self.lose_read_back.lock().unwrap()) {
+            *self.fail_next_read.lock().unwrap() = true;
+        }
         Ok(true)
     }
     async fn append(&self, id: &str, text: &str) -> Result<()> {
@@ -255,20 +273,28 @@ impl Wiki for FakeWiki {
         d.text.push_str(text);
         *self.writes.lock().unwrap() += 1;
         d.untouched = false;
+        if std::mem::take(&mut *self.lose_append.lock().unwrap()) {
+            anyhow::bail!("timeout");
+        }
         if let Some(path) = self.block_after_append.lock().unwrap().take() {
             let _ = std::fs::remove_file(&path);
             std::fs::create_dir(&path).unwrap();
         }
         Ok(())
     }
-    async fn attach(&self, doc_id: &str, name: &str, _ct: &str, bytes: Vec<u8>) -> Result<String> {
-        self.check()?;
-        let mut a = self.attachments.lock().unwrap();
-        a.push((doc_id.to_owned(), name.to_owned(), bytes.len()));
-        Ok(format!("/api/attachments.redirect?id=att-{}", a.len()))
-    }
     fn link(&self, path: &str) -> String {
         format!("https://wiki.test{path}")
+    }
+    async fn archive(&self, id: &str) -> Result<bool> {
+        self.check()?;
+        let mut docs = self.docs.lock().unwrap();
+        match docs.iter_mut().find(|(d, del)| d.id == id && !del) {
+            Some((d, _)) => {
+                d.archived = true;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
     async fn delete(&self, id: &str) -> Result<bool> {
         self.check()?;
@@ -292,9 +318,7 @@ pub struct FakeChat {
     pub sent: StdMutex<Vec<(String, String, String)>>, // (room, text, txn)
     /// (txn, accounts) of every message that pinged someone
     pub pinged: StdMutex<Vec<(String, Vec<String>)>>,
-    pub files: StdMutex<Vec<(String, String, usize)>>,
     pub fail: StdMutex<bool>,
-    pub fail_files: StdMutex<bool>,
     /// (room, member) of every room
     pub members: StdMutex<Vec<(String, Member)>>,
     /// accounts an invitation fails for (they do not exist)
@@ -311,7 +335,7 @@ pub struct FakeChat {
     pub dms: StdMutex<Vec<(String, String, String)>>,
     /// (alias, room)
     pub aliases: StdMutex<Vec<(String, String)>>,
-    /// What each message into a room was (by transaction ID), files too.
+    /// What each message into a room was (by transaction ID).
     pub notices: StdMutex<Vec<(String, Notice)>>,
     /// (room, event, text, txn) of each edit (a resend of a txn is dropped).
     pub edits: StdMutex<Vec<(String, String, String, String)>>,
@@ -493,24 +517,6 @@ impl Chat for FakeChat {
             pins.push((room.to_string(), e.to_owned()));
         }
         Ok(true)
-    }
-    async fn send_file(
-        &self,
-        room: &RoomId,
-        name: &str,
-        bytes: Vec<u8>,
-        notice: Notice,
-        txn: &str,
-    ) -> Result<()> {
-        if *self.fail.lock().unwrap() || *self.fail_files.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        self.notices.lock().unwrap().push((txn.to_owned(), notice));
-        self.files
-            .lock()
-            .unwrap()
-            .push((room.to_string(), name.to_owned(), bytes.len()));
-        Ok(())
     }
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>> {
         Ok(self

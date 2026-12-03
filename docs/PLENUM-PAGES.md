@@ -108,18 +108,13 @@ Calendar edits that the long-open page meets more often now:
 
 ➕ The bot writes the result here after the plenum (please leave this line).
 
-| Facilitation | Minutes | Present |
-|---|---|---|
-|  |  |  |
-
 ## Topics
 
 :::info
 - **A new topic:** type ### and a space, then its title (or the small heading from the + menu).
-- Below it: what it is about; what should come of it (information, a discussion or a decision); your proposal, if you have one.
-- Thoughts and questions: as points under the topic, with your name.
-- As its last line: Result: (filled in at the plenum; a decision on a line of its own that starts with the word Decision and a colon).
-- A topic whose result stays empty comes onto the next page. Not needed any more? Delete it.
+- Below it **Background**: what it is about and what should come of it (information, a discussion or a decision).
+- Below that **Outcome**, at the plenum, a line each: ✅ decided · ❌ rejected · 🤝 compromise · ⏳ postponed · ➡️ task (who: what) · ❓ open question · ℹ️ information. Words work too: Decision: … · ToDo: … · Postponed: …
+- A topic with nothing below Outcome comes onto the next page. Not needed any more? Delete it.
 - From the chat: !top and your topic.
 :::
 
@@ -127,8 +122,8 @@ Calendar edits that the long-open page meets more often now:
 
 ## Tasks
 
-A task is a checklist item (type [] and a space): who does what by when; type @ and pick the
-person, Outline shows them a notice. What stays open comes onto the next page.
+A task is a checklist item (type [] and a space) or a line with ➡️: who does what by when; type @
+and pick the person, Outline shows them a notice. What stays open comes onto the next page.
 
 ### Open tasks from the last plenum
 
@@ -136,7 +131,8 @@ person, Outline shows them a notice. What stays open comes onto the next page.
 ```
 
 A plenum that writes its template in German keeps the two ➕ lines word for word (the bot finds
-them by their text); "Themen", "Aufgaben", "Ergebnis:" and "Beschluss:" are read too.
+them by their text); "Themen", "Aufgaben", "Ergebnis", "Hintergrund" and "Beschluss:" are read
+too (§16 has all the words).
 
 A topic, as `!top` writes it (a person types the same, or less):
 
@@ -151,13 +147,18 @@ Proposal: a new one, up to 400 €.
 
 - Ben: repair it once more? It is 12 years old.
 
-**Result:**
+**Outcome**
 ```
+
+(with "**Background**" between the "From" line and the text: `page::topic_block`. Pages made
+before 2026-12 have "**Result:**" there, which reads the same.)
 
 ### 4.3 Reading a page (src/page.rs)
 
 - Lines: Shift-Enter breaks (`\n` inside a line) split a line; a line that is only `\` is
-  empty (also in the decision/task extraction, where it was a bug).
+  empty (also in the decision/task extraction, where it was a bug). What follows a decision or
+  a task after a Shift-Enter is a part of it, for the topics as for the page's decisions
+  (`protocol::joined_lines`: one reading, so the box shows a decision once).
 - The topics: the headings after "Topics"/"Themen" up to a heading titled exactly "Tasks",
   "Aufgaben", "Open tasks" or "Open tasks from the last plenum" (or the end). The first
   heading's level is the topics' level: a heading at that level or above starts a topic, a
@@ -165,21 +166,28 @@ Proposal: a new one, up to 400 €.
   marker lines are skipped; what people wrote in other notices (`:::success`, `:::tip`,
   `:::warning`) is read like the page's other lines (`page::without_box`, the same rule as for
   decisions and tasks).
-- A topic's result: the text after its line "Result:"/"Ergebnis:" (bold, a list item, the
-  result on the same line: all fine). **Decided**: a decision line in the topic ("Decision:" /
-  "Beschluss:", also "Result: Decision: …"). Otherwise: empty after "Result:" **not reached**,
-  something after it **discussed**. No "Result:" line and no decision: **no result written**,
-  carried like not reached (nothing is lost; the copy says so, and is deleted if not wanted).
-  Two "Result:" lines: **to check** (not carried, named in the box).
-- Decisions and tasks are found as before (a decision line anywhere outside the agenda, open
-  checkboxes); the result box and the template's help (`:::info`) are skipped.
+- A topic's result: what stands below its label "Outcome" (or "Result", "Ergebnis", "Fazit",
+  "Conclusion": bold, with a colon, a deeper heading, a list item, or the result on the
+  label's line: all fine; §16). **Decided**: a decision in the topic (§16). Otherwise: nothing
+  below the label, or only a line that puts it off ("⏳ …", "Postponed: …", "Outcome:
+  vertagt", "Ergebnis: vertagt auf Januar", or below the label "Vertagt", "später"; also a
+  decision that says so, "Beschluss: vertagt": §16), **not reached**; something below it, or a marked line anywhere in the topic,
+  **discussed**. No label and no decision: **no result written**, carried like not reached
+  (nothing is lost; the copy says so, and is deleted if not wanted). Two labels of the
+  result: **to check** (not carried, named in the box).
+- Decisions and tasks are found anywhere outside the agenda, by a marker, a label or a
+  checkbox, and as the points of a list under a label that stands alone (§16); the result box
+  and the template's help (`:::info`) are skipped. A topic's heading is its title, never such
+  a label: the points under a topic named "Aufgaben" or "Todos" are no tasks.
 - Pages without a "Topics" heading (old pages, edited templates) have no topics: as before.
 
 ### 4.4 After the plenum (steps of the existing close)
 
 1. Decisions, tasks and topics are read.
 2. **Carried topics**: those not reached or without a result go into the state with their
-   preparation (open checkboxes become plain points, mentions plain names, a "Carried over"
+   preparation (open checkboxes and other task lines, "➡️ …", "ToDo: …", become plain points
+   and a "Tasks" label alone "Item: Tasks": the tasks were read at this close and go on in the
+   open tasks, read again from the topic one ticked off there would open again; mentions plain names, a "Carried over"
    line replaces an older one, the heading written the way `!top` writes one) and an empty
    "Result:". From there they go into the next page that is open (above its topics' marker,
    else above its "Tasks" heading, else at its end) or into it when it is made, and leave the
@@ -201,10 +209,10 @@ Proposal: a new one, up to 400 €.
    ```
    A decision outside any topic is "✅ Decided: …"; two "Result:" lines give "❓ Two
    "Result:" lines, so not carried over (copy it to the next page if it is still open): …".
-   Written, then checked at the next tick before the PDF is made (an API edit can be lost in a
+   Written, then checked at the next tick before the close goes on (an API edit can be lost in a
    race with a browser's save; it is written again only if it is missing, at most 3 times).
-4. Decisions list, PDF (with the box, without the help and the marker lines), summary in the
-   room: as before, if the plenum's `messages` lets it.
+4. Decisions list, summary in the room: as before, if the plenum's `messages` lets it. (No PDF
+   any more: §14.)
 
 A cancelled meeting's page gets "(cancelled)" in its title at once (taken back if it returns).
 Once its time is over, all its topics move on as in step 2 (the meeting did not take place) and
@@ -213,7 +221,7 @@ it is closed without anything else.
 ### 4.5 Discussion before the plenum
 
 Points under the topic, with names (seen at the plenum, kept in the minutes); Outline comments
-for side remarks (they notify the people mentioned, in the app; not in the PDF); the room as
+for side remarks (they notify the people mentioned, in the app); the room as
 always. Outline's history shows who changed what and restores a version; deleted pages stay in
 the trash 30 days. Several people writing at once is Outline's live editing.
 
@@ -226,7 +234,7 @@ One setting per plenum, `messages`:
 | `Link`: the page is open (confidential: today's 🔒 note without the link) | ✓ | ✓ |
 | `Moved`, `Cancelled`, back again | the link message is **edited** (no new message) | a new message, as today |
 | `Reminder` before the start | – | ✓ (`reminder` minutes, 0 = none) |
-| `Summary` after close (full / link / confidential as today) and `Pdf` | – | ✓ |
+| `Summary` after close (full / link / confidential as today) | – | ✓ |
 | `Setting`: a setting changed from an admin's DM | – | ✓ |
 
 - Answers to a command (`!top`, `!plenum`, `!minutes`, …) go where the command was sent, in both
@@ -241,7 +249,7 @@ One setting per plenum, `messages`:
 - The bot sends no reactions, threads or topic messages any more.
 - Admin DMs (members, stays) and link codes are not plenum-room messages and are unchanged.
 - Every send into a plenum's room carries its tag (`Chat::send`/`send_mentioning`/
-  `send_file`/`post`), and each automatic step asks `sends(messages, tag)` before it sends; the
+  `post`), and each automatic step asks `sends(messages, tag)` before it sends; the
   fake chat of the tests records the tags, and tests run whole meetings (move, cancellation,
   return, close, a setting from a DM, a switch back to `all`) in `quiet` and expect the link
   messages and their edits only. (The tag is not checked again in the Matrix client: a new
@@ -391,3 +399,166 @@ in Outline; the wiki stays VPN-only. Built: `page_after_days` (§4.1), pins (§6
 | Code | the re-key moved a meeting already under way | only meetings still to come |
 | Code | two tests could not fail | assert the move message; count every pins call |
 | Rollout 2026-11-07 | no template renewed (the old bot's renewal of 2026-10-23 had made them "changed"): the first pages had the old shape | earlier texts recognised (`src/former.rs`), the bot's last text fingerprinted; letters and digits only (Outline's Markdown checked on 1.12.0); a renewal Outline refuses only logged |
+
+## 13. One page per meeting, the meeting at a glance, no attendance (2026-12)
+
+Decided in docs/adr/0001-one-page-minutes.md; what it changed here:
+
+- **The template** (§4.2) has no table of facilitation, minutes and people present any more,
+  and nothing in it is mandatory. Pages made from the older template keep their table; it is
+  not read and not removed (`former::TEMPLATE_2026_11_08` is how the bot knows a template it
+  made itself, so an unedited one follows the new default and an edited one stays).
+- **Markers** ✅ ❌ 🤝 ⏳ ➡️ ❓ ℹ️ at the start of a line are read on pages as in chat minutes
+  (docs/CHAT-MINUTES.md §5), beside "Result:" and "Decision:". A topic with ⏳ and no decision
+  moves on; a topic with any marked line counts as dealt with.
+- **The result box** (§4.4 step 3) is the meeting at a glance: decided, rejected, compromises,
+  tasks with their owners, open questions, information, what moves on, what the next page is to
+  have. It is made from the page and its chat minutes, never read as minutes itself, and after
+  the close written anew only by replacing the box as just read, while it still reads as the
+  bot wrote it (docs/CHAT-MINUTES.md §7).
+- **Chat minutes** are a section of the meeting's page (docs/CHAT-MINUTES.md §2), not a
+  document below it. A page has at most one such section; the readers of this file skip it
+  (`page::without_chat_section`) and the chat minutes' reader reads it.
+- **The publication notice**: when the minutes of a page (or their summary) went into the room,
+  the page gets, above its topics, ":::info 📤 Posted in Matrix on <day> at <time> · View in
+  Matrix :::" (once, with the time the message was sent, in the plenum's time zone; never
+  before something was sent), and ", updated on <day> at <time>" once the message was edited
+  to follow the page (§15).
+
+## 14. No PDF (2026-12-03)
+
+The owner decided that the bot makes no PDFs at all: the page in the wiki is the minutes. A
+close attaches no file to the page, appends no line to it and sends no file into the room;
+minutes too long for one message (docs/CHAT-MINUTES.md §8) give the summary with the link.
+Gone: src/pdf.rs, the crates genpdf and printpdf, the fonts in the image, `Wiki::attach`,
+`Chat::send_file`, the `Pdf` tag, the settings of `[pdf]` (the table itself is still accepted,
+below). Where §1, §2, §10 and §11 name the
+PDF, they say how it was then.
+
+- Pages closed before keep their file and its line ("The minutes as a PDF:", `page::PDF_LINE`),
+  untouched; the line is still known as one of the bot's own, where a chat section ends.
+- A config that still has a `[pdf]` table starts the bot (the table is ignored, one warning at
+  the start): the deployed file keeps `[pdf] enabled = false` for a while, so that an image
+  from before makes no PDFs either, after a rollback too.
+- The state keeps what an image from before recorded about a meeting's PDF (`Close::pdf_*`,
+  src/state.rs): never read, written back as it was, so that such an image, back after a
+  rollback, repeats nothing for a close it had left unfinished.
+
+## 15. The page stays the minutes after its close (2026-12-03)
+
+A close is no longer the end of what the page can say. For 30 days after the meeting (or after
+the last change followed) the bot reads a closed page every 15 minutes, and when its decisions,
+its open tasks or its topics read otherwise, and have read the same for an
+hour, the decision list (a block "(updated …)"), the plenum's open tasks, the result box (only
+one that still reads as the bot wrote it) and the bot's own message in the room follow the
+page; the page's publication notice then says when the message was updated. How, and what is
+safe to repeat: docs/CHAT-MINUTES.md §8, `src/engine/follow.rs`. State: `Close::page`
+(`Followed`), `page_checked_at`, `published_text`, `published_updated`,
+`published_updated_noted`; an image from before ignores them.
+
+Not followed: which topics moved on to the next page (decided once, at the close), and a page
+after those 30 days.
+
+## 16. Background and Outcome; one vocabulary for pages and chat (2026-12-03)
+
+The owner's word: pages have the shape the house writes its minutes in, and what people write
+is read in as many ways and words as can be told apart from ordinary text.
+
+**The shape.** Below a topic's heading the bot writes "**Background**" (what it is about) and
+"**Outcome**" (what came of it, a line for each result): in a topic from `!top`, in a topic
+carried onto the next page (a "From" line stays first; a topic from before gets the label)
+and in the template's help. The example minutes and the overview's how-to say the same. A
+page made before has "**Result:**", which is one of the result's labels; nothing is migrated.
+
+**One vocabulary.** `page.rs` and `protocol::extract` asked for "Result:", "Decision:" and
+"Task:" by name. They now ask `record.rs`, the reader of chat minutes, so a page and a message
+are read by the same words (`record::line_item`, `heads`, `outcome_label`):
+
+| What | Read as it |
+|---|---|
+| a decision | ✅ ✔ ✓ 👍; "Decision:", "Decided:", "Approved:", "Agreed:", "We decided:", "Unanimous:", "Motion passed:", "Beschluss:", "Beschlossen:", "Entscheidung:", "Vereinbart:", "Abgemacht:", "Einstimmig beschlossen:", "Wir haben beschlossen:", "Konsens:", "Angenommen:", "Antrag angenommen:" and the like; ❌ 👎 "Rejected:", "Declined:", "Abgelehnt:", "Antrag abgelehnt:" (kept, marked ❌); 🤝 "Compromise:", "Kompromiss:" (marked 🤝) |
+| a task | ➡️ 👉 📌 ☐, an open checklist item; "Task:", "ToDo:", "To-Do:", "Action:", "Action item:", "Next step:", "Assignment:", "Aufgabe:", "Zu tun:", "Arbeitsauftrag:", "Nächster Schritt:"; "TODO Ben asks …" |
+| put off | ⏳ ⌛ ⏸ ⏭ 🔜; "Postponed:", "Deferred:", "Put off:", "Not reached:", "Not discussed:", "Vertagt:", "Verschoben:", "Zurückgestellt:", "Nicht geschafft:", "Nicht besprochen:"; in a message also the word after the topic: "Tool shelf: postponed", "Werkzeugregal (vertagt)" |
+| the result's label | "Outcome", "Result", "Ergebnis", "Resultat", "Fazit", "Conclusion" |
+| what a topic is about | "Background", "Context", "Description", "What it is about", "Hintergrund", "Kontext", "Beschreibung", "Ausgangslage", "Worum geht es" (`record::ABOUT`; not "Status", "Stand", "Sachstand", "Problem", "Situation", "Anliegen", which head a report as often: a "Beschlüsse:" list after them is this meeting's) |
+| read for nothing | "Discussion", "Proposal", "Motion", "Idea", "Concerns", "Summary", "Diskussion", "Vorschlag", "Antrag", "Idee", "Bedenken" and the like |
+
+Every word has its counterpart in the other language (`record/tests.rs`,
+`german_and_english_words_are_read_alike`, `minutes_in_german_read_as_their_english_twin`;
+on a page `a_page_written_in_german_closes_with_its_results`): minutes may be written in
+German, in English, or mixed.
+
+Each label is read as "Label: text", in bold, as a list item, with a number ("Decision 2:"),
+with a parenthesis ("Beschluss (einstimmig):"), after a marker ("✅ Approved: …"), after the
+result's label ("Outcome: ✅ …", "Result: Decision: …") and as "[Decision] text"; with one
+typo where it has a colon ("Beschlus:"); with an umlaut or ß written as two letters
+("Arbeitsauftraege:", "naechstes Mal", "wir beschliessen"; every list of words is compared
+so, `record::fold`). A label alone on its line ("**Decisions**",
+"Tasks:", "#### ToDos") makes the points of the list right below it what it says
+(`page::Sections`; under a heading text may stand before the list, as the template's help
+does under "## Tasks"; not a topic's own heading, which is its title whatever its words:
+`page::places`). The names of sections are labels without bold or a colon too ("Outcome",
+"Beschlüsse", "Aufgaben": `record::ALONE`). "TODO x" is a task, but not "TODO list is on the
+fridge" ("todo list" is a label of its own, read with a colon).
+
+**"Not now."** A topic is put off (and comes onto the next page) by a marker or a label of
+postponement, and by a result that says so (`record::puts_off`): the word alone ("Outcome:
+vertagt", "**Ergebnis**" and below it "später", "next time", "keine Zeit mehr", "pending":
+the labels of postponement and `record::LATER`), or a label of postponement and then why or
+until when ("vertagt, zu wenige da", "Vertagt auf Januar", "postponed until spring",
+"deferred to the next plenum"), also once more ("erneut vertagt", "wieder verschoben",
+"postponed again"). A decision whose text says this decides nothing and puts the
+topic off as well ("Beschluss: vertagt", "Decision: postponed until spring", "Entscheidung:
+nächstes Mal, wenn mehr da sind", "✅ vertagt"); "Beschluss: Nächstes Mal bringt jeder eine
+Tasse mit" is a decision. A decision or task whose text is "none" and why is nothing
+("Decision: none, we talk again", "Action: none yet, we wait for the landlord"); one that
+begins so and goes on as a sentence is what it says ("Beschluss: Niemand, der nicht hier
+wohnt, bekommt einen Schlüssel", "Decision: nothing (except bikes) in the hallway").
+
+**A list under a label counts where the result stands.** In a topic with a result's label
+("**Outcome**", "**Ergebnis**"), the lists under "Decisions"/"Tasks" count below that label
+only: what stands above it is what the topic is about (its preparation, the part that is
+carried on). Below a label of what a topic is about ("**Background**", "**Hintergrund**") no
+such list counts either, up to the result's label, another label ("Discussion") or the next
+topic. So "Decisions so far" and a list in the background are no decisions of this meeting.
+A topic without these labels, written by hand ("**Beschlüsse**" and a list), reads as before,
+and a line that says itself what it is ("Decision: …", "✅ …", a checkbox) counts wherever it
+stands, as it always did.
+
+**What is deliberately not read** (each has a test): a result nobody called a decision
+("Outcome: we buy one" is a result, no decision); a proposal, an idea, a status; a sentence
+with the words in it; a word in bold that starts a sentence ("**Decisions.** Start a line
+…"); a word that is a remark by itself ("Einstimmig", "Vertagt", "Erledigt" alone on a line
+open no list); a list point that is only a word ("- Aufgaben" beside "- Finanzen"); a list
+after text under a label that is no heading; points indented below a point; the agenda's
+points whatever they start with; ordinary words one letter from a label ("Aktion", "Ausgabe",
+"Geschlossen"); a confirmation ("Confirmed:", "Bestätigt:") and a vote's count.
+
+Taken out on 2026-12-03 (the owner's decision after the third review: a decision or task
+that is missed stays on the page for everyone to see and can be marked, one that is made up
+goes into the lists unseen):
+
+- a label and a dash ("Decision – we buy one": "Entscheidung – ob wir einen Rasenmäher
+  kaufen" is what a topic is for, "2. Beschluss – Kellerfarbe" a point of an agenda) and a
+  label in round brackets ("(Decision) making is hard"); "[Decision] …" stays;
+- words said of other things as often: "Resolved:", "Accepted:", "Adopted:", "Passed:",
+  "Entscheid:", "Verabschiedet:", "Nicht beschlossen:" (decisions); "Follow-up:", "Auftrag:",
+  "Aufträge:" (tasks). "Next steps"/"Nächste Schritte" is a label only above a list
+  ("Next steps: see you in January" is no task);
+- "not now" words as labels and after a topic: "Später: Kuchen in der Küche", "Nächstes Mal:
+  bitte Tassen mitbringen", "On hold: …", "Kosten: noch offen" put nothing off (they do as
+  all a result says, above).
+
+Of these, the version in production read "Resolved:", "Auftrag:"/"Aufträge:", "Next
+time:"/"Nächstes Mal:" and "Offen geblieben:" in chat minutes, "Decision: postponed" as a
+decision on pages, and "Ergebnis: vertagt auf Januar" as discussed (the topic was dropped; it
+is carried now).
+
+**`!top` still decides nothing**: a line of a `!top` that is a label or has a marker gets
+"Item: " in front, a title that is a label too, alone or with its text ("Beschluss:
+Fahrradkeller umbauen?" would be a decision in the chat template, which writes the page's topics
+as headings).
+
+**A topic carried on** does not bring the line that put it off ("⏳ …" becomes "Postponed
+last time: …"): it would put the topic off again at every close.
+

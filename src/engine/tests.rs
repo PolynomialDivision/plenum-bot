@@ -36,13 +36,6 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
     }
 }
 
-fn font_dir() -> Option<String> {
-    ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF"]
-        .into_iter()
-        .find(|d| std::path::Path::new(d).join("DejaVuSans.ttf").exists())
-        .map(str::to_owned)
-}
-
 struct T {
     engine: Engine<FakeWiki, FakeChat>,
     _dir: tempfile::TempDir,
@@ -50,24 +43,11 @@ struct T {
 
 fn setup(plenums: Vec<Plenum>) -> T {
     let dir = tempfile::tempdir().unwrap();
-    let pdf = match font_dir() {
-        Some(font_dir) => PdfConfig {
-            enabled: true,
-            font_dir,
-            post_to_room: true,
-        },
-        None => PdfConfig {
-            enabled: false,
-            font_dir: String::new(),
-            post_to_room: false,
-        },
-    };
     let engine = Engine::new(
         plenums,
         "Europe/Berlin".parse().unwrap(),
         FakeWiki::default(),
         FakeChat::default(),
-        pdf,
         HashSet::from(["@admin:x".try_into().unwrap()]),
         State::default(),
         dir.path().join("state.json"),
@@ -397,23 +377,9 @@ async fn restart(t: &mut T) {
     let state = State::load(&path).await.unwrap();
     let old = &mut t.engine;
     let wiki = std::mem::take(&mut old.wiki);
-    let (plenums, tz, pdf, admins) = (
-        old.plenums.clone(),
-        old.tz,
-        old.pdf.clone(),
-        old.admins.clone(),
-    );
+    let (plenums, tz, admins) = (old.plenums.clone(), old.tz, old.admins.clone());
     let minutes = old.minutes.clone();
-    t.engine = Engine::new(
-        plenums,
-        tz,
-        wiki,
-        FakeChat::default(),
-        pdf,
-        admins,
-        state,
-        path,
-    );
+    t.engine = Engine::new(plenums, tz, wiki, FakeChat::default(), admins, state, path);
     t.engine.minutes = minutes;
 }
 

@@ -98,33 +98,95 @@ pub struct WikiMessage {
     pub event: String,
 }
 
-/// The wiki copy of a meeting's (or a day's) chat minutes.
+/// A meeting's (or a day's) chat minutes and their section on the meeting's page
+/// (docs/CHAT-MINUTES.md §2).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Filing {
     pub day: chrono::NaiveDate,
-    /// Chosen and saved before the document is made.
+    /// The ID of the page the bot makes for the day when there is no meeting's page: chosen and
+    /// saved before the page is made. (In a filing from before the one-page minutes: its
+    /// copy, a document of its own.)
     pub doc_id: String,
+    /// The section is on the page. In a filing from before, with no `page`: its copy was made
+    /// (left as it is until `!minutes migrate`).
     #[serde(default)]
     pub created: bool,
+    /// The page the minutes are a section of: the meeting's page, or the page made for their
+    /// day (`doc_id`). Set and saved before the first write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// The bot made the page (`doc_id`) for the minutes' day.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub day_page: bool,
+    /// Each line of the messages as last carried into the section, with the section's line
+    /// that holds it (`merge`): what the next edit of a message is applied against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<crate::merge::Pair>,
+    /// The write under way, saved before it: a section that reads like it is the bot's own
+    /// write whose answer was lost, not a change by people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing: Option<Writing>,
+    /// The section's notice as the bot last wrote it (when the messages were posted and
+    /// edited): written again only when it says something else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The section has lines the messages have not (people changed it in the wiki, or a
+    /// change of a message could not be applied): the page is ahead, and what is read for the
+    /// plenum's lists is read from the section.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ahead: bool,
+    /// The changes of the messages a write could not apply (the wiki had changed those
+    /// lines), until the thread has heard them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// A change of the messages is not on the page: Outline did not take the write. Tried
+    /// again at every check of the section, and said in the thread reply meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwritten: bool,
+    /// The messages were withdrawn and the section stayed on the page as its own text, since
+    /// people had changed it there (the thread says so).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+    /// The withdrawn messages (their events) of which lines stayed on the page while other
+    /// messages keep the section: the lines people had changed or added in their part, moved
+    /// under the withdrawn notice (their thread says so).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_of: Vec<String>,
+    /// A block for the decision list that is being appended (its heading and decisions):
+    /// saved before the append, so a block that landed before a failure is found again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<(String, Vec<String>)>,
+    /// The page is archived or deleted in the wiki: nothing is written, and it is looked for
+    /// again at every check (restored, the section follows its messages as before).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
+    /// The section as last seen (`minutes::exact` of its text) and when the page was last
+    /// read for it: a change by people is noticed without an event (`SECTION_CHECK_EVERY`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<DateTime<Utc>>,
+    /// Writes Outline did not apply although the page had just been read (its patch found
+    /// no such text): after [`SECTION_MISSES`] this change is given up and said.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub misses: u32,
+    /// A copy of its own from before, moved into the page by `!minutes migrate apply`: archived
+    /// once the section is written (until then listed by `!minutes migrate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_copy: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    /// `former::fingerprint` of the copy as the wiki gave it back after the bot's last write.
+    /// A filing from before: `former::fingerprint` of its copy as the wiki gave it back after
+    /// the bot's last write (`!minutes migrate` moves only a copy that still reads so).
     #[serde(default)]
     pub written: Option<u64>,
-    /// `minutes::exact` of the text the bot sent last (the fingerprint alone misses a change
-    /// of punctuation).
-    #[serde(default)]
-    pub sent: Option<u64>,
-    /// `former::fingerprint` of the text the bot is writing, saved before the write: a copy
-    /// that has it is the bot's, also when the write's answer was lost.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trying: Option<u64>,
-    /// Changed or deleted in the wiki: the bot writes no more into it.
+    /// The section is the page's own text now (people dissolved it, or the page was archived
+    /// or deleted): the bot writes it no more.
     #[serde(default)]
     pub adopted: bool,
-    /// An edit came after the copy was adopted: the thread hears it once.
+    /// An edit came after that: the thread hears it once.
     #[serde(default)]
     pub adopted_due: bool,
     #[serde(default)]
@@ -146,7 +208,8 @@ pub struct Filing {
     /// The decisions as last written into the decision list.
     #[serde(default)]
     pub listed: Option<Vec<String>>,
-    /// Late minutes: the link line appended to the closed page.
+    /// Not read any more: set once the minutes were applied, so an image from before the
+    /// one-page minutes (a rollback) appends no line linking a copy to the closed page.
     #[serde(default)]
     pub noted_on_page: bool,
     /// Something is still to do (a write, a reaction, a reply, an apply): tried every tick.
@@ -164,11 +227,25 @@ impl Filing {
             day,
             doc_id: uuid::Uuid::new_v4().to_string(),
             created: false,
+            page: None,
+            day_page: false,
+            pairs: Vec::new(),
+            writing: None,
+            notice: None,
+            ahead: false,
+            skipped: Vec::new(),
+            unwritten: false,
+            left: false,
+            left_of: Vec::new(),
+            listing: None,
+            away: false,
+            seen: None,
+            checked_at: None,
+            misses: 0,
+            old_copy: None,
             url: None,
             title: None,
             written: None,
-            sent: None,
-            trying: None,
             adopted: false,
             adopted_due: false,
             adopted_told: Step::default(),
@@ -191,7 +268,29 @@ impl Filing {
     pub fn has_active(&self) -> bool {
         self.active().next().is_some()
     }
+
+    /// A filing from before the minutes were a section of the page: its copy is a document
+    /// of its own, which the bot no longer writes (`!minutes migrate` moves it).
+    pub fn has_own_copy(&self) -> bool {
+        self.created && self.page.is_none()
+    }
 }
+
+/// A write of the chat minutes' section under way: the section's minutes and its notice.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Writing {
+    pub merged: crate::merge::Merged,
+    pub notice: String,
+    /// The withdrawn messages (events) whose lines people had changed this write moves under
+    /// the withdrawn notice: a write whose answer was lost still says so in their threads
+    /// (`Filing::left_of`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_of: Vec<String>,
+}
+
+/// Patches of the section Outline did not apply before the change waits for the next check
+/// of the section.
+pub const SECTION_MISSES: u32 = 3;
 
 /// A message taken as minutes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -557,6 +656,33 @@ impl Step {
     }
 }
 
+/// A closed meeting's page as the plenum's lists and the room last followed it: the page
+/// stays the minutes after its close (PLENUM-PAGES.md §15).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Followed {
+    /// The decisions and open tasks the page itself has (without its chat minutes), as they
+    /// are in the plenum's lists.
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// Open tasks on the page that its close did not take as open (closed in the chat, or
+    /// on a later page): not taken as new when the page is read again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+    /// What the page said then (`minutes::exact` of its decisions, open tasks and topics).
+    /// None: not compared with the page yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<u64>,
+    /// The page says something else: what, and since when it was seen so. Followed once it
+    /// has said the same for a while (people are still writing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differs: Option<(u64, DateTime<Utc>)>,
+    /// When the lists or the room's message last followed the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Close {
     /// Someone said `!minutes done`: close at the next tick, whatever the time.
@@ -575,21 +701,27 @@ pub struct Close {
     pub result_box: bool,
     #[serde(default)]
     pub box_attempts: u32,
-    /// The PDF attached to the protocol (its URL path).
+    /// The result box as the bot wrote it (`merge::stamp`): while the page's box still reads
+    /// so, it is written anew when what it shows changes after the close (late chat minutes,
+    /// their section changed in the wiki); a box people changed is theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_written: Option<u64>,
+    /// Not read any more: the bot makes no PDFs (removed on 2026-12-03). What an image from
+    /// before recorded about a meeting's PDF (attached, linked on the page, posted in the
+    /// room, given up) is kept and written back as it was read. An image from before, back
+    /// after a rollback, goes on with a close it had left unfinished: without these fields it
+    /// would not know its PDF made, attach a second file, append a second link line to the
+    /// page and post the file into the room once more.
     #[serde(default)]
     pub pdf_url: Option<String>,
     #[serde(default)]
     pub pdf_linked: bool,
-    /// Failed attempts at rendering, attaching and linking the PDF; after a few it is given
-    /// up (`pdf_failed`) and the summary says so.
     #[serde(default)]
     pub pdf_attempts: u32,
     #[serde(default)]
     pub pdf_failed: bool,
     #[serde(default)]
     pub pdf_room: Step,
-    /// Failed attempts at posting the PDF in the room; given up the same way
-    /// (`pdf_room_failed`: the PDF is only in the wiki).
     #[serde(default)]
     pub pdf_room_attempts: u32,
     #[serde(default)]
@@ -604,6 +736,35 @@ pub struct Close {
     /// The one reminder that no minutes came.
     #[serde(default)]
     pub nudge: Step,
+    /// The minutes went into the room (`full`): the message's event, for the page's note
+    /// that says when and links it (PLENUM-PAGES.md §13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    /// When it was sent, and whether it was the summary (decisions and tasks) rather than
+    /// the minutes in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub published_summary: bool,
+    /// That note is on the page.
+    #[serde(default)]
+    pub published_noted: bool,
+    /// The text of that message as the room has it (`minutes::exact`, before names become
+    /// mentions): the message is edited when the page says something else later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_text: Option<u64>,
+    /// When the message was last edited to follow the page, and the time the page's note
+    /// shows for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_updated: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_updated_noted: Option<DateTime<Utc>>,
+    /// The page after the close (PLENUM-PAGES.md §15). None: closed by a version that did not
+    /// follow pages; following starts from the page as it reads at the first check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Followed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_checked_at: Option<DateTime<Utc>>,
 }
 
 impl PlenumState {
@@ -677,6 +838,49 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A filing as `b320999` (the copy documents) saved it: loaded by this version it is a
+    /// copy of its own, left to `!minutes migrate`; its old fields go at the next save.
+    #[test]
+    fn a_filing_from_before_the_one_page_minutes_is_a_copy_of_its_own() {
+        let old = serde_json::json!({
+            "day": "2026-11-15",
+            "doc_id": "copy-1",
+            "created": true,
+            "url": "/doc/house-plenum-2026-11-15-chat-minutes",
+            "title": "House plenum 2026-11-15: Chat minutes",
+            "written": 42,
+            "sent": 7,
+            "trying": 9,
+            "adopted": false,
+            "adopted_due": false,
+            "adopted_told": {"txn": null, "done": false},
+            "messages": [{
+                "event": "$m1", "thread": "$m1", "sender": "@anna:example.org",
+                "sender_name": "Anna", "posted_at": "2026-11-16T09:00:00Z",
+                "text": "Protokoll\nBeschluss: x", "text_at": "2026-11-16T09:00:00Z",
+                "reaction": {"txn": "t1", "done": true},
+                "receipt": {"txn": "t2", "done": true},
+                "receipt_message": {"event": "$re", "text": "📥 Filed", "edits": 0}
+            }],
+            "read": {"decisions": ["x"]},
+            "applied": null,
+            "listed": null,
+            "noted_on_page": true,
+            "pending": false
+        });
+        let f: Filing = serde_json::from_value(old).unwrap();
+        assert!(f.has_own_copy() && f.has_active());
+        assert!(f.page.is_none() && f.pairs.is_empty() && f.writing.is_none());
+        assert!(!f.adopted && !f.ahead && f.old_copy.is_none());
+        assert_eq!(f.written, Some(42));
+        let again = serde_json::to_value(&f).unwrap();
+        assert!(again.get("sent").is_none() && again.get("trying").is_none());
+        // a withdrawn one (b320999 made a fresh filing then: not created) is nothing to move
+        let mut done = f.clone();
+        done.created = false;
+        assert!(!done.has_own_copy());
+    }
 
     #[tokio::test]
     async fn the_state_survives_a_restart() {
@@ -804,6 +1008,43 @@ mod tests {
             !back.contains("done_tasks") && !back.contains("wait_checked"),
             "{back}"
         );
+    }
+
+    /// A close as `b320999` saved it, with what it recorded about the PDF: this version
+    /// loads it and writes those fields back as they were (it makes no PDFs and never reads
+    /// them; an image from before, back after a rollback, finds its PDF made).
+    #[test]
+    fn a_close_from_before_the_pdfs_went_loads_and_keeps_what_it_says_about_the_pdf() {
+        let pdf = serde_json::json!({
+            "pdf_url": "/api/attachments.redirect?id=att-1",
+            "pdf_linked": true,
+            "pdf_attempts": 2,
+            "pdf_failed": false,
+            "pdf_room": {"txn": "plenum-t1", "done": true},
+            "pdf_room_attempts": 1,
+            "pdf_room_failed": true,
+        });
+        let mut close = serde_json::json!({
+            "requested": false, "decisions_saved": true, "tasks_carried": true,
+            "topics_read": true, "result_box": true, "box_attempts": 1,
+            "summary": {"txn": "plenum-t2", "done": false}, "done": false,
+        });
+        (close.as_object_mut().unwrap()).extend(pdf.as_object().unwrap().clone());
+        let old = serde_json::json!({"plenums": {"house": {"meetings": {"m1": {
+            "doc_id": "d1", "created": true, "start": "2026-11-01 19:00", "close": close,
+        }}}}});
+        let st: State = serde_json::from_value(old).unwrap();
+        let c = &st.plenums["house"].meetings["m1"].close;
+        assert!(c.decisions_saved && c.result_box && !c.summary.done && !c.done);
+        let back = serde_json::to_value(&st).unwrap();
+        let written = &back["plenums"]["house"]["meetings"]["m1"]["close"];
+        for (name, value) in pdf.as_object().unwrap() {
+            assert_eq!(&written[name], value, "{name}");
+        }
+        // a meeting closed by this version: nothing about a PDF but the fields' defaults
+        let new = serde_json::to_value(Close::default()).unwrap();
+        assert!(new["pdf_url"].is_null() && new["pdf_linked"] == false);
+        assert!(new["pdf_room"]["done"] == false && new["pdf_failed"] == false);
     }
 
     #[test]

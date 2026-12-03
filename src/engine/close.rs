@@ -1,5 +1,6 @@
-//! The close of a meeting's minutes: the decisions into the decision list, the PDF in
-//! the wiki and in the room, the summary, the open tasks onto the next page.
+//! The close of a meeting's minutes: the result box onto the page, the decisions into the
+//! decision list, the summary (or the minutes) into the room, the open tasks onto the next
+//! page.
 
 use super::*;
 
@@ -30,8 +31,57 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             return Ok(());
         };
         let mut outcome = protocol::extract(&doc.text);
-        // chat minutes: their decisions and tasks too (docs/CHAT-MINUTES.md)
-        let chat = self.chat_minutes_of(st, p, key);
+        // (what the page itself says: what is followed after the close, `follow.rs`)
+        let own = outcome.clone();
+        // chat minutes: their decisions and tasks too (docs/CHAT-MINUTES.md); read from the
+        // messages while their section is the bot's, from the section once people changed it
+        // (the page is the minutes then), not at all once it is no section any more (its text is
+        // the page's, read with it)
+        let mut chat = self.chat_minutes_of(st, p, key);
+        // what the box shows at a glance besides: the page's marked lines, the chat minutes'
+        let mut glance = page::Glance::of(&crate::record::parse(
+            &page::without_box(&doc.text),
+            crate::record::Source::Wiki,
+        ));
+        if let Some(f) = chat.as_mut() {
+            // (a page that was away is brought in line by `sync_section` first: until then
+            // the messages are what is read)
+            let ours = f.created && !f.away && f.page.as_deref() == Some(doc_id.as_str());
+            let section = page::chat_section(&doc.text).map(|s| &doc.text[s.body]);
+            match section {
+                // changed in the wiki (seen now, or before): the page is ahead, read there
+                Some(body)
+                    if ours
+                        && (f.ahead
+                            || f.adopted
+                            || f.seen != Some(crate::minutes::exact(body))) =>
+                {
+                    f.read = self.section_reading(p, f, body).0;
+                    if !f.adopted {
+                        // the section's notice and the thread follow at the next tick
+                        f.pending |= !f.ahead || f.seen != Some(crate::minutes::exact(body));
+                        f.ahead = true;
+                    }
+                }
+                // dissolved: the page's own text, read with the page above
+                None if ours => {
+                    f.read = crate::state::Read::default();
+                    f.adopted = true;
+                }
+                _ => {}
+            }
+            if let Some(r) = self.chat_record(p, f, &doc) {
+                glance = glance.and(page::Glance::of(&r));
+            }
+            // what was seen here is the filing's from now on
+            let fm = (st.minutes.plenums.get_mut(&p.key)).and_then(|pm| pm.filings.get_mut(key));
+            if let Some(fm) = fm {
+                fm.read = f.read.clone();
+                fm.ahead = f.ahead;
+                fm.adopted = f.adopted;
+                fm.pending = f.pending;
+            }
+        }
         let closed_tasks = if self.minutes.from_chat {
             self.merge_chat(st, p, &mut outcome, chat.as_ref(), start)
         } else {
@@ -118,7 +168,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             meeting(st, p, key).close.topics_read = true;
             self.save(st).await?;
         }
-        // the result box at the page's top, before the PDF; written, then seen at a later tick
+        // the result box at the page's top, before anything else; written, then seen at a later tick
         // (an API edit can be lost in a race with a browser's save)
         if !meeting(st, p, key).close.result_box {
             let c = &mut meeting(st, p, key).close;
@@ -130,30 +180,18 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             } else {
                 c.box_attempts += 1;
                 self.save(st).await?;
-                let text = match &chat {
-                    Some(f) => {
-                        let title = f.title.clone().unwrap_or_default();
-                        let copy = f
-                            .url
-                            .as_deref()
-                            .map(|u| self.wiki.link(u))
-                            .unwrap_or_default();
-                        let as_of = crate::minutes::when(now, self.tz);
-                        let with = page::ChatBox {
-                            title: &title,
-                            link: &copy,
-                            as_of: &as_of,
-                            postponed: &f.read.postponed,
-                        };
-                        page::result_box_with(
-                            &outcome.decisions,
-                            &topics,
-                            &outcome.tasks,
-                            Some(&with),
-                        )
-                    }
-                    None => page::result_box(&outcome.decisions, &topics, &outcome.tasks),
-                };
+                let chat_box = chat.as_ref().map(|f| page::ChatBox {
+                    postponed: &f.read.postponed,
+                });
+                let text = page::result_box_full(
+                    &outcome.decisions,
+                    &topics,
+                    &outcome.tasks,
+                    chat_box.as_ref(),
+                    &glance,
+                );
+                meeting(st, p, key).close.box_written = Some(crate::merge::stamp(&text));
+                self.save(st).await?;
                 self.wiki
                     .patch(&doc_id, page::RESULT_MARKER, &format!("\n\n{text}\n\n"))
                     .await?;
@@ -182,149 +220,245 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             }
         }
 
-        // 2. the PDF, attached to the protocol and linked in it, then posted in the room (with
-        // chat minutes: the page followed by their copy, and nothing into the room)
-        let pdf_doc = match &chat {
-            Some(f) => {
-                let copy = match self.wiki.doc(&f.doc_id).await? {
-                    Some(d) => d.text,
-                    None => String::new(),
-                };
-                Doc {
-                    text: chat_flow::pdf_source(&doc.text, &copy, now, self.tz),
-                    ..doc.clone()
-                }
-            }
-            None => doc.clone(),
-        };
-        // `full`, minutes written on the page: they go into the room as one message (CHAT-MINUTES.md §8),
-        // the PDF only into the wiki; too long a message: the summary and the PDF, as before
-        let minutes_message = if self.minutes.from_chat
-            && chat.is_none()
-            && shared == Publication::Full
-            && sends(p.messages, Notice::Summary)
-        {
-            let withheld = &st.plenums[&p.key].withheld_tasks;
-            let shown = protocol::Outcome {
-                decisions: outcome.decisions.clone(),
-                tasks: (outcome.tasks.iter())
-                    .filter(|t| protocol::may_share_task(t, withheld))
-                    .cloned()
-                    .collect(),
-            };
-            let people = page::people(&doc.text);
-            protocol::minutes_message(p, start, &link, &people, &topics, &shown, withheld)
-        } else {
-            None
-        };
-        if self.pdf.enabled && !meeting(st, p, key).close.pdf_failed {
-            if let Err(e) = self.attach_pdf(st, p, key, &pdf_doc, &title, now).await {
-                let c = &mut meeting(st, p, key).close;
-                c.pdf_attempts += 1;
-                if c.pdf_attempts < PDF_ATTEMPTS {
-                    self.save(st).await?;
-                    return Err(e.context("PDF"));
-                }
-                error!(plenum = %p.key, meeting = %key, "PDF given up after {} attempts: {e:#}", c.pdf_attempts);
-                c.pdf_failed = true;
-                self.save(st).await?;
-            }
-        }
-        let c = &meeting(st, p, key).close;
-        if self.pdf.post_to_room
-            && chat.is_none()
-            && minutes_message.is_none()
-            && shared == Publication::Full
-            && sends(p.messages, Notice::Pdf)
-            && c.pdf_url.is_some()
-            && !c.pdf_room.done
-            && !c.pdf_room_failed
-        {
-            if let Err(e) = self.post_pdf(st, p, key, &doc, &title, now).await {
-                let c = &mut meeting(st, p, key).close;
-                c.pdf_room_attempts += 1;
-                if c.pdf_room_attempts < PDF_ATTEMPTS {
-                    self.save(st).await?;
-                    return Err(e.context("PDF into the room"));
-                }
-                error!(plenum = %p.key, meeting = %key, "Posting the PDF given up: {e:#}");
-                c.pdf_room_failed = true;
-                self.save(st).await?;
-            }
-        }
-
         // 3. the summary
         let m = meeting(st, p, key);
         if !m.close.summary.done {
             let txn = m.close.summary.txn();
-            let note = if m.close.pdf_failed {
-                PdfNote::Failed
-            } else if m.close.pdf_room_failed {
-                PdfNote::OnlyInWiki
-            } else {
-                PdfNote::Fine
-            };
             self.save(st).await?;
             if !sends(p.messages, Notice::Summary) {
                 // quiet: nothing after the meeting
             } else if chat.is_some() {
                 // the minutes are in the room already
-            } else if let Some(text) = &minutes_message {
-                let (text, users) = protocol::for_matrix(text, |name| self.account_of(name));
+            } else if shared == Publication::Full {
+                // 2. `full`: the minutes written on the page go into the room as one message
+                // (CHAT-MINUTES.md §8); too long a message: the summary with the link
+                let place = (start, link.as_str(), decisions_link.as_deref());
+                let (raw, summary) = self.room_text(st, p, place, &topics, &outcome);
+                // who a task or a decision mentions in the wiki is mentioned in the chat too
+                let (text, users) = protocol::for_matrix(&raw, |name| self.account_of(name));
                 let event = self
                     .chat
                     .send_mentioning(&p.room, &text, &users, Notice::Summary, &txn)
                     .await
                     .context(ROOM)?;
-                st.minutes
-                    .plenums
-                    .entry(p.key.clone())
-                    .or_default()
-                    .wiki_message = Some(crate::state::WikiMessage {
-                    day: start.date(),
-                    event,
-                });
-            } else if shared == Publication::Full {
-                let withheld = &st.plenums[&p.key].withheld_tasks;
-                let shown = protocol::Outcome {
-                    decisions: outcome.decisions.clone(),
-                    tasks: (outcome.tasks.iter())
-                        .filter(|t| protocol::may_share_task(t, withheld))
-                        .cloned()
-                        .collect(),
-                };
-                let text =
-                    protocol::summary(p, start, &link, &shown, decisions_link.as_deref(), note);
-                // who a task or a decision mentions in the wiki is mentioned in the chat too
-                let (text, users) = protocol::for_matrix(&text, |name| self.account_of(name));
-                self.chat
-                    .send_mentioning(&p.room, &text, &users, Notice::Summary, &txn)
-                    .await
-                    .context(ROOM)?;
+                let c = &mut meeting(st, p, key).close;
+                c.published = Some(event.clone());
+                c.published_at = Some(now);
+                c.published_summary = summary;
+                c.published_text = Some(crate::minutes::exact(&raw));
+                if !summary {
+                    st.minutes
+                        .plenums
+                        .entry(p.key.clone())
+                        .or_default()
+                        .wiki_message = Some(crate::state::WikiMessage {
+                        day: start.date(),
+                        event,
+                    });
+                }
             } else {
-                let text = protocol::closed_note(p, start, &link, shared, note);
+                let text = protocol::closed_note(p, start, &link, shared);
                 self.chat
                     .send(&p.room, &text, Notice::Summary, &txn)
                     .await
                     .context(ROOM)?;
             }
             meeting(st, p, key).close.summary.done = true;
+            self.save(st).await?;
         }
+        self.note_publication(st, p, key, &doc_id).await?;
         if let Some(f) = &chat {
-            self.closed_with_chat(st, p, key, &doc, f, &link).await?;
+            self.closed_with_chat(st, p, key, f, &link).await?;
         } else {
             self.shorten_template(st, p, key, false)
                 .await
                 .context(ROOM)?;
         }
-        meeting(st, p, key).close.done = true;
-        if minutes_message.is_some() {
+        let c = &mut meeting(st, p, key).close;
+        c.done = true;
+        // the page stays the minutes: what it says from now on is followed (`follow.rs`)
+        c.page = Some(crate::state::Followed {
+            decisions: own.decisions.clone(),
+            tasks: (own.tasks.iter())
+                .filter(|t| outcome.tasks.contains(t))
+                .cloned()
+                .collect(),
+            hidden: (own.tasks.iter())
+                .filter(|t| !outcome.tasks.contains(t))
+                .cloned()
+                .collect(),
+            ..Default::default()
+        });
+        c.page_checked_at = Some(now);
+        if c.published.is_some() && !c.published_summary {
             self.save(st).await?;
             self.sync_pin(st, p).await;
         }
         info!(plenum = %p.key, meeting = %key, decisions = outcome.decisions.len(), publication = shared.word(), "Protocol closed");
         self.save(st).await?;
         Ok(())
+    }
+
+    /// What the room has of a meeting's page shared in full: the minutes as one message
+    /// (CHAT-MINUTES.md §8), or the summary (true) when minutes are not taken from the chat
+    /// or the message would be too long. Without the tasks withheld from the chat.
+    /// `place`: the meeting, the page's link, the decision list's link.
+    pub(super) fn room_text(
+        &self,
+        st: &State,
+        p: &Plenum,
+        place: (MeetingKey, &str, Option<&str>),
+        topics: &[page::Topic],
+        outcome: &protocol::Outcome,
+    ) -> (String, bool) {
+        let (start, link, decisions_link) = place;
+        let none = Vec::new();
+        let withheld = (st.plenums.get(&p.key)).map_or(&none, |ps| &ps.withheld_tasks);
+        let shown = protocol::Outcome {
+            decisions: outcome.decisions.clone(),
+            tasks: (outcome.tasks.iter())
+                .filter(|t| protocol::may_share_task(t, withheld))
+                .cloned()
+                .collect(),
+        };
+        let minutes = (self.minutes.from_chat)
+            .then(|| protocol::minutes_message(p, start, link, topics, &shown, withheld))
+            .flatten();
+        match minutes {
+            Some(text) => (text, false),
+            None => (
+                protocol::summary(p, start, link, &shown, decisions_link),
+                true,
+            ),
+        }
+    }
+
+    /// The result box of a closed meeting's page written anew when its chat minutes say
+    /// something else now (filed, edited or withdrawn after the close, their section changed
+    /// in the wiki): what the page shows at a glance is what its minutes say. Only a box that
+    /// still reads as the bot wrote it; one people changed, or took away, is theirs. The write
+    /// replaces exactly the box as just read.
+    pub(super) async fn refresh_box(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
+        let Some(m) = (st.plenums.get(&p.key))
+            .and_then(|ps| ps.meetings.get(key))
+            .filter(|m| m.created && m.close.done)
+        else {
+            return Ok(());
+        };
+        let (Some(written), Some(start)) = (m.close.box_written, m.start) else {
+            return Ok(());
+        };
+        let doc_id = m.doc_id.clone();
+        let Some(doc) = self.wiki.doc(&doc_id).await?.filter(|d| !d.archived) else {
+            return Ok(());
+        };
+        let Some(range) = page::box_range(&doc.text) else {
+            return Ok(());
+        };
+        let current = &doc.text[range];
+        if crate::merge::stamp(current) != written {
+            return Ok(());
+        }
+        let chat = self.chat_minutes_of(st, p, key);
+        let mut outcome = protocol::extract(&doc.text);
+        let mut glance = page::Glance::of(&crate::record::parse(
+            &page::without_box(&doc.text),
+            crate::record::Source::Wiki,
+        ));
+        if let Some(r) = chat.as_ref().and_then(|f| self.chat_record(p, f, &doc)) {
+            glance = glance.and(page::Glance::of(&r));
+        }
+        if self.minutes.from_chat {
+            self.merge_chat(st, p, &mut outcome, chat.as_ref(), start);
+        }
+        let chat_box = chat.as_ref().map(|f| page::ChatBox {
+            postponed: &f.read.postponed,
+        });
+        let text = page::result_box_full(
+            &outcome.decisions,
+            &page::topics(&doc.text),
+            &outcome.tasks,
+            chat_box.as_ref(),
+            &glance,
+        );
+        let stamp = crate::merge::stamp(&text);
+        if stamp == written {
+            return Ok(());
+        }
+        if !self.wiki.patch(&doc_id, current, &text).await? {
+            // someone is changing the page right now: the next change of the minutes tries again
+            warn!(plenum = %p.key, meeting = %key, "The result box changed while it was written anew; left as it is");
+            return Ok(());
+        }
+        info!(plenum = %p.key, meeting = %key, "Result box written anew: the chat minutes say something else now");
+        meeting(st, p, key).close.box_written = Some(stamp);
+        self.save(st).await
+    }
+
+    /// The chat minutes as a document, as they read now: with the changes people made to
+    /// their section on this page; None when their text is the page's own (read with it).
+    fn chat_record(
+        &self,
+        p: &Plenum,
+        f: &crate::state::Filing,
+        doc: &Doc,
+    ) -> Option<crate::record::Record> {
+        let ours = f.created && !f.away && f.page.as_deref() == Some(doc.id.as_str());
+        match page::chat_section(&doc.text) {
+            Some(s) if ours && (f.ahead || f.adopted) => {
+                Some(self.section_reading(p, f, &doc.text[s.body]).1)
+            }
+            None if ours => None,
+            _ => {
+                let texts: Vec<&str> = f.active().map(|t| t.text.as_str()).collect();
+                Some(crate::minutes::record(&texts.join("\n\n")))
+            }
+        }
+    }
+
+    /// The page says, discreetly, that its minutes (or their summary) went into the room: when
+    /// they were sent (local time) and a link to the message. Only once they were sent; it
+    /// gives the time and never says the message is current (`follow.rs` adds when the message
+    /// was last edited to follow the page).
+    /// Once: a page that has the message's link already (a crash after the write) gets no
+    /// second notice.
+    async fn note_publication(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        doc_id: &str,
+    ) -> Result<()> {
+        let c = &meeting(st, p, key).close;
+        let (Some(event), Some(at), false) =
+            (c.published.clone(), c.published_at, c.published_noted)
+        else {
+            return Ok(());
+        };
+        let summary = c.published_summary;
+        let sender = self.me.as_ref().map(|m| m.to_string()).unwrap_or_default();
+        let link = crate::minutes::matrix_link(p.room.as_str(), &event, &sender);
+        let Some(doc) = self.wiki.doc(doc_id).await? else {
+            meeting(st, p, key).close.published_noted = true;
+            return self.save(st).await;
+        };
+        // (the link's event: Outline may write its `$` otherwise)
+        if !doc.text.contains(event.trim_start_matches('$')) && !doc.archived {
+            let note = protocol::publication_note(at.with_timezone(&self.tz), &link, summary, None);
+            let placed = match page::topics_heading_line(&doc.text) {
+                Some(line) => {
+                    self.wiki
+                        .patch(doc_id, &line, &format!("{note}\n\n{line}"))
+                        .await?
+                }
+                None => false,
+            };
+            if !placed {
+                self.wiki.append(doc_id, &format!("\n\n{note}")).await?;
+            }
+        }
+        meeting(st, p, key).close.published_noted = true;
+        self.save(st).await
     }
 
     /// The open tasks into the next protocol that is made already (meetings close together:
@@ -394,81 +528,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .append(&doc.id, &format!("\n\n{heading}{}", missing.join("\n")))
             .await?;
         info!(plenum = %p.key, tasks = missing.len(), "Open tasks into the next minutes, made already");
-        Ok(())
-    }
-
-    fn render_pdf(&self, text: &str, title: &str, now: DateTime<Utc>) -> Result<Vec<u8>> {
-        let stand = format!(
-            "Minutes from the wiki, as of {}",
-            now.with_timezone(&self.tz).format("%-d %b %Y %H:%M")
-        );
-        crate::pdf::render(
-            title,
-            &stand,
-            text,
-            std::path::Path::new(&self.pdf.font_dir),
-        )
-    }
-
-    /// The PDF attached to the protocol and a link to it at the end (each once).
-    async fn attach_pdf(
-        &self,
-        st: &mut State,
-        p: &Plenum,
-        key: &str,
-        doc: &Doc,
-        title: &str,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let file = format!("{title}.pdf");
-        if meeting(st, p, key).close.pdf_url.is_none() {
-            let pdf = self.render_pdf(&doc.text, title, now)?;
-            let url = self
-                .wiki
-                .attach(&doc.id, &file, "application/pdf", pdf)
-                .await?;
-            meeting(st, p, key).close.pdf_url = Some(url);
-            self.save(st).await?;
-        }
-        let c = &meeting(st, p, key).close;
-        if !c.pdf_linked {
-            let url = c.pdf_url.clone().expect("attached");
-            if !doc.text.contains(&url) {
-                // A paragraph with an attachment link becomes a file card in Outline, which
-                // drops any text before the link: the label is a paragraph of its own.
-                self.wiki
-                    .append(
-                        &doc.id,
-                        &format!("\n\n---\n\nThe minutes as a PDF:\n\n[{file}]({url})"),
-                    )
-                    .await?;
-            }
-            meeting(st, p, key).close.pdf_linked = true;
-            self.save(st).await?;
-        }
-        Ok(())
-    }
-
-    /// The PDF as a file in the plenum's room (once), without the tasks that came along from
-    /// minutes kept out of the chat (the wiki's PDF has them).
-    async fn post_pdf(
-        &self,
-        st: &mut State,
-        p: &Plenum,
-        key: &str,
-        doc: &Doc,
-        title: &str,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let txn = meeting(st, p, key).close.pdf_room.txn();
-        self.save(st).await?;
-        let text = protocol::without_withheld(&doc.text, &st.plenums[&p.key].withheld_tasks);
-        let pdf = self.render_pdf(&text, title, now)?;
-        self.chat
-            .send_file(&p.room, &format!("{title}.pdf"), pdf, Notice::Pdf, &txn)
-            .await?;
-        meeting(st, p, key).close.pdf_room.done = true;
-        self.save(st).await?;
         Ok(())
     }
 }

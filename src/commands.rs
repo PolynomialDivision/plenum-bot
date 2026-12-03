@@ -37,6 +37,11 @@ pub enum Command {
         mode: Publication,
         when: Option<When>,
     },
+    /// `!minutes migrate [apply]` (admin chat only): chat minutes that are still a document of
+    /// their own (from before they were a section of the page) listed, and with `apply` moved.
+    Migrate {
+        apply: bool,
+    },
     /// `!members`: the rooms' held removals (admin chat only).
     Members,
     /// `!members confirm <room> <digest>`: carry out a room's held removals once (admin chat
@@ -233,6 +238,16 @@ pub fn parse_for(body: &str, keys: &[&str]) -> Option<Command> {
                 Some("done") | Some("close") => Some(hint()),
                 Some("undo") if rest.len() == 1 => Some(Command::Undo(key)),
                 Some("template") if rest.len() == 1 => Some(Command::ChatTemplate(key)),
+                Some("migrate") if rest.len() == 1 && key.is_none() => {
+                    Some(Command::Migrate { apply: false })
+                }
+                Some("migrate")
+                    if rest.len() == 2
+                        && key.is_none()
+                        && rest[1].eq_ignore_ascii_case("apply") =>
+                {
+                    Some(Command::Migrate { apply: true })
+                }
                 Some(w) => match Publication::from_word(w) {
                     Some(mode) => match parse_when(&rest[1..]) {
                         Ok(when) => Some(Command::Publish { key, mode, when }),
@@ -583,6 +598,14 @@ mod tests {
     #[test]
     fn held_removals_in_the_admin_chat() {
         assert_eq!(p("!members"), Some(Command::Members));
+        assert_eq!(
+            p("!minutes migrate"),
+            Some(Command::Migrate { apply: false })
+        );
+        assert_eq!(
+            p("!minutes migrate apply"),
+            Some(Command::Migrate { apply: true })
+        );
         assert_eq!(
             p("!Members CONFIRM kitchen-floor-1 1a2b3c4d"),
             Some(Command::ConfirmRemovals {

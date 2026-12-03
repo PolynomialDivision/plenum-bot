@@ -34,11 +34,6 @@ close_after_hours = 12  # closed this long after the end (or with !minutes done)
 publication = "full"    # what of a meeting's minutes goes into the chat: full | link | confidential
                         # (a meeting's own, set with !minutes confidential, comes first)
 
-[pdf]
-enabled = true
-font_dir = "/usr/share/fonts/truetype/dejavu"
-post_to_room = true
-
 # Who is in a plenum's group (only needed for plenums with a group).
 [directory]
 provider = "authentik"

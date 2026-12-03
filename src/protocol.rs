@@ -16,24 +16,19 @@ pub const TOP_MARKER: &str = "➕ New items from the chat (!top) go here.";
 /// The template a plenum starts with when its collection has none (`<Name>: Template`). The
 /// placeholders in double braces are filled in for every meeting. One page per meeting is its
 /// preparation and its minutes (docs/PLENUM-PAGES.md §4.2): each topic a heading under
-/// "Topics", its result after "Result:".
+/// "Topics", what it is about below "Background", what came of it below "Outcome".
 pub const DEFAULT_TEMPLATE: &str = "\
 **{{plenum}}** · {{weekday}}, {{date}}, {{time}}
 
 ➕ The bot writes the result here after the plenum (please leave this line).
 
-| Facilitation | Minutes | Present |
-|---|---|---|
-|  |  |  |
-
 ## Topics
 
 :::info
 - **A new topic:** type ### and a space, then its title (or the small heading from the + menu).
-- Below it: what it is about; what should come of it (information, a discussion or a decision); your proposal, if you have one.
-- Thoughts and questions: as points under the topic, with your name.
-- As its last line: Result: (filled in at the plenum; a decision on a line of its own that starts with the word Decision and a colon).
-- A topic whose result stays empty comes onto the next page. Not needed any more? Delete it.
+- Below it **Background**: what it is about and what should come of it (information, a discussion or a decision).
+- Below that **Outcome**, at the plenum, a line each: ✅ decided · ❌ rejected · 🤝 compromise · ⏳ postponed · ➡️ task (who: what) · ❓ open question · ℹ️ information. Words work too: Decision: … · ToDo: … · Postponed: …
+- A topic with nothing below Outcome comes onto the next page. Not needed any more? Delete it.
 - From the chat: !top and your topic.
 :::
 
@@ -41,43 +36,51 @@ pub const DEFAULT_TEMPLATE: &str = "\
 
 ## Tasks
 
-A task is a checklist item (type [] and a space): who does what by when; type @ and pick the \
-person, Outline shows them a notice. What stays open comes onto the next page.
+A task is a checklist item (type [] and a space) or a line with ➡️: who does what by when; \
+type @ and pick the person, Outline shows them a notice. What stays open comes onto the next page.
 
 {{open_tasks}}
 ";
 
 /// The fill-in template for minutes posted in the chat (CHAT-MINUTES.md §9): "<Name>: Chat template" in
 /// the wiki starts with it, in a code block so its lines stay lines. Every word of it is a
-/// keyword or a label `minutes::read` knows (a German one too, after an edit).
+/// keyword or a label `minutes::read` knows (a German one too, after an edit). Its shape is
+/// the one the house writes its minutes in: a heading for each topic, below it what it is
+/// about and, after "Outcome", a line for each result with its marker.
 pub const DEFAULT_CHAT_TEMPLATE: &str = "\
-Minutes {{plenum}} {{date}}
-Present:
-Facilitation:
-Minutes by:
+# Minutes {{plenum}} {{date}}
 
-{{topics}}
+## {{n}}. {{topic}}
 
-Decisions:
+**Background**
+
+**Outcome**
+
+## Next Plenum – Agenda
 -
 
-Tasks:
--
-
-Postponed:
--
-
-Done:
+## Done
 {{open_tasks}}";
+
+/// A topic's title in the chat template. The lines from the one that has it to the next
+/// heading, rule or placeholder are a topic's block: written once for each topic of the open
+/// page, `{{n}}` its number (once, without a title, when there is no topic to name).
+pub const TOPIC_PLACEHOLDER: &str = "{{topic}}";
+
+/// The markers of a line of minutes, for the people who write them (the template's help).
+pub const MARKERS_HELP: &str = "✅ decided · ❌ rejected · 🤝 compromise · ⏳ postponed · ➡️ task (who: what) · ❓ open question · ℹ️ information";
 
 /// The chat template's document: what it is for, and the template in a code block.
 pub fn chat_template_doc_text() -> String {
     format!(
         "The template the bot posts in the room before each meeting (and on `!minutes \
-         template`): people copy it, fill it in and post it as the minutes. Change the text in \
-         the box below as you like (another language, other labels: see docs/CHAT-MINUTES.md \
-         of the bot); keep {{{{topics}}}} and {{{{open_tasks}}}} where the open page's topics and \
-         the open tasks go (for meetings shared in full only).\n\n```\n{DEFAULT_CHAT_TEMPLATE}\n```\n"
+         template`): people copy it, fill it in and post it as the minutes. Below a topic's \
+         \"Outcome\" a line each: {MARKERS_HELP}. A template posted back unfilled is not taken. \
+         Change the text in the box below as you like (another language, other labels: see \
+         docs/CHAT-MINUTES.md of the bot). The lines from the one with {{{{topic}}}} to the next \
+         heading are written once for each topic of the open page ({{{{n}}}} is its number); \
+         keep {{{{open_tasks}}}} where the open tasks go (topics and tasks for meetings shared \
+         in full only).\n\n```\n{DEFAULT_CHAT_TEMPLATE}\n```\n"
     )
 }
 
@@ -110,6 +113,7 @@ pub fn render_chat_template(
     tasks: &[String],
 ) -> String {
     let date = key.0.date();
+    let template = topic_blocks(template, topics);
     let topics: Vec<String> = topics.iter().map(|t| format!("## {t}")).collect();
     let tasks: Vec<String> = tasks.iter().map(|t| format!("- [ ] {t}")).collect();
     let mut text = template
@@ -124,6 +128,41 @@ pub fn render_chat_template(
         text = text.replace("\n\n\n", "\n\n");
     }
     text.trim().to_owned()
+}
+
+/// The template with its topic block ([`TOPIC_PLACEHOLDER`]) written once for each of
+/// `topics`; a template without one as it is.
+fn topic_blocks(template: &str, topics: &[String]) -> String {
+    let lines: Vec<&str> = template.lines().collect();
+    let Some(from) = lines.iter().position(|l| l.contains(TOPIC_PLACEHOLDER)) else {
+        return template.to_owned();
+    };
+    let ends = |l: &str| l.starts_with('#') || l.contains("{{") || crate::page::is_rule(l);
+    let to = (from + 1..lines.len())
+        .find(|&i| ends(lines[i]))
+        .unwrap_or(lines.len());
+    let block = lines[from..to].join("\n");
+    let block = block.trim_end();
+    let one = |n: usize, title: &str| -> String {
+        (block.replace("{{n}}", &n.to_string()))
+            .replace(TOPIC_PLACEHOLDER, title)
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let blocks: Vec<String> = if topics.is_empty() {
+        vec![one(1, "")]
+    } else {
+        (topics.iter().enumerate())
+            .map(|(i, t)| one(i + 1, t))
+            .collect()
+    };
+    let mut out: Vec<String> = lines[..from].iter().map(|l| (*l).to_owned()).collect();
+    out.push(blocks.join("\n\n"));
+    out.push(String::new());
+    out.extend(lines[to..].iter().map(|l| (*l).to_owned()));
+    out.join("\n")
 }
 
 /// Where the open tasks of the last protocol go in a template; a template without it gets
@@ -324,7 +363,7 @@ pub fn is_agenda_heading(line: &str) -> bool {
 }
 
 /// What a finished protocol says.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outcome {
     pub decisions: Vec<String>,
     /// Open checklist items (and lines starting with "Task:").
@@ -337,12 +376,32 @@ pub struct Outcome {
 pub fn extract(markdown: &str) -> Outcome {
     let mut out = Outcome::default();
     let mut agenda = false;
+    let mut sections = crate::page::Sections::default();
     // the result box repeats the decisions; a Shift-Enter break splits a line, and what follows
     // it belongs to the decision or task it continues
-    for raw in joined_lines(&crate::page::without_box(markdown)) {
+    let lines = joined_lines(&crate::page::without_box(markdown));
+    // (a topic's heading is its title, also one that reads like a label: `page::topics`;
+    // what stands above a topic's result label is what it is about)
+    let places = crate::page::places(&lines);
+    for (i, raw) in lines.iter().enumerate() {
         let line = raw.trim();
+        // (the points of a list under "Decisions:", "Tasks:")
+        if places.end == Some(i) {
+            sections.end();
+        }
+        let listed = if places.heads[i] {
+            sections.topic();
+            None
+        } else if places.about[i] {
+            sections.skip();
+            None
+        } else {
+            sections.feed(raw)
+        };
         if line.starts_with('#') {
-            agenda = is_agenda_heading(line);
+            // (a topic named "Agenda for the party", or a part of a topic, is read as
+            // `page::topics` reads it: the agenda the bot writes to is outside the topics)
+            agenda = is_agenda_heading(line) && !places.inside(i);
             continue;
         }
         if agenda {
@@ -367,6 +426,26 @@ pub fn extract(markdown: &str) -> Outcome {
             }
             continue;
         }
+        // "➡️ Ben: asks the landlord", "ToDo: Ben asks the landlord" (a ticked box is done)
+        if let Some((crate::record::Kind::Task, text)) = crate::record::line_item(rest) {
+            if checkbox != Some(true) {
+                out.tasks.push(clean(&text));
+            }
+            continue;
+        }
+        match listed {
+            Some((crate::record::Kind::Task, text)) => {
+                out.tasks.push(text);
+                continue;
+            }
+            Some((kind, text)) => {
+                if let Some(decision) = crate::page::as_decision(kind, &text) {
+                    out.decisions.push(decision);
+                }
+                continue;
+            }
+            None => {}
+        }
         if checkbox == Some(false) {
             let text = clean(rest);
             if !text.is_empty() {
@@ -379,24 +458,49 @@ pub fn extract(markdown: &str) -> Outcome {
 
 /// The page's lines ([`crate::page::lines`]), with the pieces after a Shift-Enter break joined
 /// back onto a decision or task line they continue.
-fn joined_lines(markdown: &str) -> Vec<String> {
+pub(crate) fn joined_lines(markdown: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in markdown.lines() {
-        let pieces = crate::page::lines(raw);
+        // (an empty line stays one: `page::topics` reads these lines too)
+        let pieces = match raw.is_empty() {
+            true => vec![String::new()],
+            false => crate::page::lines(raw),
+        };
         let mut joining = false;
+        // the line before is a label of items alone ("Tasks:", "**Decisions**")
+        let mut alone = false;
         for piece in pieces {
             let (checkbox, rest) = strip_list_marker(piece.trim());
+            // (a point after a label alone is a point of its list, no part of the label:
+            // "Aufgaben:" Shift-Enter "* Ben bestellt")
+            let point = rest.len() != piece.trim().len();
+            // (a label alone starts a line of its own; what follows the label of what a topic
+            // is about or of its result is no part of it, as what follows "Task:" is)
+            let heads = crate::record::heads(rest.trim());
+            let label = matches!(
+                heads,
+                Some(
+                    crate::record::Heads::Other
+                        | crate::record::Heads::Background
+                        | crate::record::Heads::Outcome
+                )
+            );
             let starts = checkbox.is_some()
                 || piece.trim_start().starts_with('#')
                 || after_label(rest.trim(), TASK_LABEL).is_some()
-                || crate::page::decision_in(&piece).is_some();
+                || crate::page::decision_in(&piece).is_some()
+                || heads.is_some()
+                || crate::record::line_item(rest.trim()).is_some();
             match out.last_mut() {
-                Some(last) if joining && !starts && !piece.trim().is_empty() => {
+                Some(last)
+                    if joining && !starts && !piece.trim().is_empty() && !(alone && point) =>
+                {
                     last.push(' ');
                     last.push_str(piece.trim());
                 }
                 _ => {
-                    joining = starts;
+                    joining = starts && !label;
+                    alone = matches!(heads, Some(crate::record::Heads::Items(_)));
                     out.push(piece);
                 }
             }
@@ -504,58 +608,63 @@ pub fn example_doc_text(plenum: &Plenum) -> String {
 :::success
 **Result of the plenum** (filled in by the bot when the minutes were closed)
 
-- ✅ Decided: we ask the landlord for a second yellow bin.
-- ✅ Decided: we buy the compost bin from the house cash box.
+- ✅ Bins in the yard: we ask the landlord for a second yellow bin.
+- ✅ Compost bin: we buy the compost bin from the house cash box.
 - ⏭️ On the next page: Bike cellar (not reached)
 - 📌 Tasks: Ben: write to the landlord about the second bin by Friday; Cara: buy the compost bin by next Sunday
 :::
-
-| Facilitation | Minutes | Present |
-|---|---|---|
-| Anna | Ben | Anna, Ben, Cara, Dan |
 
 ## Topics
 
 ### Bins in the yard
 
-**From:** Ben
+**Background**
 
 The yellow bin is often full by Thursday. A second one would fit next to the door. Goal: a decision.
 
 - Dan: or we flatten the boxes better?
 
-**Result:** A second one is needed all the same.
+**Outcome**
 
-Decision: we ask the landlord for a second yellow bin.
+A second one is needed all the same.
+
+✅ Approved: we ask the landlord for a second yellow bin.
+
+➡️ ToDo: Ben: write to the landlord about the second bin by Friday
 
 ### Compost bin
 
-**From:** Cara
+**Background**
 
 Cara found one for 40 €. Proposal: we buy it from the house cash box.
 
-**Result:** Everyone agrees, Dan would rather have a bigger one next year.
+**Outcome**
+
+Everyone agrees, Dan would rather have a bigger one next year.
 
 Decision: we buy the compost bin from the house cash box.
+
+- [ ] Cara: buy the compost bin by next Sunday
 
 ### Bike cellar
 
 **From:** Anna (from the chat)
 
+**Background**
+
 It is too full; old bikes could go. Goal: a discussion.
 
-**Result:**
+**Outcome**
 
 ## Tasks
 
-- [ ] Ben: write to the landlord about the second bin by Friday
-- [ ] Cara: buy the compost bin by next Sunday
 - [x] Dan: put up the new cleaning rota
 
-_The result box at the top is what the bot wrote when the minutes were closed. The two lines \
-starting with “Decision:” went into the list of decisions. “Bike cellar” has an empty result: \
-it came onto the next page by itself. Ben's and Cara's tasks are still open, so they come along \
-too; Dan's is ticked off and done._
+_The result box at the top is what the bot wrote when the minutes were closed. The lines \
+starting with ✅ or with “Decision:” went into the list of decisions (other words work too: \
+“Approved:”, “Beschluss:”). “Bike cellar” has nothing below “Outcome”: it came onto the next \
+page by itself. Ben's task (a line with ➡️) and Cara's (a checklist item) are still open, so \
+they come along too; Dan's is ticked off and done._
 ",
         name = plenum.name,
         protocols = plenum.protocols_title(),
@@ -661,20 +770,22 @@ pub fn overview_text(
          1. **Before the meeting.** The bot opens its page from the [template]({template}) \
          {before}. Everyone adds topics and \
          prepares them there: what it is about, a proposal, arguments as points with your name.\n\
-         2. **During the meeting.** The page is the working copy: under each topic, its result \
-         goes after \"Result:\".\n\
-         3. **Decisions.** Start a line with the word `Decision` and a colon, then what was \
-         decided, for example `Decision: the bins go out on Sunday evening`. After the meeting \
-         every such line goes into the [list of decisions]({decisions}).\n\
+         2. **During the meeting.** The page is the working copy: under each topic, what came \
+         of it goes below \"Outcome\", a line for each result.\n\
+         3. **Decisions.** Start a line with ✅, or with the word `Decision` and a colon \
+         (`Approved:`, `Beschluss:` and the like work too), then what was decided, for example \
+         `Decision: the bins go out on Sunday evening`. After the meeting every such line goes \
+         into the [list of decisions]({decisions}).\n\
          4. **Tasks.** Make them a checklist: type `[]` and a space at the start of a line, \
          then who does what by when, for example `@Anna: order the compost bin by Friday` \
-         (type `@` and pick the person: the wiki tells them). A task that is not ticked off \
+         (type `@` and pick the person: the wiki tells them); a line that starts with ➡️ or \
+         with `ToDo:` is a task too. A task that is not ticked off \
          comes along to the next page and shows here under \"Open tasks\"; tick it off when it \
          is done.\n\
          5. **After the meeting.** {after} after its end (or at once when someone writes \
          `!minutes done` in the chat), the bot closes the page: a short result at its top, the \
-         decisions into the list, the page as a PDF. A topic whose result stayed empty comes \
-         onto the next page by itself.\n\
+         decisions into the list. A topic whose result stayed empty comes onto the next page \
+         by itself.\n\
          6. **The chat.** Depending on the plenum's settings (`!plenum settings`) the bot posts \
          only the link to each new page, or also a reminder and a summary. `!minutes \
          confidential` keeps everything from a meeting's page out of the chat, `!minutes link` \
@@ -828,9 +939,8 @@ pub fn closed_note(
     key: MeetingKey,
     link: &str,
     publication: Publication,
-    pdf: PdfNote,
 ) -> String {
-    let mut text = match publication {
+    match publication {
         Publication::Confidential => format!(
             "🔒 The minutes of **{}** on {} are closed. They are confidential: the decisions \
              and tasks are in the wiki only.",
@@ -842,11 +952,7 @@ pub fn closed_note(
             plenum.name,
             describe_meeting(key)
         ),
-    };
-    if pdf == PdfNote::Failed {
-        text.push_str("\n\n⚠️ The PDF could not be made.");
     }
-    text
 }
 
 /// A task for a summary in the chat: false when it contains a withheld one (one from minutes
@@ -860,31 +966,14 @@ pub fn may_share_task(task: &str, withheld: &[String]) -> bool {
         .any(|w| !w.trim().is_empty() && task.contains(w.trim()))
 }
 
-/// The minutes for the room: without the lines of withheld tasks ([`may_share_task`]).
-pub fn without_withheld(markdown: &str, withheld: &[String]) -> String {
-    if withheld.is_empty() {
-        return markdown.to_owned();
-    }
-    let mut text: String = markdown
-        .lines()
-        .filter(|line| {
-            let (_, rest) = strip_list_marker(line.trim());
-            may_share_task(rest, withheld)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if markdown.ends_with('\n') {
-        text.push('\n');
-    }
-    text
-}
-
 /// What a meeting's minutes bring into the chat, for the answers in the room.
 pub fn publication_text(publication: Publication) -> &'static str {
     match publication {
-        Publication::Full => "the link, and after the meeting a summary with the decisions and open tasks and the PDF",
-        Publication::Link => "only the link to the minutes, no summary and no PDF",
-        Publication::Confidential => "nothing from the minutes: no link, no summary, no PDF",
+        Publication::Full => {
+            "the link, and after the meeting a summary with the decisions and open tasks"
+        }
+        Publication::Link => "only the link to the minutes, no summary",
+        Publication::Confidential => "nothing from the minutes: no link, no summary",
     }
 }
 
@@ -895,7 +984,6 @@ pub fn summary(
     link: &str,
     outcome: &Outcome,
     decisions_link: Option<&str>,
-    pdf: PdfNote,
 ) -> String {
     let mut text = format!(
         "✅ The minutes of **{}** on {} are closed: {link}",
@@ -919,17 +1007,11 @@ pub fn summary(
             text.push_str(&format!("\n- {t}"));
         }
     }
-    match pdf {
-        PdfNote::Fine => {}
-        PdfNote::Failed => text.push_str("\n\n⚠️ The PDF could not be made."),
-        PdfNote::OnlyInWiki => text.push_str(
-            "\n\n⚠️ The PDF did not go into the chat; it is attached to the minutes in the wiki.",
-        ),
-    }
     text
 }
 
-/// The longest minutes message (CHAT-MINUTES.md §8); a longer one falls back to the summary and the PDF.
+/// The longest minutes message (CHAT-MINUTES.md §8); in place of a longer one the room gets
+/// the summary, with the link to the page.
 pub const MINUTES_MESSAGE_MAX: usize = 16_000;
 
 /// A line of the page as a line of the message: list marks as "- ", checkboxes as ☐ and ☑.
@@ -941,6 +1023,33 @@ fn message_line(line: &str) -> String {
     }
 }
 
+/// The page's notice that its minutes went into the plenum's room (PLENUM-PAGES.md §13):
+/// when, in the plenum's time zone, and a link to the message; in the form of the notice chat
+/// minutes have on their page. `summary`: the message has the decisions and tasks, not the
+/// minutes in full. `updated`: when the message was last edited to follow the page. It gives
+/// times and never says the message is current.
+pub fn publication_note<T: chrono::TimeZone>(
+    at: chrono::DateTime<T>,
+    link: &str,
+    summary: bool,
+    updated: Option<chrono::DateTime<T>>,
+) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    let what = if summary { "Summary posted" } else { "Posted" };
+    let updated = updated.map_or_else(String::new, |u| {
+        format!(", updated on {}", u.format("%-d %B %Y at %H:%M"))
+    });
+    format!(
+        ":::info\n📤 {what} in Matrix on {}{updated} · [View in Matrix]({link})\n:::",
+        at.format("%-d %B %Y at %H:%M")
+    )
+}
+
+/// The first words of the line of [`publication_note`] (after its emoji).
+pub const PUBLICATION_MARK: &str = "📤";
+
 /// The minutes written on the page as one message (CHAT-MINUTES.md §8): when and who, each topic with its
 /// result, the decisions, what moves on, the open tasks (`outcome`: without the withheld
 /// ones; a result line holding one is left out too), the link. No tables, checkboxes as ☐.
@@ -949,7 +1058,6 @@ pub fn minutes_message(
     plenum: &Plenum,
     key: MeetingKey,
     link: &str,
-    people: &[(String, String)],
     topics: &[crate::page::Topic],
     outcome: &Outcome,
     withheld: &[String],
@@ -960,15 +1068,12 @@ pub fn minutes_message(
         plenum.name,
         describe_meeting(key)
     );
-    if !people.is_empty() {
-        let row: Vec<String> = people.iter().map(|(h, c)| format!("{h}: {c}")).collect();
-        text.push_str(&format!("\n\n{}", row.join(" · ")));
-    }
+    // who was there and who wrote stays on the page: the room hears what was decided
     for t in topics {
         text.push_str(&format!("\n\n**{}**", t.title()));
         match t.reading {
             Reading::NotReached | Reading::NoResult => text.push_str(" (on the next page)"),
-            Reading::Check => text.push_str(" (two \"Result:\" lines, see the page)"),
+            Reading::Check => text.push_str(" (two \"Outcome\" lines, see the page)"),
             Reading::Decided | Reading::Discussed => {}
         }
         for line in &t.result {
@@ -1089,14 +1194,6 @@ pub(crate) fn plain_mentions(text: &str) -> String {
     for_matrix(text, |_| None).0
 }
 
-/// What the summary says about the PDF.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PdfNote {
-    Fine,
-    Failed,
-    OnlyInWiki,
-}
-
 #[cfg(test)]
 pub use tests::plenum as tests_plenum;
 
@@ -1145,18 +1242,26 @@ mod tests {
                 .cloned()
                 .collect(),
         };
-        let people = crate::page::people(page);
         let text = minutes_message(
             &plenum(),
             key(),
             "https://wiki/x",
-            &people,
             &topics,
             &shown,
             &withheld,
         )
         .unwrap();
-        assert!(text.starts_with("📋 **Minutes of House plenum**, Sunday, 1 November 2026 at 19:00\n\nFacilitation: Anna · Minutes: Ben · Present: all"), "{text}");
+        // nobody's name from the page's old people row: who was there stays on the page
+        assert!(
+            text.starts_with(
+                "📋 **Minutes of House plenum**, Sunday, 1 November 2026 at 19:00\n\n**Bins**"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Facilitation") && !text.contains("Present"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "**Bins**\n- yellow ones\n- Decision: We buy yellow bins.\n- ☐ Ben: order them"
@@ -1174,7 +1279,7 @@ mod tests {
             decisions: long,
             tasks: Vec::new(),
         };
-        assert!(minutes_message(&plenum(), key(), "x", &[], &[], &big, &[]).is_none());
+        assert!(minutes_message(&plenum(), key(), "x", &[], &big, &[]).is_none());
     }
 
     fn top(text: &str) -> Top {
@@ -1432,20 +1537,12 @@ Decisions were taken quickly.
             "https://w/doc/x",
             &o,
             Some("https://w/doc/b"),
-            PdfNote::Failed,
         );
         assert!(s.contains("- Compost"));
         assert!(s.contains("- Anna orders"));
         assert!(s.contains("All decisions: https://w/doc/b"));
-        assert!(s.contains("PDF"));
-        let none = summary(
-            &plenum(),
-            key(),
-            "l",
-            &Outcome::default(),
-            None,
-            PdfNote::Fine,
-        );
+        assert!(!s.contains("PDF"), "{s}");
+        let none = summary(&plenum(), key(), "l", &Outcome::default(), None);
         assert!(none.contains("No decisions"));
     }
 
@@ -1490,13 +1587,7 @@ Decisions were taken quickly.
             reminder(&plenum(), key(), link, false, Publication::Confidential),
             cancellation(&plenum(), key(), link, Publication::Confidential),
             cancelled_link(&plenum(), key(), link, Publication::Confidential),
-            closed_note(
-                &plenum(),
-                key(),
-                link,
-                Publication::Confidential,
-                PdfNote::Fine,
-            ),
+            closed_note(&plenum(), key(), link, Publication::Confidential),
         ];
         for t in &texts {
             assert!(!t.contains("wiki.test") && !t.contains("2 items"), "{t}");
@@ -1510,8 +1601,8 @@ Decisions were taken quickly.
         let a = announcement(&plenum(), key(), link, None, Publication::Link);
         assert!(a.contains(link) && a.contains("page"), "{a}");
         assert!(reminder(&plenum(), key(), link, true, Publication::Link).contains(link));
-        let closed = closed_note(&plenum(), key(), link, Publication::Link, PdfNote::Failed);
-        assert!(closed.contains(link) && closed.contains("PDF could not be made"));
+        let closed = closed_note(&plenum(), key(), link, Publication::Link);
+        assert!(closed.contains(link) && !closed.contains("PDF"), "{closed}");
 
         // full: as always, and how to share less
         let a = announcement(&plenum(), key(), link, None, Publication::Full);
@@ -1537,13 +1628,6 @@ Decisions were taken quickly.
         ));
         assert!(may_share_task("Cara: buy the compost bin", &withheld));
         assert!(may_share_task("anything", &["  ".to_owned()]));
-        // and out of the PDF for the room
-        let md = "## Open tasks from the last plenum\n\n- [ ] Ben: talk to (the landlord) (since 1 Nov 2026)\n- [ ] Cara: buy the compost bin\n";
-        assert_eq!(
-            without_withheld(md, &withheld),
-            "## Open tasks from the last plenum\n\n- [ ] Cara: buy the compost bin\n"
-        );
-        assert_eq!(without_withheld(md, &[]), md);
     }
 
     #[test]
@@ -1636,7 +1720,12 @@ Decisions were taken quickly.
                 && t.contains("[House plenum: Example minutes](https://wiki.test/doc/example)"),
             "{t}"
         );
-        // the overview's own lines are no task and no decision, its examples neither
-        assert_eq!(extract(&t), Outcome::default());
+        // the overview's own lines are no decision, its examples neither; the open tasks it
+        // lists under "Open tasks" read as what they are (the overview is no meeting's page
+        // and is never read for them)
+        let read = extract(&t);
+        assert!(read.decisions.is_empty(), "{read:?}");
+        assert_eq!(read.tasks.len(), 1, "{read:?}");
+        assert!(read.tasks[0].starts_with("Ben: cleaning rota"), "{read:?}");
     }
 }

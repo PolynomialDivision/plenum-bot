@@ -22,8 +22,9 @@ async fn a_meeting_from_preparation_to_summary() {
         .by_title("House plenum 2026-11-01")
         .expect("protocol");
     assert!(
-        doc.text
-            .contains("### Müll\n\n**From:** Anna (from the chat)\n\n**Result:**"),
+        doc.text.contains(
+            "### Müll\n\n**From:** Anna (from the chat)\n\n**Background**\n\n**Outcome**"
+        ),
         "{}",
         doc.text
     );
@@ -55,7 +56,7 @@ async fn a_meeting_from_preparation_to_summary() {
     let marker = page::TOPIC_MARKER;
     assert!(
         doc.text.contains(&format!(
-            "### Kaffee\n\n**From:** Anna (from the chat)\n\nWe need a new machine.\n\n**Result:**\n\n{marker}"
+            "### Kaffee\n\n**From:** Anna (from the chat)\n\n**Background**\n\nWe need a new machine.\n\n**Outcome**\n\n{marker}"
         )),
         "{}",
         doc.text
@@ -74,8 +75,8 @@ async fn a_meeting_from_preparation_to_summary() {
             .find(|(d, _)| d.title == "House plenum 2026-11-01")
             .unwrap();
         d.text = d.text.replacen(
-            "**Result:**",
-            "**Result:** talked\n\nDecision: Kompost kommt.",
+            "\n**Outcome**",
+            "\n**Outcome**\n\ntalked\n\nDecision: Kompost kommt.",
             1,
         );
         d.text.push_str("\n- [ ] Ben: Tonne kaufen\n");
@@ -100,14 +101,6 @@ async fn a_meeting_from_preparation_to_summary() {
     assert!(texts[2].contains("- Ben: Tonne kaufen"));
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
     assert!(decisions.text.contains("### [House plenum 2026-11-01](https://wiki.test/doc/house-plenum-2026-11-01)\n\n* Kompost kommt."), "{}", decisions.text);
-    if e.pdf.enabled {
-        assert_eq!(e.wiki.attachments.lock().unwrap().len(), 1);
-        assert_eq!(e.chat.files.lock().unwrap().len(), 1);
-        let doc = e.wiki.by_title("House plenum 2026-11-01").unwrap();
-        assert!(doc.text.contains(
-            "The minutes as a PDF:\n\n[House plenum 2026-11-01.pdf](/api/attachments.redirect?id=att-1)"
-        ));
-    }
 
     // Done is done.
     e.tick(at(2026, 11, 2, 10, 0)).await;
@@ -385,7 +378,9 @@ async fn a_chat_item_changes_nothing_else_and_decides_nothing() {
     );
     assert!(
         doc.text
-            .contains("### Decision: Kasse an Anna \\[ \\] sofort\n\n**From:** Anna"),
+            // (a title that is a decision on its line gets "Item: ", or the chat template,
+            // which writes the page's topics as headings, would read it as one: §20)
+            .contains("### Item: Decision: Kasse an Anna \\[ \\] sofort\n\n**From:** Anna"),
         "{}",
         doc.text
     );

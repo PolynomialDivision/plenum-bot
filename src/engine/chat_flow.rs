@@ -1,19 +1,27 @@
-//! Minutes from the chat (docs/CHAT-MINUTES.md): a message that is minutes is taken, copied
-//! into a document of its own below the meeting's page, followed when it is edited or deleted,
-//! and read for decisions, tasks and postponed topics. The engine's steps for it, in an `impl`
+//! Minutes from the chat (docs/CHAT-MINUTES.md): a message that is minutes is taken, written
+//! as a section onto the meeting's page (one page per meeting, whichever way its minutes came),
+//! followed when it is edited or deleted, and read for decisions, tasks and postponed topics. The engine's steps for it, in an `impl`
 //! of their own; the engine calls them from its tick, its close and its commands.
 //!
-//! As everywhere in the bot, every step saves before its side effect: the copy's document ID
-//! before it is made, each transaction ID before it is sent. What is left to do is marked
+//! As everywhere in the bot, every step saves before its side effect: the page chosen and the
+//! text being written before the write, each transaction ID before it is sent. What is left to do is marked
 //! (`Filing::pending`) and tried again at every tick, so a wiki or a homeserver that fails
 //! holds nothing up for good and a restart repeats nothing.
 
 use super::*;
+use crate::merge;
 use crate::{
     commands::When,
     minutes::{self, Receipt},
     state::{DoneTask, Filing, PlenumState, Read, Taken, Withdrawn},
 };
+
+/// What the filing's messages say (CHAT-MINUTES.md §5).
+fn messages_read(f: &Filing) -> Read {
+    (f.active())
+        .map(|t| minutes::read(&t.text))
+        .fold(Read::default(), |all, r| all.union(&r))
+}
 
 /// The reaction to a message that was filed.
 pub const FILED: &str = "📥";
@@ -28,28 +36,10 @@ const WAIT_CHECK_EVERY: Duration = Duration::minutes(15);
 /// version of a message is rarely the last).
 pub(super) const QUIET: Duration = Duration::minutes(60);
 
-/// The PDF of a meeting with chat minutes: the page, then their copy as of `made` (with the
-/// copy's line who posted it and when; the rest of its notice is the wiki's, and the PDF
-/// leaves notices out).
-pub(super) fn pdf_source(page: &str, copy: &str, made: DateTime<Utc>, tz: Tz) -> String {
-    if copy.trim().is_empty() {
-        return page.to_owned();
-    }
-    let copy = copy.trim_start();
-    let copy = match copy
-        .strip_prefix(":::info\n")
-        .and_then(|c| c.split_once("\n:::"))
-    {
-        Some((notice, rest)) => {
-            let who = notice.lines().next().unwrap_or_default();
-            format!("{who}\n\n{}", rest.trim_start_matches('\n'))
-        }
-        None => copy.to_owned(),
-    };
-    format!(
-        "{page}\n\n---\n\n## Chat minutes as of {}\n\n{copy}",
-        minutes::when(made, tz)
-    )
+/// What `!minutes migrate` did (or would do) with one filing: the line for the answer.
+enum Migration {
+    Moved(String),
+    Conflict(String),
 }
 
 /// How the automatic template message starts once it is shortened.
@@ -57,7 +47,19 @@ const TEMPLATE_SHORT: &str = "📋 Template for";
 
 const OFF: &str = "Minutes from the chat are not switched on for this bot (`[minutes] from_chat`): write them on the meeting's page in the wiki.";
 
-const ADOPTED: &str = "✏️ The copy in the wiki was changed there (edited, archived or deleted), so it is the wiki's now: I no longer change it when this message is edited.";
+const ADOPTED: &str = "✏️ The minutes are no section of their wiki page any more (the section was dissolved there), so the page is the minutes now: edits of this message no longer reach the wiki.";
+
+/// Said once when a message changes while its minutes' page is archived or deleted.
+const AWAY: &str = "⚠️ The wiki page of these minutes is archived or deleted, so this edit is not in the wiki. It still counts for the plenum's lists, and when the page is restored within 30 days I carry it in.";
+
+/// Said once when a message changes whose minutes are still a document of their own from
+/// before the one-page minutes (CHAT-MINUTES.md §11): the bot no longer writes those.
+const LEGACY: &str = "📦 These minutes are still a wiki document of their own, from before minutes became a part of the meeting's page. Edits of this message reach the plenum's lists, but not that document, until an admin moves it into the page (`!minutes migrate` in a direct chat with me).";
+
+/// How often the page of chat minutes is read for changes people made to their section, and
+/// for how long after the minutes' last change.
+const SECTION_CHECK_EVERY: Duration = Duration::minutes(15);
+const SECTION_WATCH: Duration = Duration::days(30);
 
 /// A message in a plenum's room as the bot needs it (main.rs reads it from the event).
 #[derive(Clone, Debug)]
@@ -79,6 +81,15 @@ pub struct Origin {
     pub this: Option<ChatMessage>,
     /// The message the command answers.
     pub replied: Option<ChatMessage>,
+}
+
+/// Where minutes are from, for the plenum's lists: their day, the meeting they follow (the
+/// pages after it take what they add), the link the lists show, how much of them is shared.
+pub(super) struct Place<'a> {
+    pub day: chrono::NaiveDate,
+    pub from: MeetingKey,
+    pub link: &'a str,
+    pub shared: Publication,
 }
 
 /// `tasks` closed for the pages open now, up to the one at `until` (`done_for_open_pages`).
@@ -235,7 +246,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             t.text = text;
             f.pending = true;
             f.changed_at = Some(now);
-            if f.adopted && !f.adopted_told.done {
+            if (f.adopted || f.away || f.has_own_copy()) && !f.adopted_told.done {
                 f.adopted_due = true;
             }
             if let Err(e) = self.save(&st).await {
@@ -416,8 +427,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         });
         f.pending = true;
         f.changed_at = Some(now);
-        // a copy that is the wiki's does not take this message: its thread hears it
-        if f.adopted && !f.adopted_told.done {
+        // minutes that are the page's own text (or a document of their own from before) do
+        // not take this message: its thread hears it
+        if (f.adopted || f.away || f.has_own_copy()) && !f.adopted_told.done {
             f.adopted_due = true;
         }
         pm.taken.push(now);
@@ -549,15 +561,17 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// The filing's copy written, its messages answered, what they say read and applied.
     async fn file(&self, st: &mut State, p: &Plenum, key: &str, now: DateTime<Utc>) -> Result<()> {
         // read first: a close while the wiki or the room fails has what they say
+        // (a section changed in the wiki is read instead: `sync_section`; one that is the
+        // page's own text is followed no more)
         let f = filing(st, p, key);
-        f.read = (f.active())
-            .map(|t| minutes::read(&t.text))
-            .fold(Read::default(), |all, r| all.union(&r));
+        if !f.adopted && !(f.ahead && f.created) {
+            f.read = messages_read(f);
+        }
         // 📥 at once: a wiki that is down holds up no sign of life (tried again below)
         if let Err(e) = self.react(st, p, key).await {
             warn!(plenum = %p.key, filing = %key, "Reacting to chat minutes (again at the next tick): {e:#}");
         }
-        self.write_copy(st, p, key).await?;
+        self.sync_section(st, p, key, now).await?;
         self.answer_messages(st, p, key).await?;
         // a meeting closed already, or none: applied now (else its close does it)
         let open = (st.plenums.get(&p.key))
@@ -565,6 +579,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .is_some_and(|m| !m.close.done && !m.cancelled && !m.skipped);
         if !open {
             self.apply(st, p, key, now).await?;
+            self.refresh_box(st, p, key).await?;
         }
         if filing(st, p, key).has_active() {
             self.shorten_template(st, p, key, true).await?;
@@ -730,8 +745,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .map(schedule::describe_meeting)
             .unwrap_or_default();
         let line = format!(
-            "📋 The template for {} on {when}: copy the next message, fill it in, post it.",
-            p.name
+            "📋 The template for {} on {when}: copy the next message, fill it in, post it. Below \
+             each topic a line each: {}.",
+            p.name,
+            protocol::MARKERS_HELP
         );
         let id = uuid::Uuid::new_v4();
         let sent = async {
@@ -851,28 +868,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
     }
 
-    /// The close of a meeting with chat minutes is done: what of them it applied, and the link
-    /// to their copy on the page (in the result box, else a line of its own).
+    /// The close of a meeting with chat minutes is done: what of them it applied (their
+    /// section is on the page already).
     pub(super) async fn closed_with_chat(
         &self,
         st: &mut State,
         p: &Plenum,
         key: &str,
-        page_doc: &Doc,
         f: &Filing,
         link: &str,
     ) -> Result<()> {
-        if !f.noted_on_page {
-            if let Some(url) = f.url.as_deref().filter(|u| !page_doc.text.contains(*u)) {
-                let title = f.title.clone().unwrap_or_default();
-                let line = format!(
-                    "\n\n📥 Chat minutes: [{}]({})",
-                    minutes::literal(&title),
-                    self.wiki.link(url)
-                );
-                self.wiki.append(&page_doc.id, &line).await?;
-            }
-        }
         let fm = filing(st, p, key);
         fm.applied = Some(f.read.clone());
         fm.listed = Some(f.read.decisions.clone());
@@ -956,11 +961,82 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         self.save(st).await
     }
 
+    /// The plenum's lists follow minutes that say something else now than when they were last
+    /// applied (`old`, `new`): decisions replace theirs, tasks join or leave the open ones,
+    /// done lines (and `resolved`: tasks that are not open in the minutes any more) close
+    /// them, new postponed topics wait for the next page. Applied twice, it changes nothing
+    /// more.
+    pub(super) async fn lists_follow(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        old: &Read,
+        new: &Read,
+        resolved: &[String],
+        at: &Place<'_>,
+    ) -> Result<()> {
+        let (day, from, link, shared) = (at.day, at.from, at.link, at.shared);
+        let open_until = self.latest_open_page(st, p, None);
+        let ps = st.plenums.entry(p.key.clone()).or_default();
+        let carried = |text: &String| Carried {
+            text: text.clone(),
+            date: day,
+            link: link.to_owned(),
+        };
+        // the overview's latest decisions (the new ones taken out first: a second run after a
+        // step failed adds none twice)
+        (ps.decisions).retain(|d| {
+            !(d.link == link
+                && (old.decisions.contains(&d.text) || new.decisions.contains(&d.text)))
+        });
+        ps.decisions.extend(new.decisions.iter().map(carried));
+        ps.decisions.sort_by_key(|d| d.date);
+        // the open tasks
+        (ps.open_tasks).retain(|t| !(old.tasks.contains(&t.text) && !new.tasks.contains(&t.text)));
+        // only those new in the minutes: one closed since (on a later page) stays closed
+        for t in new.tasks.iter().filter(|t| !old.tasks.contains(t)) {
+            if !ps.open_tasks.iter().any(|o| &o.text == t) {
+                ps.open_tasks.push(carried(t));
+            }
+            if shared != Publication::Full && !ps.withheld_tasks.contains(t) {
+                ps.withheld_tasks.push(t.clone());
+            }
+        }
+        // (a resolved task also as a later page carried it on, "(since …)": that page's close
+        // set the open tasks anew)
+        let mut closed: Vec<String> = (ps.open_tasks.iter())
+            .filter(|t| {
+                new.done.iter().any(|d| minutes::closes(d, &t.text))
+                    || resolved.iter().any(|r| minutes::same_task(r, &t.text))
+            })
+            .map(|t| t.text.clone())
+            .collect();
+        ps.open_tasks.retain(|t| !closed.contains(&t.text));
+        closed.extend(resolved.iter().cloned());
+        if let Some(until) = open_until {
+            remember_done(ps, closed, until);
+        }
+        // new postponed topics
+        let fresh: Vec<String> = (new.postponed.iter())
+            .filter(|l| !old.postponed.contains(l))
+            .cloned()
+            .collect();
+        self.keep_postponed(st, p, &fresh, &[], from, link, shared);
+        // the new tasks onto the next page when it is open already: its close reads the open
+        // tasks from it, and would drop what it never had (before what was applied is saved,
+        // so a wiki that fails here is tried again)
+        let added: Vec<Carried> = (st.plenums[&p.key].open_tasks.iter())
+            .filter(|t| new.tasks.contains(&t.text) && !old.tasks.contains(&t.text))
+            .cloned()
+            .collect();
+        self.tasks_onto_next_page(st, p, from, &added).await
+    }
+
     /// Chat minutes of a meeting closed already, or of none (CHAT-MINUTES.md §7 "After the
     /// close"): the plenum's lists follow what they say now. Decisions replace theirs (a block
     /// in the decision list when they changed, "updated" after the first), tasks join or leave
     /// the open ones and done lines close them, new postponed topics wait for the next page; a
-    /// closed page gets the link to the copy once.
+    /// closed page's result box is written anew (`refresh_box`).
     async fn apply(&self, st: &mut State, p: &Plenum, key: &str, now: DateTime<Utc>) -> Result<()> {
         let f = filing(st, p, key).clone();
         let new = if f.has_active() {
@@ -972,35 +1048,29 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .and_then(|ps| ps.meetings.get(key))
             .filter(|m| m.created && m.close.done)
             .cloned();
-        let copy_link = f.url.as_deref().map(|u| self.wiki.link(u));
-        let link = match (&f.applied_link, &m, &copy_link) {
+        let page_link = f.url.as_deref().map(|u| self.wiki.link(u));
+        let link = match (&f.applied_link, &m, &page_link) {
             (Some(l), ..) => l.clone(),
             (None, Some(m), _) => self.link_of(m),
             (None, None, Some(l)) => l.clone(),
-            // nothing was applied and there is no copy (withdrawn before it was made)
+            // nothing was applied and there is no page (withdrawn before it was written)
             (None, None, None) => return Ok(()),
         };
         let old = f.applied.clone().unwrap_or_default();
-        let open_until = self.latest_open_page(st, p, None);
         let shared = m.as_ref().map_or(p.publication, |m| publication(p, m));
         let day = f.day;
-        // a closed page: the link to the copy, once
-        if let (Some(m), Some(copy), false) = (&m, &copy_link, f.noted_on_page) {
-            if f.has_active() {
-                if let Some(page_doc) = self.wiki.doc(&m.doc_id).await? {
-                    let path = f.url.clone().unwrap_or_default();
-                    if !page_doc.text.contains(&path) {
-                        let title = f.title.clone().unwrap_or_default();
-                        let line = format!(
-                            "\n\n📥 Chat minutes: [{}]({copy})",
-                            minutes::literal(&title)
-                        );
-                        self.wiki.append(&m.doc_id, &line).await?;
-                    }
-                }
-                filing(st, p, key).noted_on_page = true;
-                self.save(st).await?;
+        // a block begun before (a failure, or a restart, after it was saved): when it is in
+        // the list, its decisions are listed
+        let mut f = f;
+        if let Some((heading, listed)) = f.listing.clone() {
+            let (_, _, decisions) = self.setup(st, p).await?;
+            let fm = filing(st, p, key);
+            if decisions.text.contains(&heading[4..]) {
+                fm.listed = Some(listed);
             }
+            fm.listing = None;
+            f = fm.clone();
+            self.save(st).await?;
         }
         // the decision list: a block when the decisions changed
         let listed_now = f.listed.clone().unwrap_or_default();
@@ -1014,8 +1084,14 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 schedule::describe_day(self.today(now)),
                 now.with_timezone(&self.tz).format("%H:%M")
             );
-            let heading = if first {
-                format!("### [{}]({link})", minutes::literal(&title))
+            let plain = format!("### [{}]({link})", minutes::literal(&title));
+            let heading = if first && !decisions.text.contains(&plain[4..]) {
+                plain
+            } else if first {
+                // the page has a block of its own already (its close, a change followed
+                // since): the chat minutes' first one is told apart from it, or it would be
+                // taken for landed and never written
+                format!("{plain} (chat minutes {at})")
             } else if !f.has_active() {
                 format!(
                     "### [{}]({link}) (withdrawn {at})",
@@ -1032,84 +1108,42 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 let d = d.replace('[', "\\[").replace(']', "\\]");
                 block.push_str(&format!("* {d}\n"));
             }
-            // after a crash between the append and the save, the block is there already
+            // saved before the append: a block that landed before a failure is found again by
+            // its heading (above), whatever the time of the next try
             if !decisions.text.contains(&heading[4..]) {
+                filing(st, p, key).listing = Some((heading.clone(), new.decisions.clone()));
+                self.save(st).await?;
                 self.wiki
                     .append(&decisions.id, &format!("\n\n{block}"))
                     .await?;
             }
-            filing(st, p, key).listed = Some(new.decisions.clone());
+            let fm = filing(st, p, key);
+            fm.listed = Some(new.decisions.clone());
+            fm.listing = None;
             self.save(st).await?;
         }
-        let ps = st.plenums.entry(p.key.clone()).or_default();
-        let carried = |text: &String| Carried {
-            text: text.clone(),
-            date: day,
-            link: link.clone(),
-        };
-        // the overview's latest decisions
-        (ps.decisions).retain(|d| !(d.link == link && old.decisions.contains(&d.text)));
-        ps.decisions.extend(new.decisions.iter().map(carried));
-        ps.decisions.sort_by_key(|d| d.date);
-        // the open tasks
-        (ps.open_tasks).retain(|t| !(old.tasks.contains(&t.text) && !new.tasks.contains(&t.text)));
-        // only those new in the minutes: one closed since (on a later page) stays closed
-        for t in new.tasks.iter().filter(|t| !old.tasks.contains(t)) {
-            if !ps.open_tasks.iter().any(|o| &o.text == t) {
-                ps.open_tasks.push(carried(t));
-            }
-            if shared != Publication::Full && !ps.withheld_tasks.contains(t) {
-                ps.withheld_tasks.push(t.clone());
-            }
-        }
-        let closed: Vec<String> = (ps.open_tasks.iter())
-            .filter(|t| new.done.iter().any(|d| minutes::closes(d, &t.text)))
-            .map(|t| t.text.clone())
-            .collect();
-        ps.open_tasks.retain(|t| !closed.contains(&t.text));
-        if let Some(until) = open_until {
-            remember_done(ps, closed, until);
-        }
-        // new postponed topics
         let from = match &m {
             Some(m) => m.start.context("a meeting without a start")?,
             None => MeetingKey(day.and_time(chrono::NaiveTime::MIN)),
         };
-        let fresh: Vec<String> = (new.postponed.iter())
-            .filter(|l| !old.postponed.contains(l))
-            .cloned()
-            .collect();
-        self.keep_postponed(st, p, &fresh, &[], from, &link, shared);
-        // the new tasks onto the next page when it is open already: its close reads the open
-        // tasks from it, and would drop what it never had (before `applied` is saved, so a
-        // wiki that fails here is tried again)
-        let added: Vec<Carried> = (st.plenums[&p.key].open_tasks.iter())
-            .filter(|t| new.tasks.contains(&t.text) && !old.tasks.contains(&t.text))
-            .cloned()
-            .collect();
-        self.tasks_onto_next_page(st, p, from, &added).await?;
+        let place = Place {
+            day,
+            from,
+            link: &link,
+            shared,
+        };
+        self.lists_follow(st, p, &old, &new, &[], &place).await?;
         let fm = filing(st, p, key);
         fm.applied = Some(new);
         fm.applied_link = Some(link);
+        // (for an image of before, after a rollback: no link line to a copy on the page)
+        fm.noted_on_page = true;
         info!(plenum = %p.key, filing = %key, "Chat minutes applied to the plenum's lists");
         self.save(st).await
     }
 
-    /// The copy's title: the meeting's page's, else by the day.
-    fn copy_title(&self, st: &State, p: &Plenum, key: &str, f: &Filing) -> String {
-        let page = (st.plenums.get(&p.key))
-            .and_then(|ps| ps.meetings.get(key))
-            .filter(|m| m.created)
-            .and_then(|m| m.title.clone());
-        match page {
-            Some(t) => format!("{}: Chat minutes", t.trim_end_matches(CANCELLED)),
-            None => format!("{} {}: Chat minutes", p.name, f.day.format("%Y-%m-%d")),
-        }
-    }
-
-    /// `(collection, parent)` for a new copy: below the meeting's page, else below
-    /// "<Name>: Minutes".
-    async fn copy_place(&self, st: &mut State, p: &Plenum, key: &str) -> Result<(String, String)> {
+    /// `(collection, parent)` for the page of a day without a meeting: below "<Name>: Minutes".
+    async fn day_page_place(&self, st: &mut State, p: &Plenum) -> Result<(String, String)> {
         let ready = st
             .plenums
             .get(&p.key)
@@ -1120,138 +1154,753 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let ps = &st.plenums[&p.key];
         let collection = ps.collection_id.clone().context("no collection")?;
         let protocols = ps.protocols_doc_id.clone().context("no minutes document")?;
-        let page = (ps.meetings.get(key))
-            .filter(|m| m.created)
-            .map(|m| m.doc_id.clone());
-        if let Some(page) = page {
-            if self.wiki.doc(&page).await?.is_some() {
-                return Ok((collection, page));
-            }
-        }
         Ok((collection, protocols))
     }
 
-    /// The copy as the messages say now (CHAT-MINUTES.md §2): made, replaced while it is still the
-    /// bot's text, left alone once someone changed or deleted it, into the trash when no
-    /// message is left.
-    async fn write_copy(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
+    /// The page the minutes are a section of, chosen once and saved before anything is written
+    /// (CHAT-MINUTES.md §2): the meeting's page when it is made and still in the wiki, else a
+    /// page of their day ("<Name> YYYY-MM-DD", below "<Name>: Minutes"), made here with the
+    /// section in it. None: the page chosen before is gone from the wiki.
+    async fn section_page(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        section: (&str, &str),
+    ) -> Result<Option<Doc>> {
         let f = filing(st, p, key).clone();
-        if !f.has_active() {
-            if f.created {
-                if !f.adopted {
-                    // looked at first: gone already, or no longer the bot's, it is left
-                    match self.wiki.doc(&f.doc_id).await? {
-                        None => {}
-                        Some(d)
-                            if d.archived
-                                || ![f.written, f.trying]
-                                    .contains(&Some(former::fingerprint(&d.text))) =>
-                        {
-                            info!(plenum = %p.key, filing = %key, "Chat minutes withdrawn: their copy was changed in the wiki, so it is left there");
-                        }
-                        Some(_) => {
-                            self.wiki.delete(&f.doc_id).await?;
-                            info!(plenum = %p.key, filing = %key, "Chat minutes withdrawn: their copy is in the wiki's trash");
-                        }
-                    }
+        if let Some(id) = &f.page {
+            if f.day_page && !f.created {
+                // made before a restart, or to be made now
+                if let Some(d) = self.wiki.doc(id).await? {
+                    return Ok(Some(d));
                 }
-                // a message taken later gets a copy of its own
-                *filing(st, p, key) = Filing {
-                    messages: f.messages,
-                    listed: f.listed,
-                    applied: f.applied,
-                    noted_on_page: f.noted_on_page,
-                    pending: true,
-                    ..Filing::new(f.day)
-                };
-                self.save(st).await?;
+                return self.make_day_page(st, p, key, section).await.map(Some);
             }
-            return Ok(());
+            return self.wiki.doc(id).await;
         }
-        if f.adopted {
+        let meeting_page = (st.plenums.get(&p.key))
+            .and_then(|ps| ps.meetings.get(key))
+            .filter(|m| m.created)
+            .map(|m| m.doc_id.clone());
+        if let Some(id) = meeting_page {
+            // (an archived page takes no write: the minutes get a page of their day)
+            if let Some(d) = self.wiki.doc(&id).await?.filter(|d| !d.archived) {
+                let fm = filing(st, p, key);
+                fm.page = Some(id);
+                fm.day_page = false;
+                self.save(st).await?;
+                return Ok(Some(d));
+            }
+        }
+        let fm = filing(st, p, key);
+        fm.page = Some(fm.doc_id.clone());
+        fm.day_page = true;
+        self.save(st).await?;
+        self.make_day_page(st, p, key, section).await.map(Some)
+    }
+
+    /// The page of a day's minutes, made with their section in it (`notice`, `body`). The
+    /// write is saved first: a page that was made although the answer never came is known by it.
+    async fn make_day_page(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        (notice, body): (&str, &str),
+    ) -> Result<Doc> {
+        let (collection, parent) = self.day_page_place(st, p).await?;
+        let fm = filing(st, p, key);
+        fm.writing = Some(crate::state::Writing {
+            merged: merge::merge(&[], body, ""),
+            notice: notice.to_owned(),
+            left_of: Vec::new(),
+        });
+        let f = fm.clone();
+        self.save(st).await?;
+        let section = &page::section(notice, body);
+        let title = format!("{} {}", p.name, f.day.format("%Y-%m-%d"));
+        info!(plenum = %p.key, filing = %key, "Making the page of a day's chat minutes");
+        self.wiki
+            .create_doc(
+                &f.doc_id,
+                &collection,
+                Some(&parent),
+                &title,
+                &minutes::day_page_text(&p.name, f.day, section),
+            )
+            .await
+    }
+
+    /// The chat minutes' section brought in line with their messages (CHAT-MINUTES.md §2):
+    /// put onto the page once, then each change of a message applied to the section as the
+    /// wiki has it now (`merge`: line by line, never over a line a person changed there), and
+    /// the bot's lines taken off again when no message is left. The page is read first every
+    /// time, so a change people made is seen here too (`ahead`, `skipped`).
+    ///
+    /// Every write replaces exactly the section as it was just read (Outline's patch by
+    /// `findText`): the rest of the page is never touched, and a section someone changes at
+    /// the same moment is not found and read anew at the next tick. The write is saved before
+    /// it is made (`writing`), so one whose answer was lost is known as the bot's own.
+    pub(super) async fn sync_section(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let f = filing(st, p, key).clone();
+        if f.has_own_copy() || f.adopted {
+            // a copy of its own from before (left to `!minutes migrate`), or the page's own text
             return Ok(());
         }
         let active: Vec<&Taken> = f.active().collect();
-        let text = minutes::copy_text(&active, self.tz);
-        let sent = minutes::exact(&text);
-        let title = self.copy_title(st, p, key, &f);
-        if !f.created {
-            let doc = match self.wiki.doc(&f.doc_id).await? {
-                // made before a restart: compared and written below
-                Some(d) => {
-                    filing(st, p, key).sent = None;
-                    d
-                }
-                None => {
-                    let (collection, parent) = self.copy_place(st, p, key).await?;
-                    info!(plenum = %p.key, filing = %key, "Creating the copy of chat minutes");
-                    let d = self
-                        .wiki
-                        .create_doc(&f.doc_id, &collection, Some(&parent), &title, &text)
-                        .await?;
-                    filing(st, p, key).sent = Some(sent);
-                    d
-                }
-            };
-            let fm = filing(st, p, key);
-            fm.created = true;
-            fm.url = Some(doc.url.clone());
-            fm.title = Some(doc.title.clone());
-            // what the wiki gave back: Outline rewrites Markdown
-            fm.written = Some(former::fingerprint(&doc.text));
-            self.save(st).await?;
-        }
-        let f = filing(st, p, key).clone();
-        if f.sent == Some(sent) && f.title.as_deref() == Some(title.as_str()) {
+        if active.is_empty() && !f.created && f.writing.is_none() {
             return Ok(());
         }
-        let Some(doc) = self.wiki.doc(&f.doc_id).await? else {
-            info!(plenum = %p.key, filing = %key, "The copy of chat minutes was deleted in the wiki: not made again");
-            filing(st, p, key).adopted = true;
-            // a change of the message did not reach the copy: its thread hears it once
-            filing(st, p, key).adopted_due = f.sent != Some(sent);
-            return self.save(st).await;
+        let room = p.room.as_str();
+        let new = minutes::section_body(&active, self.tz, room, &p.name);
+        let first = minutes::section_notice(&active, self.tz, room, false);
+        let due = !merge::carried(&f.pairs, &new);
+        let Some(doc) = self.section_page(st, p, key, (&first, &new)).await? else {
+            if active.is_empty() && (f.day_page || !f.created) {
+                // withdrawn, and their day's page is gone (in the trash already, or the bot's
+                // removal whose answer was lost), or nothing was ever written: nothing is
+                // left to take off
+                return self.off_the_page(st, p, key, false, true).await;
+            }
+            // (also withdrawn: the meeting's page may come back with the section on it,
+            // which then comes off)
+            info!(plenum = %p.key, filing = %key, "The page of the chat minutes is deleted in the wiki: not made again, looked for at every check");
+            return self.away(st, p, key, due, now).await;
         };
         // archived: Outline refuses every write (403), which would fail at every tick
         if doc.archived {
-            info!(plenum = %p.key, filing = %key, "The copy of chat minutes was archived in the wiki: it is left as it is");
-            filing(st, p, key).adopted = true;
-            // a change of the message did not reach the copy: its thread hears it once
-            filing(st, p, key).adopted_due = f.sent != Some(sent);
-            return self.save(st).await;
+            if active.is_empty() && !f.created {
+                return self.off_the_page(st, p, key, false, false).await;
+            }
+            // (withdrawn too: restored, the section comes off then)
+            info!(plenum = %p.key, filing = %key, "The page of the chat minutes is archived: the section is left as it is, looked for at every check");
+            return self.away(st, p, key, due, now).await;
         }
-        let has = former::fingerprint(&doc.text);
-        if f.written != Some(has) {
-            if f.trying != Some(has) {
-                info!(plenum = %p.key, filing = %key, "The copy of chat minutes was changed in the wiki: it is left as it is");
-                filing(st, p, key).adopted = true;
-                // a change of the message did not reach the copy: its thread hears it once
-                filing(st, p, key).adopted_due = f.sent != Some(sent);
+        if f.away {
+            info!(plenum = %p.key, filing = %key, "The page of the chat minutes is back in the wiki: followed again");
+            let fm = filing(st, p, key);
+            fm.away = false;
+            fm.adopted_due = false;
+            fm.adopted_told = Default::default();
+            self.save(st).await?;
+        }
+        let found = page::chat_section(&doc.text);
+        let body = found.as_ref().map_or("", |s| &doc.text[s.body.clone()]);
+        // the bot's own write whose answer was lost (or the day's page made with the section)
+        if let Some(w) = filing(st, p, key).writing.take() {
+            if found.is_some() && w.merged.is(body) {
+                let fm = filing(st, p, key);
+                fm.pairs = w.merged.pairs(body);
+                fm.notice = Some(w.notice);
+                fm.created = true;
+                // (the parts it took out are gone from the pairs: the cut below finds
+                // nothing to say about them any more)
+                for event in w.left_of {
+                    if !fm.left_of.contains(&event) {
+                        fm.left_of.push(event);
+                    }
+                }
+            }
+            self.save(st).await?;
+        }
+        let f = filing(st, p, key).clone();
+        match (&found, f.created) {
+            // withdrawn, and the section is off the page already (a removal whose answer was
+            // lost, or people took it away): the withdrawal is done, a message taken again
+            // later puts a section on the page again
+            (None, true) if active.is_empty() => {
+                let left = doc.text.contains(minutes::WITHDRAWN_LINE);
+                return self.off_the_page(st, p, key, left, false).await;
+            }
+            (None, true) => {
+                info!(plenum = %p.key, filing = %key, "The chat minutes' section was dissolved in the wiki: its text is the page's own");
+                return self.release(st, p, key, due).await;
+            }
+            (Some(_), false) => {
+                info!(plenum = %p.key, filing = %key, "The page has a chat section the bot did not write: nothing is written into it");
+                return self.release(st, p, key, true).await;
+            }
+            _ => {}
+        }
+        if active.is_empty() {
+            let merged = merge::merge(&f.pairs, &new, body);
+            return self
+                .withdraw_section(st, p, key, &doc, found, &merged)
+                .await;
+        }
+        // one of several messages withdrawn: its part comes out first (its lines people
+        // changed or added go under the withdrawn notice), then the merge goes on with the
+        // messages that are left
+        let gone: Vec<(String, String)> = (f.messages.iter())
+            .filter(|t| t.withdrawn.is_some())
+            .map(|t| {
+                let link = minutes::matrix_link(room, &t.event, &t.sender);
+                (link, t.event.clone())
+            })
+            .collect();
+        let links: Vec<String> = gone.iter().map(|(link, _)| link.clone()).collect();
+        let cut = (found.as_ref()).and_then(|_| minutes::cut_withdrawn(&f.pairs, body, &links));
+        let merged = match &cut {
+            Some(c) => merge::merge(&c.pairs, &new, &c.body),
+            None => merge::merge(&f.pairs, &new, body),
+        };
+        let notice = minutes::section_notice(&active, self.tz, room, merged.ahead);
+        let mut body_now = body.to_owned();
+        let mut page_now = doc.clone();
+        if found.is_none()
+            || merged.changed
+            || cut.is_some()
+            || f.notice.as_deref() != Some(notice.as_str())
+        {
+            let mut want = page::section(&notice, &merged.text);
+            if let Some(c) = cut.as_ref().filter(|c| !c.moved.is_empty()) {
+                want.push_str("\n\n");
+                want.push_str(&page::section(minutes::WITHDRAWN_NOTICE, &c.moved));
+            }
+            let left_of = (gone.iter())
+                .filter(|(link, _)| cut.as_ref().is_some_and(|c| c.left_of.contains(link)))
+                .map(|(_, event)| event.clone())
+                .collect();
+            filing(st, p, key).writing = Some(crate::state::Writing {
+                merged: merged.clone(),
+                notice: notice.clone(),
+                left_of,
+            });
+            self.save(st).await?;
+            let applied = match &found {
+                Some(s) => {
+                    self.wiki
+                        .patch(&doc.id, &doc.text[s.range.clone()], &want)
+                        .await?
+                }
+                None => {
+                    self.insert_section(&doc, &want).await?;
+                    true
+                }
+            };
+            if !applied {
+                // read a moment ago: someone is changing it right now (read anew at the next
+                // tick), or Outline does not find the text it gave; after a few tries the
+                // change waits for the next check of the section, and the thread says so
+                let fm = filing(st, p, key);
+                fm.writing = None;
+                fm.misses += 1;
+                if fm.misses < crate::state::SECTION_MISSES {
+                    self.save(st).await?;
+                    anyhow::bail!(
+                        "the chat minutes' section changed while it was written (tried again)"
+                    );
+                }
+                warn!(plenum = %p.key, filing = %key, "The chat minutes' section could not be written; tried again at its next check");
+                fm.misses = 0;
+                fm.unwritten = true;
+                fm.checked_at = Some(now);
                 return self.save(st).await;
             }
-            // the bot's own write, whose answer was lost
-            filing(st, p, key).written = Some(has);
-            self.save(st).await?;
-        }
-        if f.sent != Some(sent) {
-            filing(st, p, key).trying = Some(former::fingerprint(&text));
-            self.save(st).await?;
-            self.wiki.replace(&doc.id, &text).await?;
             let back = (self.wiki.doc(&doc.id).await?)
-                .context("the copy vanished while it was written")?;
-            let fm = filing(st, p, key);
-            fm.written = Some(former::fingerprint(&back.text));
-            fm.sent = Some(sent);
-            fm.trying = None;
-            self.save(st).await?;
-            info!(plenum = %p.key, filing = %key, "The copy of chat minutes follows its messages");
+                .context("the page vanished while it was written")?;
+            let Some(s) = page::chat_section(&back.text) else {
+                warn!(plenum = %p.key, filing = %key, "The chat minutes' section is not on the page after the write");
+                return self.release(st, p, key, true).await;
+            };
+            body_now = back.text[s.body].to_owned();
+            page_now = back;
+            info!(plenum = %p.key, filing = %key, skipped = merged.skipped.len(), "The chat minutes' section follows its messages");
         }
-        if doc.title != title {
-            self.wiki.rename(&doc.id, &title).await?;
-            filing(st, p, key).title = Some(title);
-            self.save(st).await?;
+        let fm = filing(st, p, key);
+        fm.pairs = merged.pairs(&body_now);
+        fm.writing = None;
+        fm.created = true;
+        fm.notice = Some(notice);
+        fm.ahead = merged.ahead;
+        fm.left = false;
+        for (link, event) in &gone {
+            let left = cut.as_ref().is_some_and(|c| c.left_of.contains(link));
+            if left && !fm.left_of.contains(event) {
+                fm.left_of.push(event.clone());
+            }
         }
-        Ok(())
+        // (kept until the thread has heard them: `answer_messages`)
+        fm.skipped.extend(merged.skipped.iter().cloned());
+        fm.unwritten = false;
+        fm.seen = Some(minutes::exact(&body_now));
+        fm.checked_at = Some(now);
+        fm.misses = 0;
+        fm.url = Some(page_now.url.clone());
+        fm.title = Some(page_now.title.clone());
+        // the page ahead of the messages: the plenum's lists follow the page
+        let read = match merged.ahead {
+            true => self.section_reading(p, fm, &body_now).0,
+            false => messages_read(fm),
+        };
+        fm.read = read;
+        self.save(st).await
+    }
+
+    /// What the chat minutes say with the changes people made to their section in the wiki
+    /// (`minutes::with_wiki_changes`), for the plenum's lists and as a document. When the
+    /// section cannot be laid against the messages (an edit of a message not carried over
+    /// yet), it is read by itself.
+    pub(super) fn section_reading(
+        &self,
+        p: &Plenum,
+        f: &Filing,
+        section: &str,
+    ) -> (Read, crate::record::Record) {
+        let active: Vec<&Taken> = f.active().collect();
+        let room = p.room.as_str();
+        match minutes::with_wiki_changes(&active, self.tz, room, &p.name, &f.pairs, section) {
+            Some(texts) => (
+                (texts.iter())
+                    .map(|t| minutes::read(t))
+                    .fold(Read::default(), |all, r| all.union(&r)),
+                minutes::record(&texts.join("\n\n")),
+            ),
+            None => {
+                let r = crate::record::parse(section, crate::record::Source::Wiki);
+                (r.to_read(), r)
+            }
+        }
+    }
+
+    /// No message is left: the bot's own lines come off the page (a page made for the day that
+    /// has nothing else goes to the wiki's trash, Outline keeps it 30 days). The lines people
+    /// changed or added in the section stay, under a notice that says so (never read as
+    /// minutes); what the sender took back in Matrix is not kept in the wiki, and the thread
+    /// says what stayed. (The same as when one of several messages is withdrawn.)
+    async fn withdraw_section(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        doc: &Doc,
+        found: Option<page::Section>,
+        merged: &merge::Merged,
+    ) -> Result<()> {
+        let f = filing(st, p, key).clone();
+        let (mut page_gone, mut left) = (false, false);
+        if let Some(s) = found {
+            let section = &doc.text[s.range.clone()];
+            let gone = "the chat minutes' section changed while it was taken off (tried again)";
+            // (an empty paragraph Outline wrote, `\`, is nobody's text)
+            let theirs = (merged.text.lines())
+                .any(|l| l.chars().any(|c| c.is_alphanumeric() || !c.is_ascii()));
+            if theirs {
+                let rest = page::section(minutes::WITHDRAWN_NOTICE, &merged.text);
+                if !self.wiki.patch(&doc.id, section, &rest).await? {
+                    anyhow::bail!(gone);
+                }
+                left = true;
+                info!(plenum = %p.key, filing = %key, "Chat minutes withdrawn: the lines people changed or added in the wiki stay on the page");
+            } else if f.day_page
+                && former::fingerprint(&doc.text)
+                    == former::fingerprint(&minutes::day_page_text(&p.name, f.day, section))
+            {
+                self.wiki.delete(&doc.id).await?;
+                page_gone = true;
+                info!(plenum = %p.key, filing = %key, "Chat minutes withdrawn: their day's page is in the wiki's trash");
+            } else if !self.wiki.patch(&doc.id, section, "").await? {
+                anyhow::bail!(gone);
+            } else {
+                info!(plenum = %p.key, filing = %key, "Chat minutes withdrawn: their section is off the page");
+            }
+        }
+        self.off_the_page(st, p, key, left, page_gone).await
+    }
+
+    /// The withdrawn minutes' section is off the page (`left`: it stayed as the page's own
+    /// text; `page_gone`: their page is gone): a message taken later puts a section on the
+    /// page again.
+    async fn off_the_page(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        left: bool,
+        page_gone: bool,
+    ) -> Result<()> {
+        let fm = filing(st, p, key);
+        fm.created = false;
+        fm.pairs.clear();
+        fm.writing = None;
+        fm.notice = None;
+        fm.ahead = false;
+        fm.unwritten = false;
+        fm.left = left;
+        fm.seen = None;
+        fm.misses = 0;
+        if page_gone {
+            fm.page = None;
+            fm.day_page = false;
+            fm.doc_id = uuid::Uuid::new_v4().to_string();
+        }
+        self.save(st).await
+    }
+
+    /// `!minutes migrate [apply]` (admin chat, CHAT-MINUTES.md §11): the chat minutes that are
+    /// still a document of their own, from before they were a section of the meeting's page.
+    /// Without `apply` only listed (a dry run: nothing is written). With it, a copy the bot
+    /// alone wrote moves: its messages become the section of the meeting's page (a copy filed
+    /// by its day becomes that day's page itself), then the copy is archived (restorable, never
+    /// deleted). A copy someone changed in the wiki is only named: the bot merges nothing by
+    /// title or date and overwrites nothing a person wrote.
+    pub(super) async fn migrate(&self, apply: bool, now: DateTime<Utc>) -> String {
+        let mut st = self.state.lock().await;
+        let mut lines: Vec<String> = Vec::new();
+        let (mut moved, mut conflicts, mut failed) = (0, 0, 0);
+        for p in &self.plenums {
+            let keys: Vec<String> = (st.minutes.plenums.get(&p.key))
+                .map(|pm| {
+                    (pm.filings.iter())
+                        .filter(|(_, f)| f.has_own_copy() || f.old_copy.is_some())
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for key in keys {
+                match self.migrate_one(&mut st, p, &key, apply, now).await {
+                    Ok(Migration::Moved(line)) => {
+                        moved += 1;
+                        lines.push(format!("• {line}"));
+                    }
+                    Ok(Migration::Conflict(line)) => {
+                        conflicts += 1;
+                        lines.push(format!("• ⚠️ {line}"));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        warn!(plenum = %p.key, filing = %key, "Migrating chat minutes: {e:#}");
+                        lines.push(format!("• ❌ {} {key}: {e}", p.name));
+                    }
+                }
+            }
+        }
+        self.save_or_log(&st).await;
+        if lines.is_empty() {
+            return "✅ No chat minutes are a document of their own: nothing to migrate."
+                .to_owned();
+        }
+        let head = if apply {
+            format!("📦 Chat minutes migrated: {moved} moved into their page, {conflicts} left as they are, {failed} failed (tried again with the same command).")
+        } else {
+            format!("🔎 Dry run, nothing changed: {moved} would move into their page, {conflicts} are left as they are. `!minutes migrate apply` does it.")
+        };
+        format!("{head}\n\n{}", lines.join("\n"))
+    }
+
+    async fn migrate_one(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        apply: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Migration> {
+        let f = filing(st, p, key).clone();
+        let what = format!("{} {}", p.name, f.day.format("%Y-%m-%d"));
+        // moved before, its copy not archived yet
+        if let Some(old) = f.old_copy.clone() {
+            if f.adopted || f.away {
+                // the page took no section (archived or deleted meanwhile): the copy stays
+                return Ok(Migration::Conflict(format!(
+                    "{what}: its page took no section (archived or deleted there), so its copy \
+                     is left as it is: {}",
+                    f.url
+                        .as_deref()
+                        .map_or_else(String::new, |u| self.wiki.link(u))
+                )));
+            }
+            if !f.created {
+                // the section is not written yet: the ticks write it (pending)
+                return Ok(Migration::Moved(format!(
+                    "{what}: the section is still being written; the copy is archived after it"
+                )));
+            }
+            if apply {
+                self.wiki.archive(&old).await?;
+                filing(st, p, key).old_copy = None;
+                self.save(st).await?;
+            }
+            return Ok(Migration::Moved(format!(
+                "{what}: in its page; the old copy {}",
+                if apply {
+                    "archived"
+                } else {
+                    "would be archived"
+                }
+            )));
+        }
+        let Some(copy) = self.wiki.doc(&f.doc_id).await? else {
+            return Ok(Migration::Conflict(format!(
+                "{what}: its copy is gone from the wiki (deleted by someone); nothing to move"
+            )));
+        };
+        let link = self.wiki.link(&copy.url);
+        let ours =
+            !f.adopted && !copy.archived && f.written == Some(former::fingerprint(&copy.text));
+        // moved already, the state not saved (a crash in between): finished now
+        let moved_already = !ours && !f.adopted && !copy.archived && key.starts_with("day:") && {
+            let active: Vec<&Taken> = f.active().collect();
+            let body = minutes::section_body(&active, self.tz, p.room.as_str(), &p.name);
+            (page::chat_section(&copy.text))
+                .is_some_and(|s| merge::merge(&[], &body, "").is(&copy.text[s.body]))
+        };
+        if moved_already {
+            if apply {
+                let active: Vec<&Taken> = f.active().collect();
+                let body = minutes::section_body(&active, self.tz, p.room.as_str(), &p.name);
+                let now_body = (page::chat_section(&copy.text))
+                    .map(|s| copy.text[s.body].to_owned())
+                    .unwrap_or_default();
+                let title = format!("{} {}", p.name, f.day.format("%Y-%m-%d"));
+                self.wiki.rename(&copy.id, &title).await?;
+                let fm = filing(st, p, key);
+                fm.page = Some(copy.id.clone());
+                fm.day_page = true;
+                fm.created = true;
+                fm.written = None;
+                fm.adopted_due = false;
+                fm.adopted_told = Default::default();
+                fm.pairs = merge::merge(&[], &body, "").pairs(&now_body);
+                fm.seen = Some(minutes::exact(&now_body));
+                fm.title = Some(title);
+                fm.pending = true;
+                self.save(st).await?;
+            }
+            return Ok(Migration::Moved(format!(
+                "{what}: its copy is the day's page already"
+            )));
+        }
+        if !ours {
+            return Ok(Migration::Conflict(format!("{what}: its copy was changed in the wiki or archived, so it is left as it is: [{}]({link}). Move what matters into the meeting's page by hand, then archive the copy.", copy.title)));
+        }
+        let active: Vec<&Taken> = f.active().collect();
+        if active.is_empty() {
+            return Ok(Migration::Conflict(format!(
+                "{what}: no message is filed any more; its copy is left as it is: [{}]({link})",
+                copy.title
+            )));
+        }
+        let meeting_page = (!key.starts_with("day:"))
+            .then(|| st.plenums.get(&p.key))
+            .flatten()
+            .and_then(|ps| ps.meetings.get(key))
+            .filter(|m| m.created)
+            .map(|m| m.doc_id.clone());
+        match meeting_page {
+            Some(page_id) => {
+                let Some(page) = self.wiki.doc(&page_id).await? else {
+                    return Ok(Migration::Conflict(format!("{what}: the meeting's page is gone from the wiki; its copy is left as it is: [{}]({link})", copy.title)));
+                };
+                if page::chat_section(&page.text).is_some() {
+                    return Ok(Migration::Conflict(format!("{what}: its page has a chat section already; its copy is left as it is: [{}]({link})", copy.title)));
+                }
+                if !apply {
+                    return Ok(Migration::Moved(format!(
+                        "{what}: [{}]({link}) → a section of [{}]({}), the copy then archived",
+                        copy.title,
+                        page.title,
+                        self.wiki.link(&page.url)
+                    )));
+                }
+                let fm = filing(st, p, key);
+                fm.old_copy = Some(fm.doc_id.clone());
+                fm.doc_id = uuid::Uuid::new_v4().to_string();
+                fm.page = Some(page_id);
+                fm.day_page = false;
+                fm.created = false;
+                fm.written = None;
+                fm.pending = true;
+                fm.adopted_due = false;
+                fm.adopted_told = Default::default();
+                self.save(st).await?;
+                self.sync_section(st, p, key, now).await?;
+                if !filing(st, p, key).created {
+                    return Ok(Migration::Conflict(format!("{what}: the section could not be written onto its page; its copy is left as it is: [{}]({link})", copy.title)));
+                }
+                filing(st, p, key).pending = false;
+                self.save(st).await?;
+                let old = filing(st, p, key).old_copy.clone().unwrap_or_default();
+                self.wiki.archive(&old).await?;
+                filing(st, p, key).old_copy = None;
+                self.save(st).await?;
+                Ok(Migration::Moved(format!(
+                    "{what}: now a section of [{}]({}); the copy archived",
+                    page.title,
+                    self.wiki.link(&page.url)
+                )))
+            }
+            None => {
+                // filed by its day: the copy becomes the day's page (renamed, its text the
+                // section), replaced only while it reads as the bot left it
+                let title = format!("{} {}", p.name, f.day.format("%Y-%m-%d"));
+                if !apply {
+                    return Ok(Migration::Moved(format!(
+                        "{what}: [{}]({link}) → the day's page \"{title}\"",
+                        copy.title
+                    )));
+                }
+                let room = p.room.as_str();
+                let body = minutes::section_body(&active, self.tz, room, &p.name);
+                let notice = minutes::section_notice(&active, self.tz, room, false);
+                let merged = merge::merge(&[], &body, "");
+                let text = minutes::day_page_text(&p.name, f.day, &page::section(&notice, &body));
+                if !self.wiki.patch(&copy.id, &copy.text, &text).await? {
+                    return Ok(Migration::Conflict(format!(
+                        "{what}: its copy changed while it was moved; left as it is: [{}]({link})",
+                        copy.title
+                    )));
+                }
+                self.wiki.rename(&copy.id, &title).await?;
+                let back = (self.wiki.doc(&copy.id).await?).context("the copy vanished")?;
+                let now_body = (page::chat_section(&back.text))
+                    .map(|s| back.text[s.body].to_owned())
+                    .context("the day's page has no section after the move")?;
+                let fm = filing(st, p, key);
+                fm.page = Some(copy.id.clone());
+                fm.day_page = true;
+                fm.created = true;
+                fm.written = None;
+                fm.adopted_due = false;
+                fm.adopted_told = Default::default();
+                fm.pairs = merged.pairs(&now_body);
+                fm.notice = Some(notice);
+                fm.seen = Some(minutes::exact(&now_body));
+                fm.title = Some(title.clone());
+                fm.pending = true;
+                self.save(st).await?;
+                Ok(Migration::Moved(format!(
+                    "{what}: its copy is now the day's page \"{title}\""
+                )))
+            }
+        }
+    }
+
+    /// The section into a page that has none: below the result marker (so the result box
+    /// comes above it at the close), else above the page's topics, else at its end.
+    async fn insert_section(&self, doc: &Doc, section: &str) -> Result<()> {
+        if doc.text.contains(page::RESULT_MARKER)
+            && self
+                .wiki
+                .patch(
+                    &doc.id,
+                    page::RESULT_MARKER,
+                    &format!("{}\n\n{section}", page::RESULT_MARKER),
+                )
+                .await?
+        {
+            return Ok(());
+        }
+        if let Some(line) = page::topics_heading_line(&doc.text) {
+            if self
+                .wiki
+                .patch(&doc.id, &line, &format!("{section}\n\n{line}"))
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        self.wiki.append(&doc.id, &format!("\n\n{section}")).await
+    }
+
+    /// The section is the page's own text from now on (dissolved by people): the bot writes it
+    /// no more and follows it no more. `due`: a change
+    /// of a message did not reach it, so the thread hears it (once).
+    async fn release(&self, st: &mut State, p: &Plenum, key: &str, due: bool) -> Result<()> {
+        let fm = filing(st, p, key);
+        fm.adopted = true;
+        fm.adopted_due |= due;
+        fm.writing = None;
+        fm.unwritten = false;
+        self.save(st).await
+    }
+
+    /// The page is archived or deleted in the wiki: nothing can be written. The filing waits
+    /// (its messages still count for the plenum's lists) and the page is looked for at every
+    /// check; restored, the section follows its messages again. `due`: a change of a message
+    /// did not reach it, so the thread hears it (once).
+    async fn away(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        due: bool,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let fm = filing(st, p, key);
+        fm.away = true;
+        fm.adopted_due |= due;
+        if due {
+            // a message changed that the page cannot take: its messages are what counts now
+            // (AWAY says so), also where people had changed the section before (`ahead`,
+            // read with their changes again when the page is back)
+            fm.read = messages_read(fm);
+        }
+        fm.writing = None;
+        fm.unwritten = false;
+        // (the section is not seen: seen again, it is brought in line)
+        fm.seen = None;
+        fm.checked_at = Some(now);
+        self.save(st).await
+    }
+
+    /// The pages of chat minutes read for changes people made to their section (no event
+    /// says so): every [`SECTION_CHECK_EVERY`], for [`SECTION_WATCH`] after the minutes'
+    /// last change. A section that reads otherwise is brought in line at this tick
+    /// (`pending`): the plenum's lists and the thread follow the page.
+    pub(super) async fn check_sections(&self, st: &mut State, p: &Plenum, now: DateTime<Utc>) {
+        let due: Vec<(String, String)> = (st.minutes.plenums.get(&p.key))
+            .map(|pm| {
+                (pm.filings.iter())
+                    .filter(|(_, f)| (f.created || f.away) && !f.adopted && !f.pending)
+                    // (withdrawn while the page was away: it comes off when the page is back)
+                    .filter(|(_, f)| f.has_active() || f.away)
+                    .filter(|(_, f)| {
+                        f.checked_at
+                            .is_none_or(|at| now - at >= SECTION_CHECK_EVERY)
+                    })
+                    .filter(|(_, f)| {
+                        let last = (f.changed_at.map(|at| at.date_naive()))
+                            .map_or(f.day, |d| d.max(f.day));
+                        now.date_naive() - last < SECTION_WATCH
+                    })
+                    .filter_map(|(k, f)| Some((k.clone(), f.page.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if due.is_empty() {
+            return;
+        }
+        for (key, page_id) in due {
+            let doc = match self.wiki.doc(&page_id).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!(plenum = %p.key, filing = %key, "Reading the page of chat minutes: {e:#}");
+                    continue;
+                }
+            };
+            let seen = doc
+                .as_ref()
+                .filter(|d| !d.archived)
+                .and_then(|d| page::chat_section(&d.text).map(|s| minutes::exact(&d.text[s.body])));
+            let back = doc.as_ref().is_some_and(|d| !d.archived);
+            let fm = filing(st, p, &key);
+            fm.checked_at = Some(now);
+            if seen != fm.seen {
+                info!(plenum = %p.key, filing = %key, "The chat minutes' section was changed in the wiki");
+                fm.pending = true;
+            } else if fm.unwritten || (fm.away && back) {
+                fm.pending = true;
+            }
+        }
+        self.save_or_log(st).await;
     }
 
     /// The thread reply to message `i` of a filing as it is now.
@@ -1274,6 +1923,11 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             withdrawn: t.withdrawn.is_some(),
             unused_day: minutes::unused_day(&t.text, self.today(t.posted_at), f.day),
             messages: f.active().count(),
+            ahead: f.ahead && f.created && !f.adopted,
+            unwritten: f.unwritten,
+            left: f.left || f.left_of.contains(&t.event),
+            released: f.adopted,
+            away: f.away,
         })
     }
 
@@ -1345,15 +1999,39 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 Some(_) => {}
             }
         }
+        // changes of a message that did not go in: said once, with the lines
+        let f = filing(st, p, key).clone();
+        if !f.skipped.is_empty() {
+            if let Some(last) = f.active().max_by_key(|t| t.text_at) {
+                let m = st.plenums.get(&p.key).and_then(|ps| ps.meetings.get(key));
+                let shared = m.map_or(p.publication, |m| publication(p, m));
+                let link = (shared != Publication::Confidential)
+                    .then(|| f.url.as_deref().map(|u| self.wiki.link(u)))
+                    .flatten();
+                let text = minutes::not_carried(&f.skipped, link.as_deref());
+                // the same lines are the same transaction: sent once whatever fails after
+                let txn = format!("plenum-skipped-{}-{:x}", last.event, minutes::exact(&text));
+                (self.chat)
+                    .reply(&p.room, &last.thread, &last.event, &text, &txn)
+                    .await?;
+            }
+            filing(st, p, key).skipped.clear();
+            self.save(st).await?;
+        }
         let f = filing(st, p, key);
-        if f.adopted && f.adopted_due && !f.adopted_told.done {
+        if (f.adopted || f.away || f.has_own_copy()) && f.adopted_due && !f.adopted_told.done {
             let Some(last) = f.active().max_by_key(|t| t.text_at).cloned() else {
                 return Ok(());
+            };
+            let text = match (f.adopted, f.away) {
+                (true, _) => ADOPTED,
+                (false, true) => AWAY,
+                (false, false) => LEGACY,
             };
             let txn = f.adopted_told.txn();
             self.save(st).await?;
             (self.chat)
-                .reply(&p.room, &last.thread, &last.event, ADOPTED, &txn)
+                .reply(&p.room, &last.thread, &last.event, text, &txn)
                 .await?;
             filing(st, p, key).adopted_told.done = true;
             self.save(st).await?;
@@ -1432,7 +2110,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 tm.text_at = tm.text_at.max(now);
                 f.pending = true;
                 f.changed_at = Some(now);
-                if f.adopted && !f.adopted_told.done {
+                if (f.adopted || f.away || f.has_own_copy()) && !f.adopted_told.done {
                     f.adopted_due = true;
                 }
                 if let Err(e) = self.save(st).await {

@@ -4,8 +4,8 @@ Plenum pages in [Outline](https://www.getoutline.com): for every meeting of a pl
 opens one page from the plenum's template in the wiki, where its topics are prepared and its
 minutes written, and posts the link in the plenum's room; `!top` from the chat adds a topic.
 Afterwards it writes a short result at the page's top, carries the topics not reached onto the
-next page, copies every line starting with "Decision:" into the plenum's decision list,
-attaches a PDF and (if the plenum wants it) posts a summary. Searching happens in Outline.
+next page, copies every line starting with "Decision:" into the plenum's decision list
+and (if the plenum wants it) posts a summary. Searching happens in Outline.
 Several plenums (house, kitchens, a working group), each with its own room, collection and
 Nextcloud calendar. Design: docs/PLENUM-PAGES.md. With `[minutes] from_chat` minutes posted as
 a message in the room are taken into the wiki too (docs/CHAT-MINUTES.md).
@@ -177,7 +177,7 @@ container's `TZ`.
 |---|---|
 | `!plenum` | next date and the page's link |
 | `!top <topic>` | a topic onto the next page (the first line its title, the next ones what it is about; waits for the page if it is not open yet) |
-| `!minutes done` | close the protocol now (decisions, PDF, summary); nothing else on its line. While the meeting is on only `organizers` and the admins; after its end everyone (or `organizers` only, if set) |
+| `!minutes done` | close the protocol now (decisions, summary); nothing else on its line. While the meeting is on only `organizers` and the admins; after its end everyone (or `organizers` only, if set) |
 | `!minutes confidential` | nothing from this meeting's minutes comes into the chat (see below) |
 | `!minutes link` | only the link to them |
 | `!minutes full` | the summary again, as usual |
@@ -208,14 +208,15 @@ alone (no reply) is the overview, as `!plenum`.
 With `[minutes] from_chat = true` (off by default; docs/CHAT-MINUTES.md): a message whose first
 line starts with "Protokoll", "Plenumsprotokoll", "Minutes" or "Protocol" and a few more (short,
 no question, with more lines after it or a labelled line), or one someone answers with
-`!minutes`, is copied into a document of its own
-below the meeting's page ("<page title>: Chat minutes"; a day in its first two lines picks the
-meeting, else the latest one that began in the last 21 days, else it is filed by its day). An
-edit of the message by its sender is followed, a deletion or `!minutes undo` withdraws it; a
-copy someone changed or deleted in the wiki is theirs and not written again. Lines that start
-with a label (Decision/Beschluss, Task/Aufgabe, Postponed/Vertagt, Done/Erledigt and a few more,
-in German and English; also checkboxes) go into the decision list and the open tasks; minutes
-without labels are filed as text. The bot reacts with 📥, answers once in the message's thread
+`!minutes`, is written onto the meeting's page as a section
+(one page per meeting; a day in its first two lines picks the
+meeting, else the latest one that began in the last 21 days, else it gets a page of its day). An
+edit of the message by its sender is carried into the section, a deletion or `!minutes undo`
+withdraws it; what people change in the section in the wiki stays (the bot merges line by line
+and never overwrites a line a person changed), and the page then counts as the current text. Lines that start
+with a marker (✅ ❌ 🤝 ⏳ ➡️ ❓ ℹ️) or a label (Decision/Beschluss, Task/Aufgabe,
+Postponed/Vertagt, Done/Erledigt and a few more, in German and English; also checkboxes) go into
+the decision list and the open tasks; minutes without them are filed as text. The bot reacts with 📥, answers once in the message's thread
 (edited when the message changes) and pins the latest minutes in the room. A meeting whose page
 has no result waits `wait_days` (7) for minutes from the chat instead of closing empty, with one
 reminder after `nudge_days` (2); minutes close it once they have been quiet for an hour, and
@@ -228,20 +229,23 @@ pinned). Kept in `store/minutes.json`.
 
 The default template (`protocol::DEFAULT_TEMPLATE`, docs/PLENUM-PAGES.md §4): the date, the
 line where the result goes ("➕ The bot writes the result here after the plenum (please leave
-this line)."), the table of facilitation and minutes, "## Topics" with a short help (`:::info`,
+this line)."), "## Topics" with a short help (`:::info`,
 never read) and the line topics from the chat go above ("➕ Topics from the chat are added above
 this line (please leave it)."), "## Tasks" with the open ones. A template in German keeps the
 two ➕ lines word for word. A topic is a heading under "Topics" (the first heading's level is the
 topics' level; deeper ones belong to a topic) up to a heading "Tasks"/"Aufgaben"/"Open tasks";
-its result goes after "Result:" (also "Ergebnis:"). `src/page.rs` reads it:
+what it is about stands below "**Background**", what came of it below "**Outcome**" (also
+"Result:", "Ergebnis:", "Fazit:"; docs/PLENUM-PAGES.md §16 has every word and way of writing
+that is read). `src/page.rs` reads it:
 
-- **decided**: a decision line in the topic ("Decision:", "Beschluss:", also "Result:
-  Decision: …");
-- **discussed**: something after "Result:", no decision;
-- **not reached**: "Result:" with nothing after it, and **no result written**: no "Result:" line
-  and no decision. Both are carried onto the next page (with their preparation, a line where
-  they come from, open checkboxes as plain points, mentions as names);
-- **to check**: two "Result:" lines (not carried, named in the result box).
+- **decided**: a decision in the topic ("✅ …", "Decision:", "Approved:", "Beschluss:", a list
+  under "Decisions:", also "Outcome: ✅ …");
+- **discussed**: something below "Outcome", or a marked line, no decision;
+- **not reached**: nothing below "Outcome" (or only "⏳ …", "Postponed: …"), and **no result
+  written**: no such label and no decision. Both are carried onto the next page (with their
+  preparation, a line where they come from, open checkboxes as plain points, mentions as
+  names);
+- **to check**: two labels of the result (not carried, named in the result box).
 
 The page opens, once the plenum's previous meeting is closed or past its closing time
 (`end + close_after_hours`): with `[pages] page_after_days` N (the room's `page_after`) on the
@@ -261,11 +265,16 @@ among its topics at the next tick (a page without a "Topics" heading), with one 
 put into a new page's text when it is made are dropped then. A meeting that receives a topic from
 one shared less takes that publication. The result box (each decided topic with its decision,
 discussed, on the next page, to check, tasks) replaces the result marker, once, and is checked
-at the next tick before the PDF (an API edit can be lost in a race with a browser's save; after
-3 attempts the close goes on without it); a page without the marker gets none. The PDF leaves out
-the help and the marker lines. A cancelled meeting's page gets "(cancelled)" in its title; after
+at the next tick before the close goes on (an API edit can be lost in a race with a browser's
+save; after 3 attempts the close goes on without it); a page without the marker gets none. A
+cancelled meeting's page gets "(cancelled)" in its title; after
 its time all its topics move on and it is closed without anything else. Pages of the old
 template (no "Topics") get agenda lines from `!top` as before.
+
+The bot makes no PDF of a page (removed on 2026-12-03): the page in the wiki is the minutes.
+A page closed before keeps its file and the line that links it ("The minutes as a PDF:"),
+untouched. A `[pdf]` table still in the config is accepted and ignored, with one warning at
+the start.
 
 ## What goes into the chat
 
@@ -278,7 +287,7 @@ messages`) says what the bot posts by itself:
 | moved, back after a cancellation | the link message is edited | a new message |
 | cancelled | the link message is edited | a message |
 | reminder (`reminder` minutes before, 0 = none) | – | ✓ |
-| summary or closed note, PDF | – | ✓ (by the publication below) |
+| summary or closed note | – | ✓ (by the publication below) |
 | a setting changed from an admin's direct chat | – | ✓ |
 | `[minutes]`: no minutes came yet (once), the fill-in template after the reminder | – | ✓ |
 | `[minutes]`: 📥 and the thread reply to minutes posted in the room, the pin | ✓ | ✓ |
@@ -294,15 +303,15 @@ changing its settings. The rooms' values are kept in `store/settings.json`.
 Publication:
 
 Per meeting, set in its room; for a plenum by `publication` in its `[[plenum]]` (default
-`[defaults] publication`, `full`). The minutes are made, filled from `!top`, closed, filed,
-attached as a PDF and their decisions listed in the wiki the same way in every mode; only
-what the room gets differs:
+`[defaults] publication`, `full`). The minutes are made, filled from `!top`, closed, filed
+and their decisions listed in the wiki the same way in every mode; only what the room gets
+differs:
 
 | | `full` (default) | `link` | `confidential` |
 |---|---|---|---|
 | announcement, reminder, cancellation | with the link | with the link | when, no link, no item count |
 | answer to `!top`, `!plenum` | with the link | with the link | without it |
-| when closed | summary: decisions, open tasks, mentions; the PDF (with `[minutes] from_chat`: the minutes as one message, the PDF in the wiki only) | that it is closed, the link | that it is closed |
+| when closed | summary: decisions, open tasks, mentions, the link (with `[minutes] from_chat`: the minutes as one message; too long for one: the summary) | that it is closed, the link | that it is closed |
 | thread reply to chat minutes | with the link | with the link | without it |
 
 `!minutes confidential|link|full` is for the meeting whose page is open (it began and is not
@@ -325,12 +334,15 @@ template, created on first use, editable; `{{plenum}}`, `{{weekday}}`, `{{date}}
 `{{iso_date}}` are filled in, `{{open_tasks}}` takes the open tasks of the last protocol),
 "<Name>: Decisions" (the decisions, newest at the bottom) and "<Name>: Minutes" with one
 "<Name> YYYY-MM-DD" per meeting below it. With `[minutes] from_chat` also "<Name>: Chat
-template" (the fill-in template for chat minutes, in a code block; `{{topics}}` and
-`{{open_tasks}}` take the open page's topics and the open tasks for a meeting shared in full),
-and below a meeting's page (else below "<Name>: Minutes") the copy of its chat minutes, which
-only the bot writes while nobody changed it. The collection's access is checked every hour and
+template" (the fill-in template for chat minutes, in a code block; its `{{topic}}` block is
+written for each topic of the open page and `{{open_tasks}}` takes the open tasks, for a
+meeting shared in full),
+and chat minutes as a section of their meeting's page (without a meeting: a page of their day
+below "<Name>: Minutes"). The collection's access is checked every hour and
 put back if changed. Open tasks of a closed protocol also go into the next one when that was
-made already (meetings close together). Pages from the template of before 2026-11-07 have the
+made already (meetings close together). A closed page stays the minutes: for 30 days what
+people change on it later reaches the decision list, the open tasks, the result box and the
+bot's own message in the room (docs/CHAT-MINUTES.md §8). Pages from the template of before 2026-11-07 have the
 line "➕ New items from the chat (!top) go here." for chat items; it is still found.
 
 A plenum's collection and documents are found again by their IDs: when its name changes, they
@@ -364,8 +376,9 @@ plenum set its `require_group`). Tested against Outline 1.12.0
 (`house_group_areas_in_a_real_outline`, below; house-infra stacks/outline README "Subtenants").
 
 API key: the key of an Outline account of its own, as `OUTLINE_API_KEY`, with the scopes
-`documents.* collections.* attachments.* files.* pins.* groups.list auth.info` (stored by Outline as
-`/api/documents.*` and so on). A member is enough: it creates its collections itself and is
+`documents.* collections.* pins.* groups.list auth.info` (stored by Outline as
+`/api/documents.*` and so on; `attachments.*` and `files.*` were for the PDF and are not
+called any more, a key that still has them works). A member is enough: it creates its collections itself and is
 their admin (tested against Outline 1.11.0, 2026-10-20, and 1.12.0, 2026-10-31). In house-infra
 the account and key come from stacks/outline (outline-roles, outline-keys).
 
@@ -398,9 +411,10 @@ OUTLINE_IT_URL=http://localhost:3000 OUTLINE_IT_KEY=ol_api_… cargo test -- --i
 ```
 
 The second runs a whole meeting against a real Outline (it creates a collection "IT <uuid>").
-`chat_minutes_in_a_real_outline` (also `--ignored`, the same two variables) makes the copy of
-chat minutes below a page, replaces it, checks its fingerprint after Outline's round trip, a
-change through the API and the trash (a second delete from the trash is "nothing to delete"),
+`chat_minutes_in_a_real_outline` (also `--ignored`, the same two variables) writes the section
+of chat minutes onto a page, finds it again in Outline's own Markdown, merges an edit of the
+message with a change a person made, withdraws it, checks the trash (a second delete from the
+trash is "nothing to delete"),
 and the chat template's code block. Without an Outline, `outline::http_mapping` checks how the
 client reads Outline's answers (404, `deletedAt`, 403, 5xx, a body that is no JSON, another ID
 than the one sent) against a local stub.

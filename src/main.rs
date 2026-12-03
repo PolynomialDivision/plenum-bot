@@ -3,8 +3,8 @@
 //! Before every meeting of a plenum it creates the protocol from the plenum's template in
 //! Outline and posts the link in the plenum's room; `!top` from the chat (also as a reply to
 //! a message) lands on the agenda. After the meeting it copies the decisions into the
-//! plenum's decision list, attaches a PDF and posts a summary; open tasks come along to the
-//! next protocol. Several plenums (the house, the kitchens, the finance group), each with its
+//! plenum's decision list and posts a summary; open tasks come along to the next
+//! protocol. Several plenums (the house, the kitchens, the finance group), each with its
 //! own room, area in the wiki and Nextcloud calendar. The calendar is where the dates are
 //! (made, moved, cancelled, repeated there); the bot reads it over CalDAV and follows it. A
 //! plenum with a directory group keeps its room's members and its wiki editors in line with
@@ -22,21 +22,23 @@ mod commands;
 mod config;
 mod engine;
 mod former;
+mod html;
 #[cfg(test)]
 mod inbound_tests;
 mod link_delivery;
 mod linking;
 mod membership;
+mod merge;
 mod minutes;
 mod outline;
 mod page;
-mod pdf;
 #[cfg(test)]
 mod pin_tests;
 mod plenum_settings;
 #[cfg(test)]
 mod private_chat_tests;
 mod protocol;
+mod record;
 mod schedule;
 mod state;
 mod stay;
@@ -65,7 +67,8 @@ use mxbot_common::{
             api::error::ErrorKind,
             events::{
                 room::message::{
-                    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+                    MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
+                    RoomMessageEventContent,
                 },
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             },
@@ -74,7 +77,6 @@ use mxbot_common::{
         },
         Client, Room, RoomMemberships, RoomState,
     },
-    media::Attachment,
     outbox::memory::MemoryStore,
     pins::{self, PinOutcome, Pins},
     private,
@@ -296,20 +298,6 @@ impl Chat for MatrixChat {
         })
     }
 
-    async fn send_file(
-        &self,
-        room: &RoomId,
-        name: &str,
-        bytes: Vec<u8>,
-        _notice: Notice,
-        txn: &str,
-    ) -> Result<()> {
-        let room = self.room(room)?;
-        let file = Attachment::new(name, mime::APPLICATION_PDF, bytes);
-        send::post(&room, &Message::file(Arc::new(file)), &SendKey::stored(txn)).await?;
-        Ok(())
-    }
-
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>> {
         let room = self.room(room)?;
         let members = room
@@ -430,16 +418,9 @@ async fn main() -> Result<()> {
     // nothing in the wiki open to everyone: the house group gets what everyone had
     // (subtenants are wiki members too, house-infra stacks/outline README "Subtenants")
     .with_house_group(config::wiki_house_group(&plenums)?);
-    if config.pdf.enabled {
-        for font in ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"] {
-            let path = std::path::Path::new(&config.pdf.font_dir).join(font);
-            if !path.exists() {
-                warn!(
-                    "PDF font {} is missing: protocols will be closed without a PDF",
-                    path.display()
-                );
-            }
-        }
+    if config.pdf.is_some() {
+        // (the table is taken for an image from before: config.rs)
+        warn!("[pdf] in the config is no longer used: this version makes no PDFs");
     }
     let keep = config
         .members
@@ -477,7 +458,6 @@ async fn main() -> Result<()> {
             bot.admin.admin_list().clone(),
             bot.privacy(),
         ),
-        config.pdf.clone(),
         bot.admin.admin_list().clone(),
         state,
         state_path,
@@ -591,7 +571,7 @@ async fn main() -> Result<()> {
             )
         },
     );
-    // A tick may wait on Outline and Matrix many times (a close with its PDF).
+    // A tick may wait on Outline and Matrix many times (a close with its steps).
     supervise_ticking("plenum ticker", Duration::from_secs(15 * 60), |alive| {
         ticker(Arc::clone(&engine), alive)
     });
@@ -1051,14 +1031,33 @@ async fn on_pin(me: &UserId, engine: &PlenumEngine, event: &Event, reaction: Rea
 
 /// The text of a message `read_message` read: a new text message's (its reply fallback
 /// dropped), or an edit's new text, with the message it edits; None for anything but text.
+/// As minutes ([`minutes_text`]).
 fn text_of(content: &RoomMessageEventContent) -> Option<(Option<OwnedEventId>, String)> {
     match dispatch::read_message(content.clone())? {
-        Read::Said(said) if said.is_text() => Some((None, said.body)),
+        Read::Said(said) if said.is_text() => {
+            Some((None, minutes_text(said.msgtype(), &said.body)))
+        }
         Read::Edit(edit) if matches!(edit.new_content.msgtype, MessageType::Text(_)) => {
-            Some((Some(edit.target), edit.body))
+            let body = minutes_text(&edit.new_content.msgtype, &edit.body);
+            Some((Some(edit.target), body))
         }
         _ => None,
     }
+}
+
+/// A text message's text as minutes: its body, or (a body without any Markdown while its HTML
+/// has headings, lists or emphasis, as some clients send them) the HTML as Markdown
+/// ([`html::minutes_source`]), so the structure is not lost. For an edit: its `m.new_content`.
+fn minutes_text(msgtype: &MessageType, body: &str) -> String {
+    let html = match msgtype {
+        MessageType::Text(t) => t
+            .formatted
+            .as_ref()
+            .filter(|f| f.format == MessageFormat::Html)
+            .map(|f| f.body.as_str()),
+        _ => None,
+    };
+    html::minutes_source(body, html)
 }
 
 /// Whether a command is `!minutes …`.
@@ -1116,7 +1115,7 @@ async fn latest_edit(room: &Room, original: &OriginalSyncRoomMessageEvent) -> Op
     match dispatch::edits(room, &original.event_id, &original.sender).await {
         Ok(edits) => (edits.into_iter())
             .find(|e| matches!(e.edit.new_content.msgtype, MessageType::Text(_)))
-            .map(|e| e.edit.body),
+            .map(|e| minutes_text(&e.edit.new_content.msgtype, &e.edit.body)),
         Err(e) => {
             warn!("The edits of a message could not be read (taken as it was sent): {e}");
             None
@@ -1326,7 +1325,8 @@ async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
     if !said.is_text() || said.body.trim_start().starts_with('!') {
         return;
     }
-    if !minutes_from(engine, &event.sender) || !minutes::is_minutes(&said.body) {
+    let body = minutes_text(said.msgtype(), &said.body);
+    if !minutes_from(engine, &event.sender) || !minutes::is_minutes(&body) {
         return;
     }
     let now = chrono::Utc::now();
@@ -1335,7 +1335,7 @@ async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
         thread: thread_of(event, &said),
         sender: event.sender.clone(),
         sender_name: name_of(&event.room, &event.sender).await,
-        body: said.body,
+        body,
         sent_at: sent_at(event, now),
     };
     engine.message(event.room.room_id(), m, now).await;
@@ -1354,9 +1354,10 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
     }
     let room = &event.room;
     let now = chrono::Utc::now();
+    let body = minutes_text(&edit.new_content.msgtype, &edit.body);
     // an edit that makes minutes of a message: answered in that message's own thread
     // (unreadable: its own)
-    let thread = if !minutes::is_minutes(&edit.body)
+    let thread = if !minutes::is_minutes(&body)
         || engine.is_taken(room.room_id(), edit.target.as_str()).await
     {
         None
@@ -1380,7 +1381,7 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
             thread.as_deref(),
             &event.sender,
             &name,
-            &edit.body,
+            &body,
             sent_at(event, now),
             now,
         )
@@ -1610,6 +1611,46 @@ mod tests {
         assert!(json.get("formatted_body").is_some(), "{json}");
     }
 
+    /// An edit event of full minutes (invented content): read as the edited message's
+    /// new text, from `m.new_content` (not the "* " fallback), and read as those minutes.
+    #[test]
+    fn the_edit_of_the_full_minutes_is_read_as_its_new_text() {
+        let ev: OriginalSyncRoomMessageEvent =
+            serde_json::from_str(include_str!("record/fixtures/plenum-full.edit.json")).unwrap();
+        let (target, body) = text_of(&ev.content).expect("a text edit");
+        assert_eq!(target.unwrap().as_str(), "$minutes-2026-11-22:example.org");
+        assert!(!body.starts_with("* "), "{body}");
+        assert_eq!(
+            body.trim_end(),
+            include_str!("record/fixtures/plenum-full.md").trim_end()
+        );
+        assert!(minutes::is_minutes(&body));
+        let r = minutes::read(&body);
+        assert!(
+            r.decisions.iter().any(|d| d.contains("Geschirrspüler")),
+            "{r:?}"
+        );
+        assert!(r.postponed.len() >= 2, "{r:?}");
+    }
+
+    /// A client that sends the structure only as HTML (the body flat): read from the HTML.
+    #[test]
+    fn minutes_only_formatted_in_html_keep_their_structure() {
+        let ev = message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "Protokoll Hausplenum\nBeamer\nBeschluss: wir warten\nAufgaben\nBen fragt den Vermieter",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<p>Protokoll Hausplenum</p><h3>Beamer</h3><p>Beschluss: wir warten</p><p><strong>Aufgaben</strong></p><ul><li>Ben fragt den Vermieter</li></ul>",
+        }));
+        let (_, body) = text_of(&ev.content).unwrap();
+        assert!(
+            body.contains("### Beamer") && body.contains("- Ben fragt den Vermieter"),
+            "{body}"
+        );
+        let r = minutes::read(&body);
+        assert_eq!(r.tasks, ["Ben fragt den Vermieter"], "{r:?}");
+    }
+
     #[test]
     fn the_three_event_kinds_are_read_from_their_json() {
         // an original message, also a reply (its fallback dropped)
@@ -1748,13 +1789,12 @@ mod tests {
         message.to_json(None)
     }
 
-    const NOTICES: [Notice; 9] = [
+    const NOTICES: [Notice; 8] = [
         Notice::Link,
         Notice::Moved,
         Notice::Reminder,
         Notice::Cancelled,
         Notice::Summary,
-        Notice::Pdf,
         Notice::Setting,
         Notice::MinutesMissing,
         Notice::Template,
