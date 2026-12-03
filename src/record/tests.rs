@@ -1889,3 +1889,72 @@ fn an_agenda_item_with_its_number_is_a_topic() {
         .topics
         .is_empty());
 }
+
+/// People often write down the points first and the minutes below: that list is the agenda,
+/// under every name people give it, and never a topic, a decision or a task of its own.
+#[test]
+fn the_list_of_points_written_first_is_the_agenda() {
+    for label in [
+        "TOPs:",
+        "Tagesordnung:",
+        "Tagesordnungspunkte:",
+        "Tagesordnungspunkte",
+        "Top Punkte:",
+        "TOP-Punkte:",
+        "Top Punkte",
+        "Themen heute:",
+        "Heutige Themen",
+        "Themen",
+        "**Themen heute**",
+        "Themenliste:",
+        "Agenda:",
+        "Agenda items:",
+        "Today's topics:",
+        "Topics",
+    ] {
+        let text = format!(
+            "Protokoll Hausplenum\n\n{label}\n- Heizung\n- Garten\n- Beschlüsse vom letzten Mal\n- Aufgaben\n\nHeizung:\nBeschluss: wir entlüften sie\n\nGarten:\nAufgabe: Cara gießt"
+        );
+        let r = parse(&text, Source::Chat);
+        assert_eq!(
+            r.agenda,
+            [
+                "Heizung",
+                "Garten",
+                "Beschlüsse vom letzten Mal",
+                "Aufgaben"
+            ],
+            "{label}"
+        );
+        assert_eq!(r.topics, ["Heizung", "Garten"], "{label}");
+        let read = r.to_read();
+        assert_eq!(read.decisions, ["Heizung: wir entlüften sie"], "{label}");
+        assert_eq!(read.tasks, ["Cara gießt"], "{label}");
+        assert!(read.postponed.is_empty(), "{label}: {read:?}");
+    }
+    // on one line
+    let r = parse(
+        "Protokoll\n\nThemen heute: Heizung, Garten, Flur",
+        Source::Chat,
+    );
+    assert_eq!(r.agenda, ["Heizung", "Garten", "Flur"]);
+    assert!(r.topics.is_empty());
+    // without any label: the points, then the same points with what was said
+    let text = "Protokoll Hausplenum\n\n1. Heizung\n2. Garten\n3. Beschluss Kellerfarbe\n4. Aufgaben\n\nTOP 1: Heizung\nBeschluss: wir entlüften sie\n\nTOP 2: Garten\nAufgabe: Cara gießt";
+    let r = parse(text, Source::Chat);
+    assert_eq!(r.topics, ["Heizung", "Garten"]);
+    let read = r.to_read();
+    assert_eq!(read.decisions, ["Heizung: wir entlüften sie"]);
+    assert_eq!(read.tasks, ["Cara gießt"]);
+    // a sentence that begins with such words is none
+    for text in [
+        "Themen heute waren vor allem die Heizung und der Garten.",
+        "Top Punkte gab es diesmal keine.",
+    ] {
+        let r = parse(text, Source::Chat);
+        assert!(
+            r.agenda.is_empty() && r.topics.is_empty(),
+            "{text:?}: {r:?}"
+        );
+    }
+}

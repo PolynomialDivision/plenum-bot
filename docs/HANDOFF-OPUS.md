@@ -967,3 +967,15 @@ da" a decision again); "Beschlüsse:" and below it "Punkt 1: …" is a topic, no
 "TODO x" has no German form; "verworfen" and "keine Zustimmung" have no English counterpart
 that is not said of other things as often ("Dropped:", "No agreement:").
 
+## 22. After the deployment of `78e31fe`: the list of points written first (2026-12-03)
+
+The owner's question: people often write down the points first. Probed with eleven shapes
+(labelled, numbered, bare "TOP 1: …" lines, on one line): the list was the agenda and nothing
+of it a decision or a task, but "Top Punkte:" and "Themen heute:" were no agenda labels and
+became topics named "Punkte" and "Themen heute", and "Tagesordnungspunkte" without a colon
+was no label. Added to `LABELS`' agenda group ("top punkte", "top-punkte", "themen heute",
+"heutige themen", "themenliste", "agenda items", "today's topics" …) and to `ALONE`
+("tagesordnungspunkte", "themen", "topics", "top punkte", "themen heute", "heutige themen",
+"agenda items"). An agenda's points are titles and are read for nothing, so a wrong match
+here hides a list from the reader and invents nothing. Test:
+`the_list_of_points_written_first_is_the_agenda`. Not read by a second model.
