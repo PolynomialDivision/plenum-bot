@@ -268,13 +268,15 @@ async fn people_mentioned_in_the_minutes_are_mentioned_in_the_chat() {
             id: format!("u-{username}"),
             username: username.into(),
             name: name.into(),
+            email: None,
             active: true,
-            accounts: vec![house.clone()],
             groups: Default::default(),
-            house: Some(house),
-            links: Vec::new(),
-            choice: Choice::None,
             stay_until: None,
+            matrix: mxbot_common::directory::Matrix {
+                house,
+                linked: Vec::new(),
+                preferred: None,
+            },
         }
     };
     e.set_people(&People::new(vec![

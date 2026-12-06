@@ -1,287 +1,750 @@
-//! `!link <username>`: how a person proves that a Matrix account on another server is theirs.
-//! Written from that account in a direct chat with the bot, it answers with the link code
-//! ([`mxbot_common::link`]) for that house user and that account, which the person enters in
-//! the identity provider's flow while logged in as that user. The code says whose it is, so a
-//! code someone is talked into handing over names the house user it would link to.
+//! Linking Matrix accounts on other servers to a person, inside Matrix (house-infra
+//! identity-review PLAN.md D-9). The links live in the house directory; this bot is the only
+//! one that writes them (`PUT /v1/people/{id}/matrix`, [`Links::set_matrix`]).
 //!
-//! Refused: house accounts (they belong to their person through the login), anything outside
-//! a direct chat (the code would be read by others), more than [`PER_HOUR`] codes per account
-//! and hour, and old messages (history a fresh store brings back). Without the key
-//! (`MATRIX_LINK_KEY`) the bot says linking is not set up. The code is never logged.
+//! * A person writes `!link @them:other.server` to the bot from their **house account**: the
+//!   homeserver vouches for the sender, and the house account's localpart is their username,
+//!   which names them in the directory's snapshot. Only active people in the groups whose
+//!   rooms the bot manages may link (not a guest, not a former resident).
+//! * The bot opens a private chat with that account and asks it to confirm with
+//!   `!link confirm <username>` (or refuse with `!link decline <username>`) within
+//!   [`EXPIRY`]. The confirmation counts only from that account itself, in its private chat
+//!   with the bot; then the bot writes the person's links and tells the house account.
+//! * `!link remove @x`, `!link prefer @x|house` (from the house account or a linked one;
+//!   `!link prefer` alone: the account it is written from), `!link cancel`, `!link` (what is
+//!   linked). Admins, in their admin chat: `!link set <username> @x`, `!link unset <username>
+//!   @x`, `!link prefer <username> @x|house`, without a confirmation.
 //!
-//! The same code also goes out without `!link`: a person who names the account in the
-//! provider's flow gets an invitation to that account and the code there
-//! ([`crate::link_delivery`]). Who may open a direct chat with the bot is mxbot-common's
-//! invite policy: the admins, members of `dm_rooms`, every account the directory knows as an
-//! active person's, and an account a person just asked to link.
+//! Guards: one open request per person (a new one replaces it), a request expires after
+//! [`EXPIRY`]; at most [`PER_PERSON_PER_DAY`] requests per person, [`PER_ACCOUNT_PER_DAY`]
+//! per external account whoever asks, [`PER_HOUR`] in all; an account declined is not asked
+//! again by the same person for a day; an account on the house's server, one already linked to
+//! someone else (the directory refuses it too: 409) and more than [`MAX_LINKED`] links are
+//! refused; everything only in a private chat with the bot. What the bot writes to an external
+//! account names only the asking username, never a name people edit themselves. Requests are
+//! kept in memory: a restart forgets them (the person asks again).
+//!
+//! People hear German (what the house speaks), admins English.
 
 use std::{
-    collections::HashMap,
-    sync::Mutex,
+    collections::{BTreeSet, HashMap},
     time::{Duration, SystemTime},
 };
 
-use mxbot_common::{link, matrix_sdk::ruma::OwnedUserId, matrix_sdk::ruma::UserId};
+use anyhow::Result;
+use mxbot_common::{
+    directory::{Directory, People, Person, Snapshot, Written},
+    matrix_sdk::ruma::{OwnedUserId, UserId},
+};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
 
-/// Environment variable with the key the bot shares with the identity provider.
-pub const KEY_ENV: &str = "MATRIX_LINK_KEY";
+use crate::engine::{AskAgain, Chat};
 
-/// Codes one account gets per hour.
-pub const PER_HOUR: usize = 5;
+/// The answer to `!link` anywhere but in the sender's private chat with the bot.
+pub const ELSEWHERE: &str = "🔒 `!link` bitte nur in einem Direktchat mit mir.";
 
+/// How long a request waits for the external account's confirmation.
+pub const EXPIRY: Duration = Duration::from_secs(30 * 60);
+
+/// Requests one person starts per 24 hours.
+pub const PER_PERSON_PER_DAY: usize = 5;
+
+/// Requests to confirm one external account gets per 24 hours, whoever asks.
+pub const PER_ACCOUNT_PER_DAY: usize = 3;
+
+/// Requests to confirm in all per hour.
+pub const PER_HOUR: usize = 30;
+
+/// Linked accounts one person may have.
+pub const MAX_LINKED: usize = 10;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
 const HOUR: Duration = Duration::from_secs(3600);
 
+/// How long the bot trusts its own last write over the snapshot (which may not show it yet).
+const KEEP_WRITTEN: Duration = Duration::from_secs(3600);
+
+/// The directory as linking needs it (the house directory; a fake in the tests).
+#[allow(async_fn_in_trait)]
+pub trait Links {
+    async fn snapshot(&self) -> Result<Snapshot>;
+    async fn set_matrix(
+        &self,
+        person: &str,
+        linked: &[OwnedUserId],
+        preferred: Option<&UserId>,
+    ) -> Result<Written>;
+}
+
+impl Links for Directory {
+    async fn snapshot(&self) -> Result<Snapshot> {
+        Directory::snapshot(self).await
+    }
+
+    async fn set_matrix(
+        &self,
+        person: &str,
+        linked: &[OwnedUserId],
+        preferred: Option<&UserId>,
+    ) -> Result<Written> {
+        Directory::set_matrix(self, person, linked, preferred).await
+    }
+}
+
+/// Which account `!link prefer` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The account the command is written from.
+    This,
+    House,
+    Account(OwnedUserId),
+}
+
+/// A `!link` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Show,
+    Start(OwnedUserId),
+    Confirm(String),
+    Decline(String),
+    Cancel,
+    Remove(OwnedUserId),
+    Prefer(Target),
+    /// Admins only.
+    Set(String, OwnedUserId),
+    Unset(String, OwnedUserId),
+    PreferFor(String, Target),
+    Usage,
+}
+
+/// `body` as a `!link` command; None when it is none.
+pub fn parse(body: &str) -> Option<Ask> {
+    let mut words = body.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("!link") {
+        return None;
+    }
+    let args: Vec<&str> = words.collect();
+    let id = |s: &str| UserId::parse(s).ok();
+    let name = |s: &str| s.to_lowercase();
+    let target = |s: &str| {
+        if s.eq_ignore_ascii_case("house") {
+            Some(Target::House)
+        } else {
+            id(s).map(Target::Account)
+        }
+    };
+    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let verb = lower.first().map(String::as_str);
+    Some(match (verb, args.as_slice()) {
+        (None | Some("help"), [] | [_]) => Ask::Show,
+        (Some(_), [a]) if a.starts_with('@') => id(a).map_or(Ask::Usage, Ask::Start),
+        (Some("confirm"), [_, u]) => Ask::Confirm(name(u)),
+        (Some("decline"), [_, u]) => Ask::Decline(name(u)),
+        (Some("cancel"), [_]) => Ask::Cancel,
+        (Some("remove"), [_, a]) => id(a).map_or(Ask::Usage, Ask::Remove),
+        (Some("prefer"), [_]) => Ask::Prefer(Target::This),
+        (Some("prefer"), [_, t]) => target(t).map_or(Ask::Usage, Ask::Prefer),
+        (Some("prefer"), [_, u, t]) => target(t).map_or(Ask::Usage, |t| Ask::PreferFor(name(u), t)),
+        (Some("set"), [_, u, a]) => id(a).map_or(Ask::Usage, |a| Ask::Set(name(u), a)),
+        (Some("unset"), [_, u, a]) => id(a).map_or(Ask::Usage, |a| Ask::Unset(name(u), a)),
+        _ => Ask::Usage,
+    })
+}
+
+/// A request waiting for the external account.
+#[derive(Clone, Debug)]
+struct Pending {
+    account: OwnedUserId,
+    at: SystemTime,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// By username: one per person.
+    pending: HashMap<String, Pending>,
+    /// Requests started (username, account, when), the last day: the limits.
+    started: Vec<(String, OwnedUserId, SystemTime)>,
+    /// (username, account) → when the account declined.
+    declined: HashMap<(String, OwnedUserId), SystemTime>,
+    /// By username: the links the bot wrote last, and when.
+    written: HashMap<String, (Vec<OwnedUserId>, Option<OwnedUserId>, SystemTime)>,
+}
+
+impl Inner {
+    fn tidy(&mut self, now: SystemTime) {
+        let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        self.pending.retain(|_, p| age(p.at) < EXPIRY);
+        self.started.retain(|(_, _, at)| age(*at) < DAY);
+        self.declined.retain(|_, at| age(*at) < DAY);
+        self.written.retain(|_, (_, _, at)| age(*at) < KEEP_WRITTEN);
+    }
+
+    /// The person's links and preference: the bot's own last write while it is recent (the
+    /// snapshot may not show it yet), else the snapshot's.
+    fn links(&self, person: &Person) -> (Vec<OwnedUserId>, Option<OwnedUserId>) {
+        match self.written.get(&person.username) {
+            Some((linked, preferred, _)) => (linked.clone(), preferred.clone()),
+            None => (
+                person.matrix.linked.clone(),
+                person.matrix.preferred.clone(),
+            ),
+        }
+    }
+
+    /// Whether `account` is linked to anyone but `person` (inactive people too: the directory
+    /// refuses it all the same).
+    fn linked_elsewhere(&self, people: &People, person: &Person, account: &UserId) -> bool {
+        people
+            .all()
+            .iter()
+            .filter(|p| p.username != person.username)
+            .any(|p| p.matrix.house == account || self.links(p).0.iter().any(|a| a == account))
+    }
+
+    /// Why `username` may not start a request for `account` now, if they may not.
+    fn limited(&self, username: &str, account: &UserId, now: SystemTime) -> Option<&'static str> {
+        let age = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        if self
+            .declined
+            .contains_key(&(username.to_owned(), account.to_owned()))
+        {
+            return Some("declined");
+        }
+        if self
+            .started
+            .iter()
+            .filter(|(u, _, _)| u == username)
+            .count()
+            >= PER_PERSON_PER_DAY
+        {
+            return Some("person");
+        }
+        if self.started.iter().filter(|(_, a, _)| a == account).count() >= PER_ACCOUNT_PER_DAY {
+            return Some("account");
+        }
+        if self
+            .started
+            .iter()
+            .filter(|(_, _, at)| age(*at) < HOUR)
+            .count()
+            >= PER_HOUR
+        {
+            return Some("all");
+        }
+        None
+    }
+}
+
+/// The desk: open requests and the limits, shared by every `!link`. One command at a time (a
+/// read of the directory and a write in between are one step).
 pub struct LinkDesk {
-    key: Option<Vec<u8>>,
-    /// The house's server: its accounts need no link.
-    house_server: String,
-    /// The flow where the code is entered.
-    choose_url: Option<String>,
-    /// Codes given per account, by when (the last hour).
-    given: Mutex<HashMap<OwnedUserId, Vec<SystemTime>>>,
+    /// The groups whose people may link (the groups the bot's rooms follow).
+    groups: BTreeSet<String>,
+    inner: Mutex<Inner>,
+}
+
+/// The person `sender` is: whose house account it is, or (with `linked`) whose link.
+fn person_of<'a>(people: &'a People, sender: &UserId, linked: bool) -> Option<&'a Person> {
+    people
+        .active()
+        .find(|p| p.matrix.house == sender)
+        .or_else(|| linked.then(|| people.owner_of(sender)).flatten())
 }
 
 impl LinkDesk {
-    pub fn new(key: Option<Vec<u8>>, house_server: &str, choose_url: Option<&str>) -> Self {
+    pub fn new(groups: BTreeSet<String>) -> Self {
         Self {
-            key: key.filter(|k| !k.is_empty()),
-            house_server: house_server.to_owned(),
-            choose_url: choose_url.map(str::to_owned),
-            given: Mutex::new(HashMap::new()),
+            groups,
+            inner: Mutex::new(Inner::default()),
         }
     }
 
-    /// The key from [`KEY_ENV`] (trimmed; unset or empty: linking is off).
-    pub fn from_env(house_server: &str, choose_url: Option<&str>) -> Self {
-        let key = std::env::var(KEY_ENV)
-            .ok()
-            .map(|k| k.trim().as_bytes().to_vec());
-        Self::new(key, house_server, choose_url)
+    fn may_link(&self, person: &Person) -> bool {
+        person.groups.iter().any(|g| self.groups.contains(g))
     }
 
-    pub fn enabled(&self) -> bool {
-        self.key.is_some()
-    }
-
-    /// The key (for the codes sent on link requests, [`crate::link_delivery`]).
-    pub fn key(&self) -> Option<&[u8]> {
-        self.key.as_deref()
-    }
-
-    /// Whether `body` is `!link` (with whatever follows).
-    pub fn asks(body: &str) -> bool {
-        body.split_whitespace()
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("!link"))
-    }
-
-    /// The answer to `body` from `sender`, when it is `!link`. `direct`: the room is the private
-    /// chat of the bot and `sender` (the one verdict). A `!link` older than [`crate::COMMAND_MAX_AGE`] never
-    /// comes here (the pipeline drops it).
-    pub fn answer(
+    /// The answer to `body` from `sender`, when it is `!link`. `direct`: the room is the
+    /// private chat of the bot and `sender`; `admin`: it is an admin's console. The bot writes
+    /// to the other accounts a request concerns through `chat`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer(
         &self,
+        dir: &impl Links,
+        chat: &impl Chat,
         sender: &UserId,
         body: &str,
         direct: bool,
+        admin: bool,
         now: SystemTime,
     ) -> Option<String> {
-        if !Self::asks(body) {
-            return None;
-        }
-        let mut words = body.split_whitespace();
-        words.next();
-        let args: Vec<&str> = words.collect();
+        let ask = parse(body)?;
         if !direct {
-            return Some(
-                "🔒 `!link` bitte nur in einem Direktchat mit mir: der Code ist nur für dich."
-                    .to_owned(),
-            );
+            return Some(ELSEWHERE.to_owned());
         }
-        if sender.server_name().as_str() == self.house_server {
-            return Some(format!(
-                "ℹ️ {sender} ist ein Hauskonto: es gehört über die Anmeldung schon zu dir und \
-                 braucht keinen Code. `!link` ist für Konten auf anderen Servern (etwa \
-                 matrix.org): schreib mir von dort."
-            ));
+        let admin_only = matches!(ask, Ask::Set(..) | Ask::Unset(..) | Ask::PreferFor(..));
+        if admin_only && !admin {
+            return Some(usage());
         }
-        let Some(key) = &self.key else {
-            return Some(
-                "⚠️ Das Verknüpfen von Matrix-Konten ist hier noch nicht eingerichtet. Bitte \
-                 frag die Admins."
-                    .to_owned(),
-            );
-        };
-        let username = match args.as_slice() {
-            [u] if is_username(u) => *u,
-            [u] if u.starts_with('@') => {
-                return Some(
-                    "Bitte deinen Benutzernamen der Hausanmeldung, keine Matrix-ID: \
-                     `!link <benutzername>`."
-                        .to_owned(),
-                )
-            }
-            _ => {
-                return Some(
-                    "Bitte mit deinem Benutzernamen der Hausanmeldung: `!link <benutzername>`."
-                        .to_owned(),
-                )
+        if matches!(ask, Ask::Usage) {
+            return Some(usage());
+        }
+        let mut inner = self.inner.lock().await;
+        inner.tidy(now);
+        let snapshot = match dir.snapshot().await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("!link: the directory: {e:#}");
+                return Some(if admin_only {
+                    format!("⚠️ The directory cannot be read now: {e:#}")
+                } else {
+                    "⚠️ Ich kann das Verzeichnis des Hauses gerade nicht lesen. Bitte versuch es \
+                     später noch einmal."
+                        .to_owned()
+                });
             }
         };
-        if !self.take_slot(sender, now) {
-            return Some(format!(
-                "⏳ Du hast in der letzten Stunde schon {PER_HOUR} Codes bekommen. Bitte \
-                 versuch es später noch einmal."
-            ));
-        }
-        let code = link::code(key, username, sender, link::slot_at(now));
-        let flow = match &self.choose_url {
-            Some(url) => format!("unter {url}"),
-            None => "im Anmeldeportal des Hauses (Matrix-Konten)".to_owned(),
+        let people = &snapshot.people;
+        let this = person_of(people, sender, true);
+        Some(match ask {
+            Ask::Show => self.show(&inner, people, sender),
+            Ask::Start(account) => {
+                self.start(&mut inner, chat, people, sender, account, now)
+                    .await
+            }
+            Ask::Confirm(username) => {
+                confirm(&mut inner, dir, chat, people, sender, &username, now).await
+            }
+            Ask::Decline(username) => {
+                decline(&mut inner, chat, people, sender, &username, now).await
+            }
+            Ask::Cancel => match person_of(people, sender, false) {
+                Some(p) if inner.pending.remove(&p.username).is_some() => {
+                    "Die offene Anfrage ist zurückgenommen.".to_owned()
+                }
+                _ => "Es gibt keine offene Anfrage.".to_owned(),
+            },
+            Ask::Remove(account) => {
+                let Some(person) = this.filter(|p| self.may_link(p)) else {
+                    return Some(not_yours());
+                };
+                let (mut linked, mut preferred) = inner.links(person);
+                if !linked.contains(&account) {
+                    return Some(format!("{account} ist nicht mit deinem Konto verknüpft."));
+                }
+                linked.retain(|a| *a != account);
+                if preferred.as_ref() == Some(&account) {
+                    preferred = None;
+                }
+                let done = format!("✅ {account} ist nicht mehr mit deinem Konto verknüpft.");
+                write(&mut inner, dir, person, linked, preferred, now, done, false).await
+            }
+            Ask::Prefer(target) => {
+                let Some(person) = this.filter(|p| self.may_link(p)) else {
+                    return Some(not_yours());
+                };
+                let target = match target {
+                    Target::This => Some(sender.to_owned()),
+                    Target::House => None,
+                    Target::Account(a) => Some(a),
+                };
+                prefer(&mut inner, dir, person, target, now, false).await
+            }
+            Ask::Set(username, account) => {
+                let Some(person) = people.by_username(&username).filter(|p| p.active) else {
+                    return Some(format!("No active person {username} in the directory."));
+                };
+                if let Some(why) = refuse_link(&inner, people, person, &account) {
+                    return Some(format!("Not linked: {why}."));
+                }
+                let (mut linked, preferred) = inner.links(person);
+                if linked.contains(&account) {
+                    return Some(format!("{account} is linked to {username} already."));
+                }
+                linked.push(account.clone());
+                info!(%username, %account, admin = %sender, "!link: an admin links an account");
+                let done = format!("✅ {account} is linked to {username}.");
+                write(&mut inner, dir, person, linked, preferred, now, done, true).await
+            }
+            Ask::Unset(username, account) => {
+                let Some(person) = people.by_username(&username) else {
+                    return Some(format!("No person {username} in the directory."));
+                };
+                let (mut linked, mut preferred) = inner.links(person);
+                if !linked.contains(&account) {
+                    return Some(format!("{account} is not linked to {username}."));
+                }
+                linked.retain(|a| *a != account);
+                if preferred.as_ref() == Some(&account) {
+                    preferred = None;
+                }
+                info!(%username, %account, admin = %sender, "!link: an admin unlinks an account");
+                let done = format!("✅ {account} is no longer linked to {username}.");
+                write(&mut inner, dir, person, linked, preferred, now, done, true).await
+            }
+            Ask::PreferFor(username, target) => {
+                let Some(person) = people.by_username(&username).filter(|p| p.active) else {
+                    return Some(format!("No active person {username} in the directory."));
+                };
+                let target = match target {
+                    Target::Account(a) => Some(a),
+                    Target::House | Target::This => None,
+                };
+                prefer(&mut inner, dir, person, target, now, true).await
+            }
+            Ask::Usage => usage(),
+        })
+    }
+
+    fn show(&self, inner: &Inner, people: &People, sender: &UserId) -> String {
+        let Some(person) = person_of(people, sender, true).filter(|p| self.may_link(p)) else {
+            return format!("{}\n\n{}", not_yours(), usage());
         };
-        Some(format!(
-            "🔗 Code für das Hauskonto **{username}** und dieses Konto ({sender}):\n\n\
-             **{code}**\n\n\
-             Gib ihn selbst {flow} ein, angemeldet als {username}. Er gilt 30 bis 60 Minuten.\n\n\
-             ⚠️ Nur selbst eingeben, an niemanden weitergeben: wer ihn hat, könnte dieses Konto \
-             mit dem Hauskonto {username} verknüpfen. Bist du nicht {username}, gib ihn nirgends \
-             ein."
-        ))
-    }
-
-    /// Counts a code for `sender` unless they had [`PER_HOUR`] in the last hour.
-    fn take_slot(&self, sender: &UserId, now: SystemTime) -> bool {
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.retain(|_, times| {
-            times.retain(|t| now.duration_since(*t).unwrap_or_default() < HOUR);
-            !times.is_empty()
-        });
-        let times = given.entry(sender.to_owned()).or_default();
-        if times.len() >= PER_HOUR {
-            return false;
-        }
-        times.push(now);
-        true
-    }
-}
-
-/// A login name as the identity provider takes it: letters, digits and `@ . + - _`, one word.
-fn is_username(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 150
-        && !s.starts_with('@')
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '+' | '-' | '_'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn id(s: &str) -> OwnedUserId {
-        UserId::parse(s).unwrap()
-    }
-
-    fn now() -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 * link::SLOT_SECONDS + 5)
-    }
-
-    fn desk() -> LinkDesk {
-        LinkDesk::new(
-            Some(b"test-key".to_vec()),
-            "house.org",
-            Some("https://login.example.org/if/flow/house-matrix-accounts/"),
+        let (linked, preferred) = inner.links(person);
+        let list = if linked.is_empty() {
+            "keine".to_owned()
+        } else {
+            linked
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let address = preferred.as_ref().unwrap_or(&person.matrix.house);
+        let pending = inner
+            .pending
+            .get(&person.username)
+            .map_or(String::new(), |p| {
+                format!(
+                    "\nOffene Anfrage: {} (wartet auf `!link confirm {}` von dort).",
+                    p.account, person.username
+                )
+            });
+        format!(
+            "🔗 Dein Hauskonto: {house}\nVerknüpfte Konten: {list}\nDort lade ich dich ein und \
+             schreibe dir: {address}{pending}\n\n{usage}",
+            house = person.matrix.house,
+            usage = usage(),
         )
     }
 
-    fn ask(d: &LinkDesk, who: &str, body: &str) -> Option<String> {
-        d.answer(&id(who), body, true, now())
-    }
-
-    #[test]
-    fn a_code_for_the_named_user_and_this_account() {
-        let a = ask(&desk(), "@anna:matrix.org", "!link anna").unwrap();
-        // the shared test vector: key test-key, anna, @anna:matrix.org, slot 1000000
-        assert!(a.contains("**W710-C4F3**"), "{a}");
-        assert_eq!(
-            link::code(
-                b"test-key",
-                "anna",
-                &id("@anna:matrix.org"),
-                link::slot_at(now())
-            ),
-            "W710-C4F3"
-        );
-        assert!(
-            a.contains("**anna**") && a.contains("@anna:matrix.org"),
-            "{a}"
-        );
-        assert!(a.contains("https://login.example.org/if/flow/house-matrix-accounts/"));
-        assert!(a.contains("Nur selbst eingeben"), "{a}");
-        // the username's case does not matter
-        assert!(ask(&desk(), "@anna:matrix.org", "!LINK Anna")
-            .unwrap()
-            .contains("W710-C4F3"));
-    }
-
-    #[test]
-    fn house_accounts_and_other_rooms_get_no_code() {
-        let d = desk();
-        let a = ask(&d, "@anna:house.org", "!link anna").unwrap();
-        assert!(a.contains("Hauskonto") && !a.contains("W710"), "{a}");
-        let a = d
-            .answer(&id("@anna:matrix.org"), "!link anna", false, now())
-            .unwrap();
-        assert!(a.contains("Direktchat") && !a.contains("W710"), "{a}");
-        // not ours
-        assert!(ask(&d, "@anna:matrix.org", "!linked anna").is_none());
-        assert!(ask(&d, "@anna:matrix.org", "hello").is_none());
-    }
-
-    #[test]
-    fn a_username_is_needed_and_no_matrix_id() {
-        let d = desk();
-        for body in ["!link", "!link anna ben", "!link an/na"] {
-            let a = ask(&d, "@anna:matrix.org", body).unwrap();
-            assert!(a.contains("!link <benutzername>"), "{body}: {a}");
+    async fn start(
+        &self,
+        inner: &mut Inner,
+        chat: &impl Chat,
+        people: &People,
+        sender: &UserId,
+        account: OwnedUserId,
+        now: SystemTime,
+    ) -> String {
+        let Some(person) = person_of(people, sender, false) else {
+            return "🏠 Neue Konten verknüpfst du von deinem Hauskonto aus (dem Matrix-Konto auf \
+                    dem Server des Hauses): schreib mir `!link @konto:server` von dort."
+                .to_owned();
+        };
+        if !self.may_link(person) {
+            return not_yours();
         }
-        let a = ask(&d, "@anna:matrix.org", "!link @anna:house.org").unwrap();
-        assert!(a.contains("keine Matrix-ID"), "{a}");
-    }
-
-    #[test]
-    fn five_codes_an_hour_per_account() {
-        let d = desk();
-        for _ in 0..PER_HOUR {
-            assert!(ask(&d, "@anna:matrix.org", "!link anna")
-                .unwrap()
-                .contains("W710"));
+        if let Some(why) = refuse_link(inner, people, person, &account) {
+            return format!("❌ {account} kann nicht verknüpft werden: {}.", german(why));
         }
-        let a = ask(&d, "@anna:matrix.org", "!link anna").unwrap();
-        assert!(a.contains("letzten Stunde") && !a.contains("W710"), "{a}");
-        // another account is not held up
-        assert!(ask(&d, "@ben:matrix.org", "!link ben")
-            .unwrap()
-            .contains("🔗"));
-        // an hour later again
-        let later = now() + HOUR;
-        let a = d
-            .answer(&id("@anna:matrix.org"), "!link anna", true, later)
-            .unwrap();
-        assert!(a.contains("🔗"), "{a}");
-    }
-
-    #[test]
-    fn without_the_key_linking_is_not_set_up() {
-        let d = LinkDesk::new(None, "house.org", None);
-        assert!(!d.enabled());
-        let a = ask(&d, "@anna:matrix.org", "!link anna").unwrap();
-        assert!(a.contains("nicht eingerichtet"), "{a}");
-        let d = LinkDesk::new(Some(Vec::new()), "house.org", None);
-        assert!(!d.enabled());
-        // without the flow's address it names the portal
-        let d = LinkDesk::new(Some(b"k".to_vec()), "house.org", None);
-        assert!(ask(&d, "@a:matrix.org", "!link a")
-            .unwrap()
-            .contains("Anmeldeportal"));
+        let (linked, _) = inner.links(person);
+        if linked.contains(&account) {
+            return format!("{account} ist schon mit deinem Konto verknüpft.");
+        }
+        if let Some(p) = inner.pending.get(&person.username) {
+            if p.account == account {
+                return format!(
+                    "⏳ Ich habe {account} schon gefragt: bestätige von dort mit `!link confirm \
+                     {}`.",
+                    person.username
+                );
+            }
+        }
+        if let Some(why) = inner.limited(&person.username, &account, now) {
+            info!(person = %person.username, %account, why, "!link: a request over its limit");
+            return match why {
+                "declined" => format!(
+                    "❌ {account} hat deine Anfrage abgelehnt. Frag morgen noch einmal, wenn es \
+                     ein Versehen war."
+                ),
+                _ => "⏳ Gerade sind zu viele Anfragen offen oder gestellt. Bitte versuch es \
+                      morgen noch einmal."
+                    .to_owned(),
+            };
+        }
+        let at_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let key = format!("link-ask:{}:{account}:{at_secs}", person.username);
+        inner
+            .started
+            .push((person.username.clone(), account.clone(), now));
+        match chat
+            .message_person(&account, &question(&person.username, &account), &key)
+            .await
+        {
+            Ok(()) => {
+                info!(person = %person.username, %account, "!link: asked the account to confirm");
+                inner.pending.insert(
+                    person.username.clone(),
+                    Pending {
+                        account: account.clone(),
+                        at: now,
+                    },
+                );
+                format!(
+                    "📨 Ich habe {account} eine Nachricht geschickt (eine Einladung in einen \
+                     Direktchat mit mir). Nimm sie dort an und antworte innerhalb von 30 Minuten \
+                     mit `!link confirm {}`.",
+                    person.username
+                )
+            }
+            Err(e) if e.is::<AskAgain>() => {
+                "⏳ Ich kann den Chat mit diesem Konto gerade nicht prüfen. Bitte versuch es \
+                 gleich noch einmal."
+                    .to_owned()
+            }
+            Err(e) => {
+                warn!(person = %person.username, %account, "!link: asking the account failed: {e:#}");
+                format!(
+                    "❌ Ich konnte {account} nicht erreichen. Stimmt die Matrix-ID, und nimmt \
+                     der Server Einladungen von hier an?"
+                )
+            }
+        }
     }
 }
+
+/// Why `account` cannot be linked to `person`, if it cannot.
+fn refuse_link(
+    inner: &Inner,
+    people: &People,
+    person: &Person,
+    account: &UserId,
+) -> Option<&'static str> {
+    if account.server_name() == person.matrix.house.server_name() {
+        return Some("it is on the house's server");
+    }
+    if inner.linked_elsewhere(people, person, account) {
+        return Some("it is linked to someone else");
+    }
+    if inner.links(person).0.len() >= MAX_LINKED {
+        return Some("the person has the most links there may be");
+    }
+    None
+}
+
+fn german(why: &str) -> &'static str {
+    match why {
+        "it is on the house's server" => "es ist ein Konto auf dem Server des Hauses",
+        "it is linked to someone else" => "es ist schon mit jemand anderem verknüpft",
+        _ => "du hast schon so viele verknüpfte Konten, wie es geben darf",
+    }
+}
+
+/// `!link confirm <username>` from the external account.
+async fn confirm(
+    inner: &mut Inner,
+    dir: &impl Links,
+    chat: &impl Chat,
+    people: &People,
+    sender: &UserId,
+    username: &str,
+    now: SystemTime,
+) -> String {
+    let open = inner
+        .pending
+        .get(username)
+        .filter(|p| p.account == sender)
+        .cloned();
+    let Some(request) = open else {
+        return format!(
+            "Es gibt keine offene Anfrage von {username} für dieses Konto (eine Anfrage gilt 30 \
+             Minuten)."
+        );
+    };
+    let Some(person) = people.by_username(username).filter(|p| p.active) else {
+        inner.pending.remove(username);
+        return "❌ Diese Person gibt es im Verzeichnis nicht mehr.".to_owned();
+    };
+    if let Some(why) = refuse_link(inner, people, person, sender) {
+        inner.pending.remove(username);
+        return format!(
+            "❌ Dieses Konto kann nicht verknüpft werden: {}.",
+            german(why)
+        );
+    }
+    let (mut linked, preferred) = inner.links(person);
+    if !linked.contains(&request.account) {
+        linked.push(request.account.clone());
+    }
+    let done = format!(
+        "✅ Dieses Konto ({sender}) ist jetzt mit {username} verknüpft. Soll ich dich künftig \
+         hier einladen und anschreiben? Dann schreib hier `!link prefer`."
+    );
+    let answer = write(inner, dir, person, linked, preferred, now, done, false).await;
+    if answer.starts_with('✅') {
+        inner.pending.remove(username);
+        let key = format!("link-done:{username}:{sender}:{}", secs(request.at));
+        let text = format!("✅ {sender} hat bestätigt und ist jetzt mit deinem Konto verknüpft.");
+        if let Err(e) = chat.message_person(&person.matrix.house, &text, &key).await {
+            info!(person = %username, "!link: telling the house account failed: {e:#}");
+        }
+    }
+    answer
+}
+
+/// `!link decline <username>` from the external account.
+async fn decline(
+    inner: &mut Inner,
+    chat: &impl Chat,
+    people: &People,
+    sender: &UserId,
+    username: &str,
+    now: SystemTime,
+) -> String {
+    let matches = inner
+        .pending
+        .get(username)
+        .is_some_and(|p| p.account == sender);
+    if !matches {
+        return format!("Es gibt keine offene Anfrage von {username} für dieses Konto.");
+    }
+    let request = inner.pending.remove(username).expect("checked");
+    inner
+        .declined
+        .insert((username.to_owned(), sender.to_owned()), now);
+    info!(person = %username, account = %sender, "!link: the account declined");
+    if let Some(person) = people.by_username(username) {
+        let key = format!("link-declined:{username}:{sender}:{}", secs(request.at));
+        let text = format!("❌ {sender} hat die Verknüpfung abgelehnt.");
+        if let Err(e) = chat.message_person(&person.matrix.house, &text, &key).await {
+            info!(person = %username, "!link: telling the house account failed: {e:#}");
+        }
+    }
+    format!("In Ordnung: dieses Konto wird nicht mit {username} verknüpft.")
+}
+
+/// Set `person`'s preferred account to `target` (None: the house account).
+async fn prefer(
+    inner: &mut Inner,
+    dir: &impl Links,
+    person: &Person,
+    target: Option<OwnedUserId>,
+    now: SystemTime,
+    admin: bool,
+) -> String {
+    let (linked, _) = inner.links(person);
+    let preferred = match target {
+        None => None,
+        Some(a) if a == person.matrix.house => None,
+        Some(a) if linked.contains(&a) => Some(a),
+        Some(a) => {
+            return if admin {
+                format!("{a} is not linked to {}.", person.username)
+            } else {
+                format!("{a} ist nicht mit deinem Konto verknüpft: verknüpfe es zuerst mit `!link {a}`.")
+            };
+        }
+    };
+    let address = preferred.as_ref().unwrap_or(&person.matrix.house).clone();
+    let done = if admin {
+        format!(
+            "✅ {} is now invited and written to at {address}.",
+            person.username
+        )
+    } else {
+        format!(
+            "✅ Ab jetzt lade ich dich mit {address} in die Räume des Hauses ein und schreibe dir \
+             dort. Deine anderen Konten bleiben noch eine Weile in den Räumen."
+        )
+    };
+    write(inner, dir, person, linked, preferred, now, done, admin).await
+}
+
+/// Write `person`'s links; `done` is the answer when the directory takes them.
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    inner: &mut Inner,
+    dir: &impl Links,
+    person: &Person,
+    linked: Vec<OwnedUserId>,
+    preferred: Option<OwnedUserId>,
+    now: SystemTime,
+    done: String,
+    admin: bool,
+) -> String {
+    match dir
+        .set_matrix(&person.id, &linked, preferred.as_deref())
+        .await
+    {
+        Ok(Written::Done) => {
+            info!(person = %person.username, linked = linked.len(), preferred = ?preferred, "!link: the links are written");
+            inner
+                .written
+                .insert(person.username.clone(), (linked, preferred, now));
+            done
+        }
+        Ok(refused) => {
+            warn!(person = %person.username, ?refused, "!link: the directory refused the links");
+            match (refused, admin) {
+                (Written::Conflict, true) => "❌ The directory refuses: an account is linked to someone else or on the house's server.".to_owned(),
+                (Written::Conflict, false) => "❌ Das Verzeichnis nimmt das nicht an: das Konto ist schon mit jemand anderem verknüpft oder liegt auf dem Server des Hauses.".to_owned(),
+                (Written::UnknownPerson, true) => "❌ The directory does not know the person.".to_owned(),
+                (Written::UnknownPerson, false) => "❌ Das Verzeichnis kennt dich nicht (mehr). Bitte frag die Admins.".to_owned(),
+                (_, true) => "❌ The directory refuses the preferred account.".to_owned(),
+                (_, false) => "❌ Das Verzeichnis nimmt das bevorzugte Konto nicht an.".to_owned(),
+            }
+        }
+        Err(e) => {
+            warn!(person = %person.username, "!link: writing the links failed: {e:#}");
+            if admin {
+                format!("⚠️ Nothing changed, the directory cannot be written now: {e:#}")
+            } else {
+                "⚠️ Das Verzeichnis ist gerade nicht erreichbar; nichts wurde geändert. Bitte \
+                 versuch es gleich noch einmal."
+                    .to_owned()
+            }
+        }
+    }
+}
+
+fn secs(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// What the external account is asked (German). It names only the username.
+fn question(username: &str, account: &UserId) -> String {
+    format!(
+        "🔗 Das Hauskonto `{username}` möchte dieses Konto ({account}) mit sich verknüpfen. Dann \
+         kann es die Bots des Hauses hier erreichen und einladen.\n\n\
+         Bist du das? Dann antworte hier innerhalb von 30 Minuten mit `!link confirm {username}`. \
+         Wenn nicht: `!link decline {username}`, oder antworte einfach nicht.\n\n\
+         ⚠️ Bestätige nur, wenn du selbst gerade darum gebeten hast."
+    )
+}
+
+fn not_yours() -> String {
+    "🏠 Ich kenne dieses Konto nicht als das einer Person, die hier wohnt. Schreib mir von deinem \
+     Hauskonto aus (dem Matrix-Konto auf dem Server des Hauses)."
+        .to_owned()
+}
+
+fn usage() -> String {
+    "**Matrix-Konten verknüpfen**\n\
+     - `!link @konto:server`: ein Konto auf einem anderen Server verknüpfen (von deinem \
+       Hauskonto aus); das Konto bestätigt mit `!link confirm <benutzername>`\n\
+     - `!link prefer @konto:server` oder `!link prefer house`: wo ich dich einlade und \
+       anschreibe (`!link prefer` allein: dieses Konto)\n\
+     - `!link remove @konto:server`: eine Verknüpfung lösen\n\
+     - `!link cancel`: eine offene Anfrage zurücknehmen\n\
+     - `!link`: was verknüpft ist"
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests;

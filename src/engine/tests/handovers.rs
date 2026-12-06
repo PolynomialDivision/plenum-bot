@@ -1,4 +1,4 @@
-//! Asking to choose an account, the handovers and the admins' notices (handovers.rs).
+//! The handovers and the admins' notices (handovers.rs).
 
 use super::*;
 use crate::engine::handovers::{
@@ -8,18 +8,22 @@ use crate::engine::handovers::{
 #[test]
 fn names_from_the_directory_stay_text_in_the_admins_notices() {
     const ODD: &str = "**eve**_[site](https://evil.example)";
-    let mut eve = unchosen("eve", &["subtenants"]);
+    let mut eve = resident("eve", &["subtenants"]);
     eve.username = ODD.into();
-    eve.choice = Choice::Account("@eve:elsewhere.example".try_into().unwrap());
+    eve.matrix.preferred = Some("@eve:elsewhere.example".try_into().unwrap());
     let account: OwnedUserId = "@eve:x".try_into().unwrap();
     let rooms: BTreeSet<String> = ["House".to_owned()].into();
     for text in [
         conflict_notice(&account, &[ODD, "ben"]),
         unreachable_notice(
-            &[unreachable_line(&eve, Contact::Unchosen, &rooms)].into(),
-            true,
+            &[unreachable_line(
+                &eve,
+                Contact::Invalid(Invalid::NotTheirs),
+                &rooms,
+            )]
+            .into(),
         ),
-        invalid_notice(&eve, Invalid::NotTheirs, None),
+        invalid_notice(&eve, Invalid::NotTheirs),
         deactivated_notice(&eve, &rooms),
     ] {
         let (html, mentions) = shown(&text);
@@ -30,9 +34,7 @@ fn names_from_the_directory_stay_text_in_the_admins_notices() {
 
 #[tokio::test]
 async fn only_the_chosen_account_is_invited_and_the_others_stay_for_the_handover() {
-    let mut e = managing(vec![house_with_group()]);
-    e.ask_to_choose = true;
-    e.choose_url = Some("https://login.x/flow/".into());
+    let e = managing(vec![house_with_group()]);
     // B joined with the house account on their own before choosing a link
     e.chat.members.lock().unwrap().extend([
         in_room("!house:x", "@plenum-bot:x", true),
@@ -41,13 +43,13 @@ async fn only_the_chosen_account_is_invited_and_the_others_stay_for_the_handover
     let people = || {
         vec![
             resident("z", &["residents"]),
-            // A: only the house account, nothing chosen
-            unchosen("a", &["residents"]),
+            // A: only the house account
+            resident("a", &["residents"]),
             // B: chose a link
-            linked(unchosen("b", &["residents"]), "@b:matrix.org", true),
+            linked(resident("b", &["residents"]), "@b:matrix.org", true),
             // C: two links and the house account, chose one
             linked(
-                linked(unchosen("c", &["residents"]), "@c:matrix.org", false),
+                linked(resident("c", &["residents"]), "@c:matrix.org", false),
                 "@c:example.org",
                 true,
             ),
@@ -60,22 +62,13 @@ async fn only_the_chosen_account_is_invited_and_the_others_stay_for_the_handover
         set_of(&[
             "@plenum-bot:x",
             "@z:x",
+            "@a:x",
             "@b:x",
             "@b:matrix.org",
             "@c:example.org"
         ])
     );
     assert!(e.chat.removed.lock().unwrap().is_empty());
-    // A is asked once, in German, at the house account, with the flow's address
-    let dms = asked(&e);
-    assert_eq!(dms.len(), 1, "{dms:?}");
-    assert_eq!(dms[0].0, "@a:x");
-    assert!(
-        dms[0].1.contains("https://login.x/flow/") && dms[0].1.contains("!link a"),
-        "{}",
-        dms[0].1
-    );
-    assert!(dms[0].1.contains("House plenum"), "{}", dms[0].1);
     // B hears at the chosen link that the house account goes after the handover
     let told = handover_dms(&e);
     assert_eq!(told.len(), 1, "{told:?}");
@@ -89,33 +82,24 @@ async fn only_the_chosen_account_is_invited_and_the_others_stay_for_the_handover
     sync(&e, house_read(people(), now), now).await;
     assert!(e.chat.removed.lock().unwrap().is_empty());
     assert_eq!(handover_dms(&e).len(), 2);
-    // nobody is invited twice, nor asked again within two weeks
+    // nobody is invited or told twice
     let invited = e.chat.members.lock().unwrap().len();
     let now = at(2026, 11, 4, 10, 0);
     sync(&e, house_read(people(), now), now).await;
     assert_eq!(e.chat.members.lock().unwrap().len(), invited);
-    assert_eq!(asked(&e).len(), 1);
     assert_eq!(handover_dms(&e).len(), 2);
-    // two weeks later: asked again, three times at most
-    for now in [
-        at(2026, 11, 5, 10, 0),
-        at(2026, 11, 19, 10, 0),
-        at(2026, 12, 3, 10, 0),
-    ] {
-        sync(&e, house_read(people(), now), now).await;
-    }
-    assert_eq!(asked(&e).len(), 3);
-    assert_eq!(e.state.lock().await.people.asked["u-a"].times, 3);
+    assert_eq!(
+        e.chat.dms.lock().unwrap().len(),
+        2,
+        "nobody else is written to"
+    );
 }
 
-/// A request to choose and a handover notice while the server cannot say whether the
-/// person's chat is private: not counted as tried (before: counted, the handover never
-/// told), both go out in the next round.
+/// A handover notice while the server cannot say whether the person's chat is private: not
+/// counted as told (before: counted, the handover never told), it goes out next round.
 #[tokio::test]
 async fn notices_to_people_whose_chat_the_server_cannot_judge_go_out_next_round() {
-    let mut e = managing(vec![house_with_group()]);
-    e.ask_to_choose = true;
-    e.choose_url = Some("https://login.x/flow/".into());
+    let e = managing(vec![house_with_group()]);
     // B joined with the house account before choosing a link: it goes after the handover
     e.chat.members.lock().unwrap().extend([
         in_room("!house:x", "@plenum-bot:x", true),
@@ -124,27 +108,19 @@ async fn notices_to_people_whose_chat_the_server_cannot_judge_go_out_next_round(
     let people = || {
         vec![
             resident("z", &["residents"]),
-            unchosen("a", &["residents"]),
-            linked(unchosen("b", &["residents"]), "@b:matrix.org", true),
+            resident("a", &["residents"]),
+            linked(resident("b", &["residents"]), "@b:matrix.org", true),
         ]
     };
-    *e.chat.unsure.lock().unwrap() = vec!["@a:x".into(), "@b:matrix.org".into()];
+    *e.chat.unsure.lock().unwrap() = vec!["@b:matrix.org".into()];
     let now = at(2026, 10, 22, 10, 0);
     sync(&e, house_read(people(), now), now).await;
-    assert!(asked(&e).is_empty());
     assert!(handover_dms(&e).is_empty());
 
     e.chat.unsure.lock().unwrap().clear();
     let now = at(2026, 10, 22, 10, 15);
     sync(&e, house_read(people(), now), now).await;
-    assert_eq!(asked(&e).len(), 1, "asked once the server can say");
     assert_eq!(handover_dms(&e).len(), 1, "told once the server can say");
-    assert_eq!(e.state.lock().await.people.asked["u-a"].times, 1);
-}
-
-/// The requests to choose an account: (account, text).
-fn asked(e: &Engine<FakeWiki, FakeChat>) -> Vec<(String, String)> {
-    dms_keyed(e, "members-ask:")
 }
 
 /// The notices of a handover: (account, text).
@@ -173,30 +149,29 @@ fn accept(e: &Engine<FakeWiki, FakeChat>, room: &str, account: &str) {
 }
 
 #[tokio::test]
-async fn without_ask_to_choose_nobody_is_written_to() {
+async fn a_person_without_links_is_invited_at_the_house_account_and_not_written_to() {
     let e = managing(vec![house_with_group()]);
     let now = at(2026, 10, 22, 10, 0);
     sync(
         &e,
-        house_read(vec![unchosen("a", &["residents"])], now),
+        house_read(vec![resident("a", &["residents"])], now),
         now,
     )
     .await;
     assert!(e.chat.dms.lock().unwrap().is_empty());
-    assert!(members_of(&e, "!house:x").is_empty());
+    assert_eq!(members_of(&e, "!house:x"), set_of(&["@a:x"]));
 }
 
 #[tokio::test]
 async fn person_h_switching_keeps_the_old_account_for_the_handover_and_back_again() {
-    let mut e = managing(vec![house_with_group()]);
-    e.choose_url = Some("https://login.x/flow/".into());
+    let e = managing(vec![house_with_group()]);
     e.chat
         .members
         .lock()
         .unwrap()
         .push(in_room("!house:x", "@h:x", false));
     let before = linked(resident("h", &["residents"]), "@h:matrix.org", false);
-    let after = linked(unchosen("h", &["residents"]), "@h:matrix.org", true);
+    let after = linked(resident("h", &["residents"]), "@h:matrix.org", true);
     let now = at(2026, 10, 22, 10, 0);
     sync(&e, house_read(vec![before.clone()], now), now).await;
     assert_eq!(members_of(&e, "!house:x"), set_of(&["@h:x"]));
@@ -216,7 +191,7 @@ async fn person_h_switching_keeps_the_old_account_for_the_handover_and_back_agai
         "Dein Konto für die Hausräume ist jetzt @h:matrix.org",
         "@h:x bleibt noch bis spätestens 21.11.2026, 09:15 Uhr in House plenum",
         "Nimm die Einladung an @h:matrix.org an: 7 Tage danach",
-        "„Matrix-Konten“ (https://login.x/flow/)",
+        "schreib `!link` in einem Direktchat mit mir (@plenum-bot:x)",
     ] {
         assert!(told[0].1.contains(part), "{part}: {}", told[0].1);
     }
@@ -245,7 +220,7 @@ async fn person_h_switching_keeps_the_old_account_for_the_handover_and_back_agai
     assert_eq!(removed.len(), 1);
     assert_eq!(
         removed[0].2,
-        "Ersetzt durch dein gewähltes Konto @h:matrix.org (Einstellungen → Matrix-Konten)"
+        "Ersetzt durch dein gewähltes Konto @h:matrix.org (`!link` im Direktchat mit mir)"
     );
     assert!(!overview(&e, now).await.contains("Handovers"));
     // back to the house account: invited again, the link hands over, told again
@@ -279,7 +254,7 @@ async fn a_handover_goes_on_after_a_restart_and_is_told_once() {
         in_room("!house:x", "@h:x", false),
         in_room("!house:x", "@h:matrix.org", false),
     ]);
-    let people = || vec![linked(unchosen("h", &["residents"]), "@h:matrix.org", true)];
+    let people = || vec![linked(resident("h", &["residents"]), "@h:matrix.org", true)];
     let start = at(2026, 10, 22, 10, 0);
     sync(&t.engine, house_read(people(), start), start).await;
     assert!(t.engine.chat.removed.lock().unwrap().is_empty());
@@ -329,7 +304,7 @@ async fn the_upgrade_invites_the_chosen_account_again_and_says_so() {
         .lock()
         .unwrap()
         .push(in_room("!house:x", "@h:x", false));
-    let h = || vec![linked(unchosen("h", &["residents"]), "@h:matrix.org", true)];
+    let h = || vec![linked(resident("h", &["residents"]), "@h:matrix.org", true)];
     let start = at(2026, 10, 22, 10, 0);
     house_round(&e, h(), start).await;
     assert_eq!(
@@ -384,7 +359,7 @@ async fn a_chosen_account_that_cannot_be_invited_never_costs_the_old_one() {
         .lock()
         .unwrap()
         .push(in_room("!house:x", "@h:x", false));
-    let h = || vec![linked(unchosen("h", &["residents"]), "@h:matrix.org", true)];
+    let h = || vec![linked(resident("h", &["residents"]), "@h:matrix.org", true)];
     let start = at(2026, 10, 22, 10, 0);
     house_round(&e, h(), start).await;
     let told = handover_dms(&e);
@@ -434,7 +409,7 @@ async fn many_handovers_ending_at_once_wait_for_an_admin() {
             .iter()
             .map(|n| {
                 linked(
-                    unchosen(n, &["residents"]),
+                    resident(n, &["residents"]),
                     &format!("@{n}:matrix.org"),
                     true,
                 )
@@ -465,13 +440,12 @@ async fn an_unusable_choice_and_a_claimed_account_change_nothing_and_the_admins_
         in_room("!house:x", "@shared:matrix.org", false),
         in_room("!house:x", "@i:x", false),
     ]);
-    let mut i = unchosen("i", &["residents"]);
-    i.choice = Choice::Account("@i:matrix.org".try_into().unwrap()); // not one of theirs
+    let i = unusable("i", &["residents"]);
     let people = || {
         vec![
             i.clone(),
             linked(resident("j", &["residents"]), "@shared:matrix.org", false),
-            linked(unchosen("k", &[]), "@shared:matrix.org", false),
+            linked(resident("k", &[]), "@shared:matrix.org", false),
         ]
     };
     for minutes in [0, 15] {
@@ -493,12 +467,13 @@ async fn an_unusable_choice_and_a_claimed_account_change_nothing_and_the_admins_
     );
     assert!(
         notes[1].contains("1 person cannot be invited")
-            && notes[1].contains("- i (their choice cannot be used): House plenum"),
+            && notes[1].contains("- i (their preferred account cannot be used): House plenum"),
         "{}",
         notes[1]
     );
     assert!(
-        notes[2].contains("i chose @i:matrix.org") && notes[2].contains("one of their links"),
+        notes[2].contains("i prefers @i:matrix.org")
+            && notes[2].contains("not one of their linked accounts"),
         "{}",
         notes[2]
     );
@@ -541,19 +516,29 @@ async fn a_claimed_account_nobody_here_belongs_to_goes() {
 #[tokio::test]
 async fn the_admins_hear_who_cannot_be_invited_when_the_list_grows() {
     let e = managing(vec![house_with_group(), kitchen()]);
+    // the list of who cannot be invited (each unusable preference is told on its own too)
+    let lists = |e: &Engine<FakeWiki, FakeChat>| -> Vec<String> {
+        admin_notes(e)
+            .into_iter()
+            .filter(|n| n.contains("cannot be invited"))
+            .collect()
+    };
     let mut people = vec![
-        unchosen("a", &["residents", "kitchen-floor-1"]),
-        unchosen("b", &["residents"]),
+        unusable("a", &["residents", "kitchen-floor-1"]),
+        unusable("b", &["residents"]),
     ];
     let now = at(2026, 10, 22, 10, 0);
     sync(&e, house_read(people.clone(), now), now).await;
-    let notes = admin_notes(&e);
+    let notes = lists(&e);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
         notes[0].contains("2 people cannot be invited")
-            && notes[0].contains("- a (has not chosen): House plenum, Kitchen plenum 1st floor")
-            && notes[0].contains("- b (has not chosen): House plenum")
-            && notes[0].contains("ask_to_choose` is off"),
+            && notes[0].contains(
+                "- a (their preferred account cannot be used): House plenum, Kitchen plenum 1st \
+                 floor"
+            )
+            && notes[0].contains("- b (their preferred account cannot be used): House plenum")
+            && notes[0].contains("`!link prefer`"),
         "{}",
         notes[0]
     );
@@ -563,12 +548,12 @@ async fn the_admins_hear_who_cannot_be_invited_when_the_list_grows() {
     people[1] = resident("b", &["residents"]);
     let now = at(2026, 10, 22, 10, 30);
     sync(&e, house_read(people.clone(), now), now).await;
-    assert_eq!(admin_notes(&e).len(), 1);
+    assert_eq!(lists(&e).len(), 1);
     // c is new: the whole list again
-    people.push(unchosen("c", &["residents"]));
+    people.push(unusable("c", &["residents"]));
     let now = at(2026, 10, 22, 10, 45);
     sync(&e, house_read(people.clone(), now), now).await;
-    let notes = admin_notes(&e);
+    let notes = lists(&e);
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(
         notes[1].contains("2 people cannot be invited") && notes[1].contains("- c ("),
@@ -582,15 +567,22 @@ async fn the_admins_hear_who_cannot_be_invited_when_the_list_grows() {
         .collect();
     let now = at(2026, 10, 22, 11, 0);
     sync(&e, house_read(chose, now), now).await;
-    assert_eq!(admin_notes(&e).len(), 2);
+    assert_eq!(lists(&e).len(), 2);
     let now = at(2026, 10, 23, 11, 0);
     sync(
         &e,
-        house_read(vec![unchosen("a", &["residents"])], now),
+        house_read(vec![unusable("a", &["residents"])], now),
         now,
     )
     .await;
-    assert_eq!(admin_notes(&e).len(), 3);
+    assert_eq!(lists(&e).len(), 3);
+}
+
+/// Someone whose preferred account is none of theirs (`@<name>:matrix.org`, not linked).
+fn unusable(name: &str, groups: &[&str]) -> DirPerson {
+    let mut p = resident(name, groups);
+    p.matrix.preferred = Some(format!("@{name}:matrix.org").as_str().try_into().unwrap());
+    p
 }
 
 #[tokio::test]

@@ -379,8 +379,8 @@ fn a_subtenant_without_a_kitchen_yet_may_ask_for_a_link_and_write_to_the_bot() {
             resident("guest", &["guests"]),
         ]);
         let groups = e.managed_groups();
-        // who may write to the bot (`DmAccounts::follow`) and ask for a code
-        // (`Directory::link_requests`: active people in one of the groups)
+        // who may write to the bot (`DmAccounts::follow`) and link accounts (`linking`: active
+        // people in one of the groups)
         let known = mxbot_common::rooms::known_accounts(&people, &groups);
         let mut asks: Vec<String> = people
             .active()
@@ -443,7 +443,7 @@ async fn the_admins_hear_of_the_end_of_a_stay_once_per_stage() {
     }
     assert_eq!(
         stays(&t.engine),
-        ["members-stay:u-sub:2026-11-30:soon:2026-11-16"]
+        ["members-stay:sub:2026-11-30:soon:2026-11-16"]
     );
     let text = t.engine.chat.admin_notes.lock().unwrap()[0].1.clone();
     assert!(
@@ -476,7 +476,7 @@ async fn the_admins_hear_of_the_end_of_a_stay_once_per_stage() {
     sync(&t.engine, read(people(nov30, true), &groups, now), now).await;
     assert_eq!(
         stays(&t.engine),
-        ["members-stay:u-sub:2026-11-30:today:2026-11-30"]
+        ["members-stay:sub:2026-11-30:today:2026-11-30"]
     );
     // still active two days later: overdue, once; nobody is removed for it
     for d in [2, 3] {
@@ -649,7 +649,7 @@ async fn a_deactivated_person_is_removed_and_the_admins_told_once() {
     sync(&e, house_read(people(), now), now).await;
     assert_eq!(removed_from(&e, "!house:x"), ["@f:x", "@f:x"]);
     assert_eq!(admin_notes(&e).len(), 1);
-    assert!(e.state.lock().await.people.deactivated.contains("u-f"));
+    assert!(e.state.lock().await.people.deactivated.contains("f"));
 }
 
 #[tokio::test]
@@ -917,17 +917,17 @@ async fn the_mass_removal_guard_at_its_edges() {
 async fn a_restart_between_rounds_repeats_nothing() {
     let mut t = setup(vec![house_with_group(), kitchen()]);
     t.engine.me = Some("@plenum-bot:x".try_into().unwrap());
-    t.engine.ask_to_choose = true;
-    t.engine.choose_url = Some("https://login.x/flow/".into());
     t.engine.chat.members.lock().unwrap().extend([
         in_room("!house:x", "@old:x", false),
+        in_room("!house:x", "@u:x", false),
         in_room("!k1:x", "@a:x", false),
     ]);
+    // u's handover is told once
     let people = || {
         vec![
             resident("a", &["residents", "kitchen-floor-1"]),
             resident("b", &["residents", "kitchen-floor-1"]),
-            unchosen("u", &["residents"]),
+            linked(resident("u", &["residents"]), "@u:matrix.org", true),
         ]
     };
     let now = at(2026, 10, 22, 10, 0);
@@ -942,8 +942,6 @@ async fn a_restart_between_rounds_repeats_nothing() {
     assert!(saved.rooms.contains_key("!house:x") && saved.rooms.contains_key("!k1:x"));
     restart(&mut t).await;
     t.engine.me = Some("@plenum-bot:x".try_into().unwrap());
-    t.engine.ask_to_choose = true;
-    t.engine.choose_url = Some("https://login.x/flow/".into());
     *t.engine.chat.members.lock().unwrap() = members.clone();
     let now = at(2026, 10, 22, 10, 15);
     sync(&t.engine, house_read(people(), now), now).await;
@@ -959,8 +957,8 @@ async fn mentions_go_to_the_chosen_account_else_the_house_account() {
     let mut gone = resident("gone", &[]);
     gone.active = false;
     e.set_people(&People::new(vec![
-        linked(unchosen("ben", &[]), "@ben:matrix.org", true),
-        linked(unchosen("anna", &[]), "@anna:matrix.org", false),
+        linked(resident("ben", &[]), "@ben:matrix.org", true),
+        linked(resident("anna", &[]), "@anna:matrix.org", false),
         gone,
     ]));
     assert_eq!(

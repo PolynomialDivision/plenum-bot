@@ -20,39 +20,29 @@ shares with another plenum too), the wiki still follows the group, and `!members
 room as not managed. Per managed room, from one read of the
 directory:
 
-- **invited**: the account each member *chose* for the house (`matrix_preferred`: their house
-  account or a link they verified), once; who leaves on their own is not invited again while
-  the account stays theirs, a failed invitation is tried again a day later. While another
-  account of the member is in the room (a handover is due) and the chosen one is not, it is
-  invited once more per handover, even if it was invited before (declined, or joined and
-  left: an older bot's invitation, say). Nobody who has not
-  chosen is invited: with `ask_to_choose` the bot writes to them (house account and verified
-  links, German, at most three times, two weeks apart) where to choose (`choose_url`), in
-  their private chat with the bot (a direct chat the bot finds private: both joined, nobody
-  else, encrypted; or one it opened that waits for them to join; else a new encrypted one
-  inviting them; while the server cannot say, the
-  next round);
-- **kept**: one account per member, the one they chose; while they have not chosen (or their
-  choice cannot be used), every account the directory knows as theirs (the house account,
-  their links in `matrix_ids`). The house's bots and `keep`, and the room's admins
-  (power level 100), always;
-- **handed over**: a member's other accounts in the room once they chose one (the house
-  account that joined on its own, an older choice, a link an admin entered) stay until
-  `handover_days` (7) after the bot first saw the chosen account *joined* there, at most
-  `handover_max_days` (30) after it first saw the choice there (each at most 365); then they
+- **invited**: each member's address: the account they *prefer* (`matrix.preferred` in the
+  directory, one of their linked accounts), else their house account; once. Who leaves on their
+  own is not invited again while the account stays theirs, a failed invitation is tried again a
+  day later. While another account of the member is in the room (a handover is due) and the
+  address is not, it is invited once more per handover, even if it was invited before
+  (declined, or joined and left). Nobody is invited for a member whose preferred account
+  cannot be used (not linked to them, or claimed twice);
+- **kept**: one account per member, their address; while it cannot be used, every account the
+  directory knows as theirs (the house account and their links). The house's bots and `keep`,
+  and the room's admins (power level 100), always;
+- **handed over**: a member's other accounts in the room once their address changed (the house
+  account after they prefer a link, an older preference, a link an admin entered) stay until
+  `handover_days` (7) after the bot first saw the address *joined* there, at most
+  `handover_max_days` (30) after it first saw the change there (each at most 365); then they
   are removed like anyone else's (counted against the limit below, held the same way), with
-  the reason "Ersetzt durch dein gewähltes Konto @… (Einstellungen → Matrix-Konten)", but only
-  while the chosen account is in the room (joined, or invited): a handover never removes a
-  member's last account there. When the chosen account is neither (its invitation failed, or
-  it declined or left after the handover's own invitation) the other accounts stay, as the
-  member's recognised accounts they are, and `!members` says why. Once per choice the bot
-  writes to the chosen account (German: which account stays, which ones go by when, in which
-  rooms, whether an invitation waits for it or it is not in a room yet, where to change it;
-  whatever `ask_to_choose` says, since this follows the member's own choice); if that fails,
-  `!members` still lists it. A new choice starts a new
-  handover, and an account given up is invited again when it is chosen again. The first
-  round with this image starts every handover then, so nobody goes before the grace; who
-  already chose a link while the house account is still in a room hears of it then;
+  the reason "Ersetzt durch dein gewähltes Konto @… (`!link` im Direktchat mit mir)", but only
+  while the address is in the room (joined, or invited): a handover never removes a member's
+  last account there. When the address is neither (its invitation failed, or it declined or
+  left after the handover's own invitation) the other accounts stay, and `!members` says why.
+  Once per change the bot writes to the address (German: which account stays, which ones go
+  by when, in which rooms, whether an invitation waits for it, and that `!link` changes it); if
+  that fails, `!members` still lists it. A new change starts a new handover, and an account
+  given up is invited again when it is preferred again;
 - **removed**: everyone else (a kick; the bot never bans, deactivates or changes power levels);
 - **left alone**: an account two people claim, in a room where one of them belongs (neither
   invited nor removed); where none of them belongs it goes like anyone else's. The admins hear
@@ -67,24 +57,25 @@ plan's digest (8 hex digits over its accounts), and `!members confirm <plenum ke
 <digest>` there carries that very plan out once and answers with the accounts it removed;
 another digest (or none) confirms nothing and shows the plan held and its digest (a changed plan
 is held anew; a plan that shrinks within the limit goes by itself). The admins also hear once
-about a member whose choice cannot be used (not theirs, unverified, claimed twice), about an
-account two people claim, and about a deactivated person removed from a room (their Matrix
-account is still active: offboarding is a human step). They get one list of everyone who cannot
-be invited (not chosen, or an unusable choice: their username and the rooms they would be
-invited to) and again whenever someone is added to it; with `ask_to_choose` off nobody else
-tells those people, so switch it on together with this image. Every notice's transaction key
+about a member whose preferred account cannot be used (not linked to them, claimed twice),
+about an account two people claim, and about a deactivated person removed from a room (their
+Matrix account is still active: offboarding is a human step). They get one list of everyone who
+cannot be invited (their username and the rooms they would be invited to) and again whenever
+someone is added to it. What the bot keeps per person (notices, handovers, stays) is keyed by
+the username, which never changes, not by the directory's id. Every notice's transaction key
 names its episode (the hold's digest and since when, or the day it was found): the homeserver
 drops a key it has seen before, so a recurring notice would otherwise be lost. Only who lives here counts in a team's group: a plenum with access `members` or
 `private` requires the house plenum's group by default (`require_group`, `""` for none), so a
-former resident still in a kitchen's group is neither kept nor invited. The directory token
-needs to view users and groups.
+former resident still in a kitchen's group is neither kept nor invited. The directory is the
+house directory's contract v1 (`GET /v1/snapshot`, full view: people with their Matrix
+accounts; mxbot-common `directory`); its token (`DIRECTORY_TOKEN`) must also be allowed to
+write the links (`PUT /v1/people/{id}/matrix`).
 
 **Subtenants.** People who live here for a while (house-infra's `subtenants` group,
 docs/HOUSE-DIRECTORY.md) get their own kitchen and nothing of the house plenum. With
 `[members] subtenant_groups = ["subtenants"]` a kitchen (access `members`) that requires the
-house plenum's group takes its members in one of these groups too: they are invited with their
-chosen account (asked to choose like everyone, may link accounts and write `!link`, as members
-of a managed group, also while they are only in `subtenants` and their kitchen's group comes
+house plenum's group takes its members in one of these groups too: they are invited at their
+address (may link accounts with `!link`, as members of a managed group, also while they are only in `subtenants` and their kitchen's group comes
 later), kept, and removed once they are in neither (moved out to
 `former-residents`). The house plenum's room follows its own group (`residents`) alone, and a
 private plenum (finance) keeps requiring the house's group only, so subtenants are never
@@ -94,8 +85,7 @@ kitchen's is edited by its group and read by the house group (`residents`), the 
 by the house group only, so a subtenant edits their kitchen's calendar and sees no other
 (`calendar.rs`). Unset (the default): only the house plenum's group counts, as before.
 
-**The end of a stay.** An admin may set `stay_until` ("YYYY-MM-DD"; `[directory]
-stay_until_attribute`) on anyone in the directory, typically a subtenant. The admins hear of
+**The end of a stay.** An admin may set `stay_until` ("YYYY-MM-DD") on anyone in the directory, typically a subtenant. The admins hear of
 it in their direct chats with the bot `[members] stay_reminder_days` (14, 1–365) before it, on
 the day (or the day after, when the bot was down that day), and once more when the person
 still lives here more than a day after it ("overdue"); each once per person and date (kept in
@@ -106,52 +96,41 @@ removed date, a deactivated or a deleted person is forgotten. The day is the bot
 ones. A stay is over once the person is in none of the living groups (the house plenum's group
 and `subtenant_groups`; moved out to `former-residents`, their user still active): no reminder,
 not listed. Nothing else follows from it: nobody is locked out or removed; the directory's groups
-decide that. An unreadable value is ignored (debug log), never a failed read.
+decide that.
 
-Mentions in the summaries (`@Name` in the wiki) ping the person's chosen account, else their
-house account: a mention is no invitation.
+Mentions in the summaries (`@Name` in the wiki) ping the person's address: a mention is no
+invitation.
 
-**Linking another account.** From an account on another server, `!link <username>` in a private
-chat with the bot (just the two, encrypted; while the server cannot say, a little later; anywhere
-else it says where) answers with the link code for that house user and that account
-(mxbot-common `link`), to be entered in the identity provider's flow (`choose_url`) while
-logged in as that user. House accounts are refused, five codes per account and hour, old
-messages are ignored, and the code is never logged. The key is `MATRIX_LINK_KEY` in the
-environment; without it the bot answers that linking is not set up.
+**Linking another account** (`linking.rs`). The links live in the house directory and only this
+bot writes them. All of it happens in a private chat with the bot (just the two, encrypted;
+while the server cannot say, a little later; anywhere else it says where):
 
-**Link requests from the settings.** A person who names an account in the flow without a code
-gets a link request (`[directory] link_request_attribute`, `matrix_link_request`: `{"id",
-"at"}`). With `[directory]` and `MATRIX_LINK_KEY` the bot reads the requests every 20 s
-(Authentik filtered to the users with one), and for each fresh one (younger than 30 minutes)
-opens a direct chat with that account (an existing private one, else a new encrypted one
-inviting it; one that waits for the account to join is taken, not a second one; while the server
-cannot say whether the existing one is private, none, and it asks again next round) saying which house login asked ("🔗 Die Haus-Anmeldung `<login>` möchte dieses
-Matrix-Konto `…` verknüpfen"), and once the account has joined sends the code of the current
-slot, the same as `!link` gives. The account may be anyone's, so the messages name only the
-login (as code, which the person cannot change), never the name they show (which they edit
-themselves). Only the people in the groups whose rooms the bot manages (the plenums' `group`
-and `require_group`) may ask: a guest's or a former resident's request is not read. Not
-served: an account on the house's server, one linked to the person already, one another
-active person claims (from the bot's own full read of the directory every `refresh_minutes`),
-a request withdrawn or replaced meanwhile. At most 5 deliveries per person a day, 3 a day to
-one account (whoever asks) and 30 an hour in all (more are skipped: logged, counted in the
-status file); an account that has not joined within 30 minutes, or Matrix failing 5 times, is
-given up, never retried (the person asks again). Every request taken up is in
-`store/state.json` (`link_requests`, a day long, saved before the invitation), so a restart
-sends nothing twice; refused and skipped requests are one record per person (the newest, with
-how many it stands for), so a script asking every minute does not grow the file. The code is
-in the message only. Status file: task `link requests` (the directory down, unreachable,
-timing out or answering 5xx/429, is `unavailable`, never unhealthy; a refused token or an
-answer the bot cannot read is `failed`, unhealthy after its time), queue `link_codes` (waiting
-for their account), gauges `link_codes_skipped`, `link_codes_gave_up` (the last day). The same
-holds for the task `room members`. When Authentik refuses the link-request filter (400), the
-bot reads every active user instead for the rest of its run (one warning).
+| Command | From | What |
+|---|---|---|
+| `!link` | any of the person's accounts | what is linked, where they are invited, the open request |
+| `!link @them:other.server` | the house account | asks that account (a new private chat) to confirm |
+| `!link confirm <username>` / `!link decline <username>` | the asked account itself | links it (the house account hears of it) / refuses |
+| `!link cancel` | the house account | withdraws the open request |
+| `!link prefer [@account\|house]` | the house account or a linked one | where the bot invites and writes to them (alone: the account it is written from) |
+| `!link remove @account` | the house account or a linked one | unlinks it (preferred: back to the house account) |
+
+The house account names the person: the homeserver vouches for the sender, its localpart is the
+username. Only active people in the groups whose rooms the bot manages may link. One open
+request per person (a new one replaces it), 30 minutes to confirm; at most 5 requests per
+person a day, 3 a day to one account (whoever asks), 30 an hour in all; an account that
+declined is not asked again by the same person that day. Refused: an account on the house's
+server, one linked to anyone else (the directory refuses it too: 409), more than 10 links. The
+message to the other account names only the username, never the name people edit themselves.
+Requests are kept in memory only: a restart forgets them (the person asks again).
+
+Admins, in their direct chat with the bot (no confirmation): `!link set <username> <account>`,
+`!link unset <username> <account>`, `!link prefer <username> <account>|house`.
 
 **Who may open a direct chat with the bot**: the admins, `[security] allowed_inviters` and
-members of `dm_rooms` as before, and with link requests served also every account the
-directory recognises as an active person's in the groups whose rooms the bot manages (house
-account and links, while the bot's last full read is fresh; not a guest's or a former
-resident's) and the account of a fresh link request (for 30 minutes). Such a chat is kept only
+members of `dm_rooms` as before, and with `[directory]` also every account the directory
+recognises as an active person's in the groups whose rooms the bot manages (house account and
+links, while the bot's last read is fresh; not a guest's or a former resident's). An account
+asked to confirm a link is in a chat the bot opened. Such a chat is kept only
 while it is the bot and that account alone, encrypted; a non-admin can only use `!link` in it.
 Direct-chat invites that came while the bot was down wait for its first read of the directory
 instead of being rejected. The bot's own room (where `!plenum` shows every plenum) is known by
@@ -193,8 +172,8 @@ container's `TZ`.
 
 In an admin's direct chat with the bot: `!plenum` (every plenum), `!members` (the held
 removals and their digests, the running handovers and their end dates, the stays that end soon
-or are overdue), `!members confirm <plenum key|room> <digest>`. In a direct chat from an account on another
-server: `!link <username>`.
+or are overdue), `!members confirm <plenum key|room> <digest>`, `!link set|unset|prefer
+<username> …`. Everyone, in a direct chat: `!link` (above).
 
 Several plenums in one room: the key goes along, `!top kitchen-floor-1 dishwasher` (in a room
 with one plenum its key is no key: `!top house rules` is the topic "house rules"). Commands

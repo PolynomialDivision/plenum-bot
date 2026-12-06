@@ -53,7 +53,7 @@ pub struct Told {
     pub stages: BTreeSet<Stage>,
 }
 
-/// Per person (the directory's id): what the admins were told ([`Told`]).
+/// Per person (their username): what the admins were told ([`Told`]).
 pub type Memory = BTreeMap<String, Told>;
 
 /// The stage of a stay ending on `until`, on `today`, with the reminder `days_before`; None
@@ -81,7 +81,7 @@ impl Reminder<'_> {
     pub fn key(&self, today: NaiveDate) -> String {
         format!(
             "members-stay:{}:{}:{}:{today}",
-            self.person.id,
+            self.person.username,
             self.until,
             self.stage.word()
         )
@@ -113,7 +113,7 @@ pub fn due<'a>(
             let until = person.stay_until?;
             let stage = stage(until, today, days_before)?;
             let done = told
-                .get(&person.id)
+                .get(&person.username)
                 .is_some_and(|t| t.until == until && t.stages.contains(&stage));
             (!done).then_some(Reminder {
                 person,
@@ -127,9 +127,9 @@ pub fn due<'a>(
 /// `told` in line with a read: a person who is gone, deactivated, without a date or with another
 /// date than the one they were told about is forgotten (another date starts again).
 pub fn tidy(told: &mut Memory, people: &People) {
-    told.retain(|id, t| {
+    told.retain(|name, t| {
         people
-            .by_id(id)
+            .by_username(name)
             .is_some_and(|p| p.active && p.stay_until == Some(t.until))
     });
 }
@@ -137,7 +137,7 @@ pub fn tidy(told: &mut Memory, people: &People) {
 /// The admins were told `reminder`.
 pub fn record(told: &mut Memory, reminder: &Reminder) {
     let entry = told
-        .entry(reminder.person.id.clone())
+        .entry(reminder.person.username.clone())
         .or_insert_with(|| Told {
             until: reminder.until,
             stages: BTreeSet::new(),
@@ -249,7 +249,7 @@ pub fn overview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mxbot_common::directory::Choice;
+    use mxbot_common::directory::Matrix;
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -260,17 +260,19 @@ mod tests {
             id: format!("u-{name}"),
             username: name.into(),
             name: String::new(),
+            email: None,
             active,
-            accounts: Vec::new(),
             groups: if active {
                 ["subtenants".to_owned(), "kitchen-floor-3".to_owned()].into()
             } else {
                 BTreeSet::new()
             },
-            house: None,
-            links: Vec::new(),
-            choice: Choice::None,
             stay_until: until,
+            matrix: Matrix {
+                house: format!("@{name}:h").as_str().try_into().unwrap(),
+                linked: Vec::new(),
+                preferred: None,
+            },
         }
     }
 
@@ -441,7 +443,7 @@ mod tests {
         assert!(text.contains("Nothing happens by itself"), "{text}");
         assert_eq!(
             soon.key(today),
-            "members-stay:u-sub:2026-11-30:soon:2026-11-26"
+            "members-stay:sub:2026-11-30:soon:2026-11-26"
         );
         let overdue = due.iter().find(|r| r.stage == Stage::Overdue).unwrap();
         let text = notice(overdue, today);

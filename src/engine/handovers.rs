@@ -1,13 +1,13 @@
-//! What people and the admins hear after a members' round: the request to choose an
-//! account, the handover of a person's other accounts, and the admins' notices about
-//! accounts (claimed twice, unusable, not invitable, deactivated).
+//! What people and the admins hear after a members' round: the handover of a person's other
+//! accounts, and the admins' notices about accounts (claimed twice, unusable, not invitable,
+//! deactivated). Everything is keyed by the person's username.
 
 use super::*;
 
 impl<W: Wiki, C: Chat> Engine<W, C> {
-    /// After the rooms: ask who has no usable account to choose one (`ask_to_choose`), tell
-    /// who chose an account until when their other accounts stay (once per handover, at the
-    /// chosen account), and tell the admins once about a choice that cannot be used, an
+    /// After the rooms: tell each person with outgoing accounts until when these stay (once
+    /// per handover, at their address), and tell the admins once about a preference that
+    /// cannot be used, an
     /// account two people claim, who cannot be invited (the list, again when someone is added
     /// to it) and deactivated people still in a room. Every notice's key names its episode
     /// (the day it was found, what it is about, when a handover began), since the homeserver
@@ -41,13 +41,13 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
         let lines: BTreeSet<String> = unreachable
             .iter()
-            .filter_map(|(id, rooms)| {
-                let person = people.by_id(id)?;
+            .filter_map(|(name, rooms)| {
+                let person = people.by_username(name)?;
                 Some(unreachable_line(person, people.contact(person), rooms))
             })
             .collect();
         if st.people.unreachable_is_news(&lines) {
-            let text = unreachable_notice(&lines, self.ask_to_choose && self.choose_url.is_some());
+            let text = unreachable_notice(&lines);
             let key = format!("members-unreachable:{}:{day}", membership::digest(&lines));
             match self.chat.tell_admins(&text, &key).await {
                 Ok(()) => st.people.record_unreachable(lines),
@@ -57,80 +57,51 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             // shrunk or the same: remembered, so who comes back is news again
             st.people.record_unreachable(lines);
         }
-        for (id, rooms) in unreachable {
-            let Some(person) = people.by_id(id) else {
+        for name in unreachable.keys() {
+            let Some(person) = people.by_username(name) else {
                 continue;
             };
-            if let Contact::Invalid(why) = people.contact(person) {
-                if !st.people.invalid.contains(id) {
-                    let text = invalid_notice(person, why, self.choose_url.as_deref());
-                    let chosen = match &person.choice {
-                        Choice::Account(a) => a.to_string(),
-                        _ => "malformed".to_owned(),
-                    };
-                    match self
-                        .chat
-                        .tell_admins(&text, &format!("members-invalid:{id}:{chosen}:{day}"))
-                        .await
-                    {
-                        Ok(()) => {
-                            st.people.invalid.insert(id.clone());
-                        }
-                        Err(e) => {
-                            warn!(person = %person.username, "Members: telling the admins failed: {e:#}")
-                        }
-                    }
-                }
-            }
-            let Some(url) = self.choose_url.as_deref().filter(|_| self.ask_to_choose) else {
+            let Contact::Invalid(why) = people.contact(person) else {
                 continue;
             };
-            if !st.people.may_ask(id, now) {
+            if st.people.invalid.contains(name) {
                 continue;
             }
-            // every account of theirs (house account and links): where they read
-            let to: Vec<&UserId> = people.accounts(person).collect();
-            let times = st.people.asked.get(id).map_or(0, |a| a.times);
-            let text = choose_message(person, rooms, url, self.me.as_deref());
-            let mut later = false;
-            for account in &to {
-                let key = format!("members-ask:{id}:{times}:{day}:{account}");
-                match self.chat.message_person(account, &text, &key).await {
-                    Ok(()) => {
-                        info!(person = %person.username, %account, "Members: asked to choose an account")
-                    }
-                    Err(e) if e.is::<AskAgain>() => {
-                        info!(person = %person.username, %account, "Members: asking to choose waits for the next round: {e:#}");
-                        later = true;
-                    }
-                    Err(e) => {
-                        info!(person = %person.username, %account, "Members: asking to choose failed: {e:#}")
-                    }
+            let text = invalid_notice(person, why);
+            let preferred = person
+                .matrix
+                .preferred
+                .as_ref()
+                .map_or_else(|| person.matrix.house.to_string(), ToString::to_string);
+            match self
+                .chat
+                .tell_admins(&text, &format!("members-invalid:{name}:{preferred}:{day}"))
+                .await
+            {
+                Ok(()) => {
+                    st.people.invalid.insert(name.clone());
                 }
-            }
-            // counted when tried: an account that does not exist yet is not asked every round;
-            // one the server could not judge is asked again next round (the others drop the
-            // same key again)
-            if !later {
-                st.people.record_asked(id, now);
+                Err(e) => {
+                    warn!(person = %person.username, "Members: telling the admins failed: {e:#}")
+                }
             }
         }
-        for (id, news) in handovers {
-            if !st.people.handover_is_news(id, &news.chosen) {
+        for (name, news) in handovers {
+            if !st.people.handover_is_news(name, &news.chosen) {
                 continue;
             }
-            let Some(person) = people.by_id(id) else {
+            let Some(person) = people.by_username(name) else {
                 continue;
             };
             let text = handover_message(
                 person,
                 news,
                 self.grace.after_join,
-                self.choose_url.as_deref(),
+                self.me.as_deref(),
                 self.tz,
             );
             let key = format!(
-                "members-handover:{id}:{}:{}",
+                "members-handover:{name}:{}:{}",
                 news.chosen,
                 news.since.to_rfc3339()
             );
@@ -150,23 +121,23 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             }
             // told when tried, like asking: an account that cannot be written to is not tried
             // every round
-            st.people.record_handover(id, &news.chosen);
+            st.people.record_handover(name, &news.chosen);
         }
-        for (id, rooms) in deactivated {
-            if st.people.deactivated.contains(id) {
+        for (name, rooms) in deactivated {
+            if st.people.deactivated.contains(name) {
                 continue;
             }
-            let Some(person) = people.by_id(id) else {
+            let Some(person) = people.by_username(name) else {
                 continue;
             };
             let text = deactivated_notice(person, rooms);
             let key = format!(
-                "members-deactivated:{id}:{}:{day}",
+                "members-deactivated:{name}:{}:{day}",
                 membership::digest(rooms)
             );
             match self.chat.tell_admins(&text, &key).await {
                 Ok(()) => {
-                    st.people.deactivated.insert(id.clone());
+                    st.people.deactivated.insert(name.clone());
                 }
                 Err(e) => {
                     warn!(person = %person.username, "Members: telling the admins failed: {e:#}")
@@ -203,7 +174,7 @@ pub(super) fn conflict_notice(account: &UserId, names: &[&str]) -> String {
     format!(
         "⚠️ **Members:** {account} is a Matrix account of {names} in the directory. It counts \
          for none of them: it is not invited, and stays only in rooms one of them belongs in. \
-         Take it off the person whose account it is not (the link, or their chosen account).",
+         Take it off the person whose account it is not (`!link unset <username> <account>`).",
         names = names
             .iter()
             .map(|name| crate::minutes::literal(name))
@@ -219,8 +190,8 @@ pub(super) fn unreachable_line(
     rooms: &BTreeSet<String>,
 ) -> String {
     let why = match contact {
-        Contact::Invalid(_) => "their choice cannot be used",
-        _ => "has not chosen",
+        Contact::Invalid(_) => "their preferred account cannot be used",
+        Contact::Chosen(_) => "no usable account",
     };
     format!(
         "{} ({why}): {}",
@@ -230,16 +201,11 @@ pub(super) fn unreachable_line(
 }
 
 /// Who is wanted in a room but cannot be invited, for the admins.
-pub(super) fn unreachable_notice(lines: &BTreeSet<String>, asking: bool) -> String {
-    let asked = if asking {
-        "I ask each of them to choose (`ask_to_choose`)."
-    } else {
-        "Nobody asks them: `[members] ask_to_choose` is off (house-infra matrix.yml, plenum-bot's \
-         `members`), so tell them, or switch it on."
-    };
+pub(super) fn unreachable_notice(lines: &BTreeSet<String>) -> String {
     format!(
         "📭 **Members: {n} {people} cannot be invited** to the rooms they belong in until \
-         they choose their Matrix account (where they are already, they stay). {asked}\n{list}",
+         their preferred Matrix account can be used (where they are already, they stay). They \
+         choose another with `!link prefer` in a direct chat with me.\n{list}",
         n = lines.len(),
         people = if lines.len() == 1 { "person" } else { "people" },
         list = lines
@@ -250,24 +216,19 @@ pub(super) fn unreachable_notice(lines: &BTreeSet<String>, asking: bool) -> Stri
     )
 }
 
-pub(super) fn invalid_notice(
-    person: &mxbot_common::directory::Person,
-    why: Invalid,
-    url: Option<&str>,
-) -> String {
-    let chosen = match &person.choice {
-        Choice::Account(id) => id.to_string(),
-        _ => "something that is no Matrix ID".to_owned(),
-    };
+pub(super) fn invalid_notice(person: &mxbot_common::directory::Person, why: Invalid) -> String {
+    let chosen = person
+        .matrix
+        .preferred
+        .as_ref()
+        .unwrap_or(&person.matrix.house);
     let why = match why {
-        Invalid::Malformed => "it is no Matrix ID",
-        Invalid::NotTheirs => "it is neither their house account nor one of their links",
+        Invalid::NotTheirs => "it is not one of their linked accounts",
         Invalid::Conflict => "another active person claims it too",
     };
-    let fix = url.map_or(String::new(), |u| format!(" ({u})"));
     format!(
-        "⚠️ **Members:** {user} chose {chosen} as their Matrix account, which cannot be used: \
-         {why}. Nobody new is invited for them until they choose again{fix}.",
+        "⚠️ **Members:** {user} prefers {chosen} as their Matrix account, which cannot be used: \
+         {why}. Nobody new is invited for them until that is fixed (`!link prefer`).",
         user = crate::minutes::literal(&person.username),
     )
 }
@@ -276,7 +237,7 @@ pub(super) fn deactivated_notice(
     person: &mxbot_common::directory::Person,
     rooms: &BTreeSet<String>,
 ) -> String {
-    let accounts: Vec<&str> = person.accounts.iter().map(|a| a.as_str()).collect();
+    let accounts: Vec<&str> = person.accounts().map(|a| a.as_str()).collect();
     format!(
         "🚪 **Members:** {user} is deactivated in the directory and goes out of {rooms} (held \
          removals once confirmed). Their Matrix account ({accounts}) is still active: logging \
@@ -296,12 +257,12 @@ fn german_list(items: &[&str]) -> String {
     }
 }
 
-/// What a person who chose an account hears once per handover, at that account (German).
+/// What a person hears once per handover, at their address (German).
 fn handover_message(
     person: &mxbot_common::directory::Person,
     news: &HandoverNews,
     after_join: Duration,
-    url: Option<&str>,
+    me: Option<&UserId>,
     tz: Tz,
 ) -> String {
     let name = if person.name.trim().is_empty() {
@@ -315,7 +276,7 @@ fn handover_message(
         1 => "einen Tag".to_owned(),
         n => format!("{n} Tage"),
     };
-    let fix = url.map_or(String::new(), |u| format!(" ({u})"));
+    let bot = me.map_or("mir".to_owned(), |m| format!("mir ({m})"));
     let join = match (news.pending, news.waiting) {
         (true, true) => format!(
             " Nimm die Einladung an {chosen} an: {days} danach ist der Wechsel dort fertig \
@@ -345,8 +306,7 @@ fn handover_message(
     format!(
         "🔁 Hallo {name}! Dein Konto für die Hausräume ist jetzt {chosen}. {old} {stays} noch \
          bis spätestens {until} in {rooms}, danach nur noch {chosen}.{join}{missing}\n\n\
-         Willst du ein anderes Konto nutzen, ändere es in den Einstellungen unter \
-         „Matrix-Konten“{fix}.",
+         Willst du ein anderes Konto nutzen, schreib `!link` in einem Direktchat mit {bot}.",
         chosen = news.chosen,
         old = german_list(&accounts),
         stays = if accounts.len() == 1 {
@@ -359,34 +319,5 @@ fn handover_message(
             .with_timezone(&tz)
             .format("%-d.%-m.%Y, %H:%M Uhr"),
         rooms = german_list(&rooms),
-    )
-}
-
-/// The request to choose an account (German: what the house speaks).
-fn choose_message(
-    person: &mxbot_common::directory::Person,
-    rooms: &BTreeSet<String>,
-    url: &str,
-    me: Option<&UserId>,
-) -> String {
-    let name = if person.name.trim().is_empty() {
-        person.username.as_str()
-    } else {
-        person.name.trim()
-    };
-    let house = person
-        .house
-        .as_ref()
-        .map_or(String::new(), |h| format!(" ({h})"));
-    let bot = me.map_or("mich".to_owned(), |m| format!("mich ({m})"));
-    format!(
-        "👋 Hallo {name}! Damit dich die Bots des Hauses in deine Räume einladen können \
-         ({rooms}), wähle bitte einmal dein Matrix-Konto fürs Haus:\n\n{url}\n\n\
-         Dort nimmst du dein Hauskonto{house} oder ein anderes Konto, das du vorher verknüpfst: \
-         schreib dazu von diesem anderen Konto aus `!link {username}` an {bot} und gib den Code \
-         dort ein.\n\n\
-         Bis du gewählt hast, lade ich dich in keinen Raum neu ein; wo du schon bist, bleibst du.",
-        rooms = rooms.iter().cloned().collect::<Vec<_>>().join(", "),
-        username = person.username,
     )
 }

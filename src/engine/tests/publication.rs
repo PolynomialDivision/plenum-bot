@@ -15,13 +15,15 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         id: "u-ben".into(),
         username: "ben".into(),
         name: "Ben Berg".into(),
+        email: None,
         active: true,
-        accounts: vec![house.clone()],
         groups: Default::default(),
-        house: Some(house),
-        links: Vec::new(),
-        choice: Choice::None,
         stay_until: None,
+        matrix: mxbot_common::directory::Matrix {
+            house,
+            linked: Vec::new(),
+            preferred: None,
+        },
     }]));
     let now = at(2026, 10, 20, 12, 0);
     let a = e

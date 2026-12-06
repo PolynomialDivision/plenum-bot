@@ -1,7 +1,7 @@
 use super::fakes::*;
 use super::*;
 use chrono::{Datelike, TimeZone};
-use mxbot_common::directory::{Link, Person as DirPerson};
+use mxbot_common::directory::{Matrix, Person as DirPerson};
 
 mod areas;
 mod close;
@@ -231,37 +231,30 @@ fn shown(markdown: &str) -> (String, serde_json::Value) {
 
 // ── The rooms' members (`crate::membership`) ─────────────────────────────────
 
-/// Someone in the directory who has not chosen an account: house account `@<name>:x`.
-fn unchosen(name: &str, groups: &[&str]) -> DirPerson {
-    let house: OwnedUserId = format!("@{name}:x").as_str().try_into().unwrap();
+/// Someone in the directory: house account `@<name>:x`, no links (so it is their address).
+fn resident(name: &str, groups: &[&str]) -> DirPerson {
     DirPerson {
         id: format!("u-{name}"),
         username: name.into(),
         name: String::new(),
+        email: None,
         active: true,
-        accounts: vec![house.clone()],
         groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-        house: Some(house),
-        links: Vec::new(),
-        choice: Choice::None,
         stay_until: None,
+        matrix: Matrix {
+            house: format!("@{name}:x").as_str().try_into().unwrap(),
+            linked: Vec::new(),
+            preferred: None,
+        },
     }
 }
 
-/// Someone who chose their house account.
-fn resident(name: &str, groups: &[&str]) -> DirPerson {
-    let mut p = unchosen(name, groups);
-    p.choice = Choice::Account(p.accounts[0].clone());
-    p
-}
-
-/// `p` with a link, chosen or not.
-fn linked(mut p: DirPerson, account: &str, chosen: bool) -> DirPerson {
+/// `p` with a link, preferred or not.
+fn linked(mut p: DirPerson, account: &str, preferred: bool) -> DirPerson {
     let id: OwnedUserId = account.try_into().unwrap();
-    p.accounts.push(id.clone());
-    p.links.push(Link { id: id.clone() });
-    if chosen {
-        p.choice = Choice::Account(id);
+    p.matrix.linked.push(id.clone());
+    if preferred {
+        p.matrix.preferred = Some(id);
     }
     p
 }
@@ -271,7 +264,7 @@ fn read(people: Vec<DirPerson>, groups: &[&str], at: DateTime<Utc>) -> Snapshot 
     Snapshot {
         people: People::new(people),
         groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-        read_at: at.into(),
+        generated_at: at.into(),
     }
 }
 

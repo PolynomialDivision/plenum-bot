@@ -7,17 +7,17 @@
 //! * **wanted**: the active people in one of the room's groups who are in one of its required
 //!   groups too ([`Rule`]: a kitchen's room requires that its people live here, `residents` or
 //!   `subtenants`);
-//! * **invite**: the chosen account ([`Contact::Chosen`]) of each wanted person, unless it is in
+//! * **invite**: the address ([`Contact::Chosen`]: the preferred account, or the house account
+//!   when they prefer none) of each wanted person, unless it is in
 //!   the room (joined or invited), the bot invited it before (who leaves on their own is not
 //!   invited again while the account stays theirs), or its invitation failed less than a day
 //!   ago. One exception: while another account of the person is in the room (a handover is
 //!   due), a chosen account that is not there is invited again once per handover
 //!   ([`Handover::invited`]), even if it was invited before (an invitation declined, or joined
-//!   and left), so the handover does not end with the person outside. Nobody is invited who
-//!   has not chosen: they are [`Plan::unreachable`], and the bot asks them to choose
-//!   ([`Notices`]);
-//! * **keep**: one account per person and room. A wanted person who chose keeps only the
-//!   chosen account; their other recognised accounts in the room (the house account that
+//!   and left), so the handover does not end with the person outside. Nobody is invited for
+//!   whom the directory serves an unusable preference: they are [`Plan::unreachable`], and
+//!   the admins are told ([`Notices`]);
+//! * **keep**: one account per person and room. A wanted person keeps only their address; their other recognised accounts in the room (the house account that
 //!   joined on its own, an older chosen account, a link an admin entered) are **outgoing**:
 //!   kept during a [`Handover`], then removed like any other account. The handover ends
 //!   [`Grace::after_join`] (7 days) after the bot first saw the chosen account *joined* in the
@@ -31,7 +31,7 @@
 //!   removes a person's last account there. When the chosen account is neither (its invitation
 //!   failed, or it was declined or left after the handover's own invitation), the outgoing
 //!   accounts stay, as the recognised accounts of the same person they are, and `!members`
-//!   shows why ([`Handover::presence`]). A wanted person without a usable choice keeps every
+//!   shows why ([`Handover::presence`]). A wanted person without a usable address keeps every
 //!   recognised account: there is nothing to hand over to;
 //! * **remove**: who is in the room and not kept, unless it is the bot, a kept account or a
 //!   room admin (power level 100);
@@ -53,6 +53,9 @@
 //! handover began, the day a condition was found), never only who it is about. A person with
 //! outgoing accounts hears once per handover which account stays and until when
 //! ([`Notices::handover`]).
+//!
+//! What is kept per person is keyed by their username (permanent and unique in the directory),
+//! never by the directory's id, so a change of the identity provider changes none of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -69,12 +72,6 @@ pub use mxbot_common::membership::{digest, removal_limit};
 
 /// How long a failed invitation (an account that does not exist yet) waits.
 pub const RETRY_FAILED: Duration = Duration::hours(24);
-
-/// How long a person who has not chosen an account waits for the next request to choose.
-pub const ASK_EVERY: Duration = Duration::days(14);
-
-/// How often a person is asked to choose at most.
-pub const ASK_AT_MOST: u32 = 3;
 
 /// How long a [`Handover`] lasts by default: a week after the chosen account joined.
 pub const HANDOVER_AFTER_JOIN: Duration = Duration::days(7);
@@ -144,7 +141,7 @@ pub struct Remembered {
     /// Removals held for being too many at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
-    /// Per wanted person who chose (the directory's id): since when the bot sees that choice
+    /// Per wanted person (their username): since when the bot sees that choice
     /// here, and since when the chosen account is joined ([`Plan::handover`]). Not written
     /// while empty; an older bot ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -357,7 +354,7 @@ impl std::fmt::Display for Skip {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Removal {
     pub account: OwnedUserId,
-    /// The id of the deactivated person whose account it is, when nobody active owns it.
+    /// The username of the deactivated person whose account it is, when nobody active owns it.
     pub deactivated: Option<String>,
     /// An outgoing account whose handover is over: the account its person chose instead.
     pub replaced_by: Option<OwnedUserId>,
@@ -372,15 +369,15 @@ pub struct Plan {
     /// In the room and in conflict with a wanted person among its claimants: neither invited
     /// nor removed.
     pub frozen: Vec<OwnedUserId>,
-    /// Ids of the wanted people without a usable chosen account, sorted.
+    /// Usernames of the wanted people without a usable address, sorted.
     pub unreachable: Vec<String>,
-    /// The accounts that may stay: the chosen account of each wanted person who chose, every
-    /// recognised account of one who has not, and the outgoing accounts in the room whose
+    /// The accounts that may stay: the address of each wanted person, every recognised
+    /// account of one without a usable address, and the outgoing accounts in the room whose
     /// handover runs.
     pub tolerated: BTreeSet<OwnedUserId>,
-    /// The room's handovers after this round, per wanted person who chose (the directory's
-    /// id): what the bot keeps in [`Remembered::handover`]. Those of people no longer wanted
-    /// or no longer with a usable choice are gone.
+    /// The room's handovers after this round, per wanted person (their username): what the
+    /// bot keeps in [`Remembered::handover`]. Those of people no longer wanted or no longer
+    /// with a usable address are gone.
     pub handover: BTreeMap<String, Handover>,
     /// Who is in the room but the bot and the kept accounts: what [`removal_limit`] is a
     /// share of.
@@ -401,12 +398,12 @@ fn known(snapshot: &Snapshot, group: &str) -> bool {
     snapshot.has_group(group) || snapshot.people.members(group).next().is_some()
 }
 
-/// The active people a room with `rules` is for, by id.
+/// The active people a room with `rules` is for, by username.
 pub fn wanted<'a>(people: &'a People, rules: &'a [Rule]) -> BTreeMap<&'a str, &'a Person> {
     rules
         .iter()
         .flat_map(|rule| people.members(&rule.group).filter(move |p| rule.admits(p)))
-        .map(|p| (p.id.as_str(), p))
+        .map(|p| (p.username.as_str(), p))
         .collect()
 }
 
@@ -450,7 +447,7 @@ pub fn plan(
                 // the same choice goes on; a new one (or none remembered yet) starts now
                 let mut h = remembered
                     .handover
-                    .get(&person.id)
+                    .get(&person.username)
                     .filter(|h| h.chosen == account.as_str())
                     .cloned()
                     .unwrap_or_else(|| Handover::new(&account, now));
@@ -485,15 +482,15 @@ pub fn plan(
                 // chosen account is not in the room: never the person's last account here
                 let kept = now < h.until(grace) || h.presence == Presence::Absent;
                 for other in people.accounts(person).filter(|a| *a != account) {
-                    outgoing.insert(other, (person.id.as_str(), account.clone(), kept));
+                    outgoing.insert(other, (person.username.as_str(), account.clone(), kept));
                 }
                 tolerated.insert(account);
-                handover.insert(person.id.clone(), h);
+                handover.insert(person.username.clone(), h);
             }
-            Contact::Unchosen | Contact::Invalid(_) => {
+            Contact::Invalid(_) => {
                 // nothing to hand over to: every account of theirs stays
                 tolerated.extend(people.accounts(person).map(UserId::to_owned));
-                unreachable.push(person.id.clone());
+                unreachable.push(person.username.clone());
             }
         }
     }
@@ -502,8 +499,10 @@ pub fn plan(
     let mut remove = Vec::new();
     for m in current.iter().filter(ours) {
         // claimed by two or more active people: frozen while one of them is wanted here
-        let claimants = || people.active().filter(|p| p.accounts.contains(&m.id));
-        if people.is_conflict(&m.id) && claimants().any(|p| wanted.contains_key(p.id.as_str())) {
+        let claimants = || people.claimants(&m.id);
+        if people.is_conflict(&m.id)
+            && claimants().any(|p| wanted.contains_key(p.username.as_str()))
+        {
             frozen.push(m.id.clone());
         } else if m.admin {
             // a room admin stays, also as an outgoing account (so nobody is told otherwise)
@@ -528,8 +527,8 @@ pub fn plan(
                     people
                         .all()
                         .iter()
-                        .find(|p| !p.active && p.accounts.contains(&m.id))
-                        .map(|p| p.id.clone())
+                        .find(|p| !p.active && p.accounts().any(|a| *a == m.id))
+                        .map(|p| p.username.clone())
                 })
                 .flatten();
             remove.push(Removal {
@@ -644,9 +643,8 @@ pub fn gate(
     }
 }
 
-/// Where a mention or a message to `person` goes: their chosen account, else their house
-/// account (the first account no one else claims). A mention is no invitation: it may name
-/// an account that has not chosen to be the contact.
+/// Where a mention or a message to `person` goes: their address, else (an unusable preference)
+/// the first of their accounts no one else claims.
 pub fn address(people: &People, person: &Person) -> Option<OwnedUserId> {
     match people.contact(person) {
         Contact::Chosen(id) => Some(id),
@@ -654,13 +652,10 @@ pub fn address(people: &People, person: &Person) -> Option<OwnedUserId> {
     }
 }
 
-/// What the bot told whom, per person id (the directory's `uuid`, which never changes).
+/// What the bot told whom, per person (their username).
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 pub struct Notices {
-    /// Asked to choose their account.
-    #[serde(default)]
-    pub asked: BTreeMap<String, Asked>,
-    /// The admins were told that the person's choice cannot be used.
+    /// The admins were told that the person's preferred account cannot be used.
     #[serde(default)]
     pub invalid: BTreeSet<String>,
     /// The admins were told that the person is deactivated with a Matrix account still in use.
@@ -686,29 +681,7 @@ fn conflict_entry(account: &UserId, names: &[&str]) -> String {
     format!("{account} {}", names.join(","))
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Asked {
-    pub times: u32,
-    pub last: DateTime<Utc>,
-}
-
 impl Notices {
-    /// At most [`ASK_AT_MOST`] times, [`ASK_EVERY`] apart.
-    pub fn may_ask(&self, person: &str, now: DateTime<Utc>) -> bool {
-        self.asked
-            .get(person)
-            .is_none_or(|a| a.times < ASK_AT_MOST && now - a.last >= ASK_EVERY)
-    }
-
-    pub fn record_asked(&mut self, person: &str, now: DateTime<Utc>) {
-        let asked = self.asked.entry(person.to_owned()).or_insert(Asked {
-            times: 0,
-            last: now,
-        });
-        asked.times += 1;
-        asked.last = now;
-    }
-
     /// The conflicts the admins have not heard of yet (account, the claimants' usernames).
     pub fn untold_conflicts<'a>(&self, people: &'a People) -> Vec<(OwnedUserId, Vec<&'a str>)> {
         people
@@ -746,26 +719,24 @@ impl Notices {
     /// Forget what no longer holds: a choice that became usable (a new bad one is told
     /// again), a deactivation undone (a new one is told again), a conflict resolved, a
     /// handover told about once its person chose otherwise (choosing that account again is a
-    /// new handover, told again), and everyone the directory no longer has. How often someone
-    /// was asked is kept while they are in the directory.
+    /// new handover, told again), and everyone the directory no longer has.
     pub fn tidy(&mut self, people: &People) {
-        let invalid = |id: &String| {
+        let invalid = |name: &String| {
             people
-                .by_id(id)
+                .by_username(name)
                 .is_some_and(|p| p.active && matches!(people.contact(p), Contact::Invalid(_)))
         };
         self.invalid.retain(invalid);
         self.deactivated
-            .retain(|id| people.by_id(id).is_some_and(|p| !p.active));
-        self.asked.retain(|id, _| people.by_id(id).is_some());
+            .retain(|name| people.by_username(name).is_some_and(|p| !p.active));
         let conflicts: BTreeSet<String> = people
             .conflicts()
             .iter()
             .map(|(account, names)| conflict_entry(account, names))
             .collect();
         self.conflicts.retain(|c| conflicts.contains(c));
-        self.handover.retain(|id, told| {
-            people.by_id(id).is_some_and(
+        self.handover.retain(|name, told| {
+            people.by_username(name).is_some_and(
                 |p| matches!(people.contact(p), Contact::Chosen(c) if c.as_str() == told.as_str()),
             )
         });
@@ -775,35 +746,35 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mxbot_common::directory::{Choice, Link};
+    use mxbot_common::directory::Matrix;
     use std::time::{Duration as StdDuration, SystemTime};
 
     fn id(s: &str) -> OwnedUserId {
         UserId::parse(s).unwrap()
     }
 
-    /// A person with a house account `@<name>:h`, `groups`, `links` and a choice.
-    fn person(name: &str, groups: &[&str], links: &[&str], choice: Option<&str>) -> Person {
+    /// A person with a house account `@<name>:h`, `groups`, `links` and a preferred account
+    /// (their house account: none).
+    fn person(name: &str, groups: &[&str], links: &[&str], preferred: Option<&str>) -> Person {
         let house = id(&format!("@{name}:h"));
-        let links: Vec<Link> = links.iter().map(|l| Link { id: id(l) }).collect();
         Person {
             id: format!("u-{name}"),
             username: name.into(),
             name: String::new(),
+            email: None,
             active: true,
-            accounts: std::iter::once(house.clone())
-                .chain(links.iter().map(|l| l.id.clone()))
-                .collect(),
             groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-            house: Some(house),
-            links,
-            choice: choice.map_or(Choice::None, |c| Choice::Account(id(c))),
             stay_until: None,
+            matrix: Matrix {
+                preferred: preferred.map(id).filter(|p| *p != house),
+                house,
+                linked: links.iter().map(|l| id(l)).collect(),
+            },
         }
     }
 
     fn chosen(name: &str, groups: &[&str]) -> Person {
-        person(name, groups, &[], Some(&format!("@{name}:h")))
+        person(name, groups, &[], None)
     }
 
     const GROUPS: [&str; 5] = [
@@ -826,7 +797,7 @@ mod tests {
         Snapshot {
             people: People::new(people),
             groups: GROUPS.iter().map(|g| (*g).to_owned()).collect(),
-            read_at: at(),
+            generated_at: at(),
         }
     }
 
@@ -889,25 +860,26 @@ mod tests {
     }
 
     #[test]
-    fn person_a_without_a_choice_is_not_invited_but_asked_and_kept() {
+    fn person_a_without_links_is_invited_with_the_house_account() {
         let s = snap(vec![person("a", &["residents"], &[], None)]);
         let rules = [rule("residents", None)];
         let p = plan_of(&s, &rules, &[], &Remembered::default());
+        assert_eq!(p.invite, ids(&["@a:h"]));
+        assert!(p.unreachable.is_empty());
+    }
+
+    #[test]
+    fn a_preferred_account_that_is_not_theirs_is_not_invited_but_kept() {
+        let mut a = person("a", &["residents"], &[], None);
+        a.matrix.preferred = Some(id("@a:matrix.org")); // not linked
+        let s = snap(vec![a]);
+        let rules = [rule("residents", None)];
+        let p = plan_of(&s, &rules, &[], &Remembered::default());
         assert!(p.invite.is_empty());
-        assert_eq!(p.unreachable, ["u-a"]);
+        assert_eq!(p.unreachable, ["a"]);
         // already in the room with the house account: stays
         let p = plan_of(&s, &rules, &room(&["@a:h"]), &Remembered::default());
         assert!(p.remove.is_empty() && p.invite.is_empty());
-        // asked at most three times, two weeks apart
-        let mut n = Notices::default();
-        assert!(n.may_ask("u-a", now()));
-        n.record_asked("u-a", now());
-        assert!(!n.may_ask("u-a", now() + Duration::days(13)));
-        n.record_asked("u-a", now() + Duration::days(14));
-        n.record_asked("u-a", now() + Duration::days(28));
-        assert!(!n.may_ask("u-a", now() + Duration::days(100)));
-        n.tidy(&s.people);
-        assert_eq!(n.asked["u-a"].times, 3);
     }
 
     #[test]
@@ -1067,16 +1039,16 @@ mod tests {
             p.remove,
             [Removal {
                 account: id("@f:h"),
-                deactivated: Some("u-f".into()),
+                deactivated: Some("f".into()),
                 replaced_by: None,
             }]
         );
         let mut n = Notices {
-            deactivated: ["u-f".to_owned()].into(),
+            deactivated: ["f".to_owned()].into(),
             ..Notices::default()
         };
         n.tidy(&s.people);
-        assert!(n.deactivated.contains("u-f"));
+        assert!(n.deactivated.contains("f"));
         // active again: forgotten, a second deactivation is told again
         n.tidy(&snap(vec![chosen("f", &["residents"])]).people);
         assert!(n.deactivated.is_empty());
@@ -1174,17 +1146,17 @@ mod tests {
         let p = round(&s, &rules, &current, &mut r, t0);
         assert_eq!(p.invite, ids(&["@c:matrix.org"]), "invited again once");
         assert!(p.remove.is_empty());
-        let h = &r.handover["u-c"];
+        let h = &r.handover["c"];
         assert!(h.invited);
         assert_eq!(h.presence, Presence::Invited);
         // declined again: not invited a third time, and the house account stays past the end
         for days in [1, 30, 31, 400] {
             let p = round(&s, &rules, &current, &mut r, t0 + Duration::days(days));
             assert!(p.is_empty(), "{days}: {p:?}");
-            assert_eq!(r.handover["u-c"].presence, Presence::Absent);
-            assert_eq!(r.handover["u-c"].outgoing, ["@c:h".to_owned()].into());
+            assert_eq!(r.handover["c"].presence, Presence::Absent);
+            assert_eq!(r.handover["c"].outgoing, ["@c:h".to_owned()].into());
         }
-        assert!(r.handover["u-c"].overdue(&Grace::default(), t0 + Duration::days(31)));
+        assert!(r.handover["c"].overdue(&Grace::default(), t0 + Duration::days(31)));
         // they accept after all (an invitation of their own asking): the end applies at once
         current.push(room(&["@c:matrix.org"]).remove(0));
         let t1 = t0 + Duration::days(401);
@@ -1201,7 +1173,7 @@ mod tests {
         let mut current = room(&["@c:h", "@c:matrix.org"]);
         let t0 = now();
         assert!(round(&s, &rules, &current, &mut r, t0).is_empty());
-        assert_eq!(r.handover["u-c"].joined, Some(t0));
+        assert_eq!(r.handover["c"].joined, Some(t0));
         // the chosen account leaves two days in: invited again, the house account stays
         current.truncate(1);
         let t1 = t0 + Duration::days(2);
@@ -1212,7 +1184,7 @@ mod tests {
         let t2 = t0 + Duration::days(8);
         let p = round(&s, &rules, &current, &mut r, t2);
         assert!(p.is_empty(), "{p:?}");
-        assert!(r.handover["u-c"].overdue(&Grace::default(), t2));
+        assert!(r.handover["c"].overdue(&Grace::default(), t2));
         // the same, but the invitation stands: then the house account goes at the end
         let mut r2 = Remembered::default();
         let mut current = room(&["@c:h", "@c:matrix.org"]);
@@ -1226,7 +1198,7 @@ mod tests {
         let p = round(&s, &rules, &current, &mut r2, t0 + Duration::days(7));
         assert_eq!(removed(&p), ["@c:h"]);
         assert!(p.invite.is_empty());
-        assert_eq!(r2.handover["u-c"].presence, Presence::Invited);
+        assert_eq!(r2.handover["c"].presence, Presence::Invited);
     }
 
     #[test]
@@ -1238,15 +1210,15 @@ mod tests {
         let t0 = now();
         let p = round_failing(&s, &rules, &current, &mut r, t0, true);
         assert_eq!(p.invite, ids(&["@c:matrix.org"]));
-        assert!(!r.handover["u-c"].invited);
-        assert_eq!(r.handover["u-c"].presence, Presence::Absent);
+        assert!(!r.handover["c"].invited);
+        assert_eq!(r.handover["c"].presence, Presence::Absent);
         // within a day: not tried again; the old account stays, past the end too
         let late = t0 + Duration::days(30) + Duration::hours(1);
         let mut r_late = r.clone();
         r_late.failed.insert("@c:matrix.org".into(), late);
         let p = round(&s, &rules, &current, &mut r_late, late);
         assert!(p.is_empty(), "{p:?}");
-        assert_eq!(r_late.handover["u-c"].outgoing, ["@c:h".to_owned()].into());
+        assert_eq!(r_late.handover["c"].outgoing, ["@c:h".to_owned()].into());
         // a day later: tried again, still failing: still kept
         let t1 = t0 + Duration::days(1);
         let p = round_failing(&s, &rules, &current, &mut r, t1, true);
@@ -1305,14 +1277,14 @@ mod tests {
         let mut current = room(&["@h:h"]);
         let t0 = now();
         assert!(round(&snap(vec![old.clone()]), &rules, &current, &mut r, t0).is_empty());
-        assert!(r.handover["u-h"].outgoing.is_empty());
+        assert!(r.handover["h"].outgoing.is_empty());
         // the switch: the new account is invited, the old one stays
         let s = snap(vec![new]);
         let t1 = t0 + Duration::hours(1);
         let p = round(&s, &rules, &current, &mut r, t1);
         assert_eq!(p.invite, ids(&["@h:matrix.org"]));
         assert!(p.remove.is_empty());
-        let h = &r.handover["u-h"];
+        let h = &r.handover["h"];
         assert_eq!(
             (h.chosen.as_str(), h.since, h.joined),
             ("@h:matrix.org", t1, None)
@@ -1322,14 +1294,14 @@ mod tests {
         // only invited for ten days: the old account stays
         let t2 = t1 + Duration::days(10);
         assert!(round(&s, &rules, &current, &mut r, t2).is_empty());
-        assert_eq!(r.handover["u-h"].joined, None);
+        assert_eq!(r.handover["h"].joined, None);
         // they accept: a week from now
         current[1].joined = true;
         let t3 = t2 + Duration::hours(1);
         assert!(round(&s, &rules, &current, &mut r, t3).is_empty());
-        assert_eq!(r.handover["u-h"].joined, Some(t3));
+        assert_eq!(r.handover["h"].joined, Some(t3));
         assert_eq!(
-            r.handover["u-h"].until(&Grace::default()),
+            r.handover["h"].until(&Grace::default()),
             t3 + Duration::days(7)
         );
         let t4 = t3 + Duration::days(7) - Duration::minutes(1);
@@ -1347,7 +1319,7 @@ mod tests {
         assert!(p.invite.is_empty());
         // forgotten as invited, so choosing it again invites it again
         assert!(!r.invited.contains("@h:h") && r.invited.contains("@h:matrix.org"));
-        assert!(r.handover["u-h"].outgoing.is_empty());
+        assert!(r.handover["h"].outgoing.is_empty());
         current.remove(0);
         let t6 = t5 + Duration::minutes(15);
         assert!(round(&s, &rules, &current, &mut r, t6).is_empty());
@@ -1357,30 +1329,28 @@ mod tests {
         let p = round(&back, &rules, &current, &mut r, t7);
         assert_eq!(p.invite, ids(&["@h:h"]));
         assert!(p.remove.is_empty());
-        let h = &r.handover["u-h"];
+        let h = &r.handover["h"];
         assert_eq!((h.chosen.as_str(), h.since, h.joined), ("@h:h", t7, None));
         assert_eq!(h.outgoing, ["@h:matrix.org".to_owned()].into());
     }
 
     #[test]
-    fn a_first_choice_hands_over_from_an_account_an_admin_entered() {
+    fn a_fixed_preference_hands_over_from_an_account_an_admin_entered() {
         let rules = [rule("residents", None)];
-        let mut g = person("g", &["residents"], &[], None);
-        let entered = id("@g:matrix.org");
-        g.accounts.push(entered.clone());
-        g.links.push(Link { id: entered });
+        let mut g = person("g", &["residents"], &["@g:matrix.org"], None);
+        g.matrix.preferred = Some(id("@g:example.org")); // not theirs
         let mut r = Remembered::default();
         let mut current = room(&["@g:matrix.org"]);
-        // no choice: every account stays, however long (there is nothing to hand over to)
+        // no usable address: every account stays, however long (nothing to hand over to)
         let s = snap(vec![g.clone()]);
         for days in [0, 40, 400] {
             let p = round(&s, &rules, &current, &mut r, now() + Duration::days(days));
             assert!(p.is_empty() && r.handover.is_empty(), "{days}");
-            assert_eq!(p.unreachable, ["u-g"]);
+            assert_eq!(p.unreachable, ["g"]);
         }
-        // they choose the house account: invited; the account the admin entered goes a week
+        // they prefer the house account: invited; the account the admin entered goes a week
         // after it joined
-        g.choice = Choice::Account(id("@g:h"));
+        g.matrix.preferred = None;
         let s = snap(vec![g]);
         let t1 = now() + Duration::days(401);
         assert_eq!(
@@ -1440,7 +1410,7 @@ mod tests {
         let mut r = r;
         let t0 = now();
         assert!(round(&s, &rules, &current, &mut r, t0).is_empty());
-        let h = &r.handover["u-c"];
+        let h = &r.handover["c"];
         assert_eq!((h.since, h.joined), (t0, Some(t0)));
         // saved and loaded again: the same handover, not a new one
         let json = serde_json::to_string(&r).unwrap();
@@ -1448,7 +1418,7 @@ mod tests {
         assert_eq!(back, r);
         let t1 = t0 + Duration::days(3);
         assert!(round(&s, &rules, &current, &mut back, t1).is_empty());
-        assert_eq!(back.handover["u-c"].since, t0);
+        assert_eq!(back.handover["c"].since, t0);
         let p = round(&s, &rules, &current, &mut back, t0 + Duration::days(7));
         assert_eq!(removed(&p), ["@c:h"]);
     }
@@ -1473,7 +1443,7 @@ mod tests {
             let p = round(&s, &rules, &current, &mut r, now() + Duration::days(days));
             assert!(p.is_empty(), "{days}");
             // not outgoing either: nobody is told it goes
-            assert!(r.handover["u-n"].outgoing.is_empty());
+            assert!(r.handover["n"].outgoing.is_empty());
         }
     }
 
@@ -1543,25 +1513,29 @@ mod tests {
         );
         let mut n = Notices::default();
         let link = id("@h:matrix.org");
-        assert!(n.handover_is_news("u-h", &link));
-        n.record_handover("u-h", &link);
-        assert!(!n.handover_is_news("u-h", &link));
+        assert!(n.handover_is_news("h", &link));
+        n.record_handover("h", &link);
+        assert!(!n.handover_is_news("h", &link));
         n.tidy(&snap(vec![h.clone()]).people);
-        assert!(!n.handover_is_news("u-h", &link));
+        assert!(!n.handover_is_news("h", &link));
         // another choice: forgotten, so choosing the link again is told again
-        h.choice = Choice::Account(id("@h:h"));
+        h.matrix.preferred = None;
         n.tidy(&snap(vec![h]).people);
-        assert!(n.handover.is_empty() && n.handover_is_news("u-h", &link));
+        assert!(n.handover.is_empty() && n.handover_is_news("h", &link));
         // nobody is told about a handover twice after a restart either
-        n.record_handover("u-h", &id("@h:h"));
+        n.record_handover("h", &id("@h:h"));
         let back: Notices = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
-        assert!(!back.handover_is_news("u-h", &id("@h:h")));
+        assert!(!back.handover_is_news("h", &id("@h:h")));
     }
 
     #[test]
     fn an_account_two_people_claim_is_frozen() {
-        let mut a = person("a", &["residents"], &["@shared:matrix.org"], None);
-        a.choice = Choice::Account(id("@shared:matrix.org"));
+        let a = person(
+            "a",
+            &["residents"],
+            &["@shared:matrix.org"],
+            Some("@shared:matrix.org"),
+        );
         let b = person("b", &[], &["@shared:matrix.org"], None);
         let s = snap(vec![a, b]);
         let rules = [rule("residents", None)];
@@ -1573,7 +1547,7 @@ mod tests {
         );
         assert!(p.remove.is_empty() && p.invite.is_empty());
         assert_eq!(p.frozen, ids(&["@shared:matrix.org"]));
-        assert_eq!(p.unreachable, ["u-a"]);
+        assert_eq!(p.unreachable, ["a"]);
         // not in the room: not invited either
         assert!(plan_of(&s, &rules, &[], &Remembered::default()).is_empty());
     }
@@ -1831,9 +1805,9 @@ mod tests {
             person("a", &[], &[], None),
             person("b", &[], &["@b:matrix.org"], Some("@b:matrix.org")),
         ]);
-        let of = |uuid: &str| address(&s.people, s.people.by_id(uuid).unwrap());
-        assert_eq!(of("u-a"), Some(id("@a:h")));
-        assert_eq!(of("u-b"), Some(id("@b:matrix.org")));
+        let of = |name: &str| address(&s.people, s.people.by_username(name).unwrap());
+        assert_eq!(of("a"), Some(id("@a:h")));
+        assert_eq!(of("b"), Some(id("@b:matrix.org")));
     }
 
     #[test]
@@ -1873,14 +1847,14 @@ mod tests {
     #[test]
     fn an_invalid_choice_is_told_until_it_is_fixed() {
         let mut d = person("d", &["residents"], &[], None);
-        d.choice = Choice::Account(id("@d:matrix.org")); // not verified
+        d.matrix.preferred = Some(id("@d:matrix.org")); // not linked
         let mut n = Notices {
-            invalid: ["u-d".to_owned(), "u-gone".to_owned()].into(),
+            invalid: ["d".to_owned(), "gone".to_owned()].into(),
             ..Notices::default()
         };
         n.tidy(&snap(vec![d.clone()]).people);
-        assert_eq!(n.invalid, ["u-d".to_owned()].into());
-        d.choice = Choice::Account(id("@d:h"));
+        assert_eq!(n.invalid, ["d".to_owned()].into());
+        d.matrix.preferred = None;
         n.tidy(&snap(vec![d]).people);
         assert!(n.invalid.is_empty());
     }

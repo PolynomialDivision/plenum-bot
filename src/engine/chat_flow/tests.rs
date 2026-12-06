@@ -2723,19 +2723,21 @@ async fn the_section_follows_its_meeting_when_it_moves() {
 }
 
 fn ben_is_known(e: &Engine<FakeWiki, FakeChat>) {
-    use mxbot_common::directory::{Choice, People, Person};
+    use mxbot_common::directory::{People, Person};
     let house: OwnedUserId = "@ben:example.org".try_into().unwrap();
     e.set_people(&People::new(vec![Person {
         id: "u-ben".into(),
         username: "ben".into(),
         name: "Ben Berg".into(),
+        email: None,
         active: true,
-        accounts: vec![house.clone()],
         groups: Default::default(),
-        house: Some(house),
-        links: Vec::new(),
-        choice: Choice::None,
         stay_until: None,
+        matrix: mxbot_common::directory::Matrix {
+            house,
+            linked: Vec::new(),
+            preferred: None,
+        },
     }]));
 }
 

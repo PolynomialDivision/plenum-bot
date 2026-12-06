@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use crate::{
     config::{Access, Messages, Plenum, Publication},
     engine::Engine,
-    linking::LinkDesk,
     outline::Outline,
     state::{State, Withdrawn},
     MatrixChat, OwnRoom, PlenumEngine,
@@ -291,21 +290,16 @@ async fn plenum_bot_with(since: Option<SystemTime>, tokio_clock: bool, pins: boo
     engine.keep = [user(KEEPER).to_owned()].into();
     engine.pin_topics = pins;
     let engine = Arc::new(engine);
-    let link_desk = Arc::new(LinkDesk::new(
-        Some(b"test-key".to_vec()),
-        "example.org",
-        None,
-    ));
     let own_room = Arc::new(OwnRoom::of(&bot.user_id));
     if let Some(since) = since {
-        crate::inbound(&bot, &engine, &link_desk, &own_room)
+        crate::inbound(&bot, &engine, &None, &own_room)
             .clock(move || since)
             .start()
             .await
             .unwrap()
             .abort();
     }
-    let mut inbound = crate::inbound(&bot, &engine, &link_desk, &own_room);
+    let mut inbound = crate::inbound(&bot, &engine, &None, &own_room);
     if tokio_clock {
         let (base, start) = (SystemTime::now(), tokio::time::Instant::now());
         inbound = inbound.clock(move || base + start.elapsed());
@@ -790,8 +784,8 @@ async fn which_commands_are_answered_where() {
         .await;
     assert_eq!(bench.sends().await, Vec::<String>::new());
 
-    // `!link` anywhere: with the code in a direct chat from another server, else where to ask;
-    // not when it is 20 minutes old
+    // `!link` anywhere: answered in a private chat (here: not set up), else where to ask; not
+    // when it is 20 minutes old
     bench
         .deliver(STRANGER_DM, vec![text("$link", STRANGER, "!link anna")])
         .await;

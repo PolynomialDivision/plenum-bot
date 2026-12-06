@@ -50,7 +50,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 use mxbot_common::{
     admin::Admins,
-    directory::{Choice, Contact, Invalid, People, Snapshot},
+    directory::{Contact, Invalid, People, Snapshot},
     matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId},
 };
 use tokio::sync::Mutex;
@@ -312,10 +312,6 @@ pub struct Engine<W, C> {
     pub me: Option<OwnedUserId>,
     /// `[members] keep`: never removed from a room.
     pub keep: HashSet<OwnedUserId>,
-    /// `[members] ask_to_choose`: write to members who have not chosen their account.
-    pub ask_to_choose: bool,
-    /// `[members] choose_url`: where they choose it.
-    pub choose_url: Option<String>,
     /// `[members] handover_days`, `handover_max_days`: how long a member's other accounts stay
     /// in a room after they chose one.
     pub grace: membership::Grace,
@@ -387,8 +383,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             admins: admins.into(),
             me: None,
             keep: HashSet::new(),
-            ask_to_choose: false,
-            choose_url: None,
             grace: membership::Grace::default(),
             stale_after: std::time::Duration::from_secs(3600),
             subtenant_groups: Vec::new(),

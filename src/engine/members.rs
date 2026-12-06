@@ -6,8 +6,8 @@ use super::handovers::HandoverNews;
 use super::*;
 
 impl<W: Wiki, C: Chat> Engine<W, C> {
-    /// The groups whose people the bot serves ([`config::managed_groups`]): the link codes and
-    /// direct chats (main.rs `link_loop`) and the members' read (`members_loop`) use the same.
+    /// The groups whose people the bot serves ([`config::managed_groups`]): `!link`, the direct
+    /// chats and the members' rounds (main.rs `directory_loop`) use the same.
     pub fn managed_groups(&self) -> BTreeSet<String> {
         config::managed_groups(&self.plenums, &self.subtenant_groups)
     }
@@ -651,7 +651,7 @@ fn room_label(here: &[&Plenum]) -> String {
 
 /// The reason a removed outgoing account sees (German: what the house speaks).
 fn replaced_reason(chosen: &UserId) -> String {
-    format!("Ersetzt durch dein gewähltes Konto {chosen} (Einstellungen → Matrix-Konten)")
+    format!("Ersetzt durch dein gewähltes Konto {chosen} (`!link` im Direktchat mit mir)")
 }
 
 fn hold_notice(

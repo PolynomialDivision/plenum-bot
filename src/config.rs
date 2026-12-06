@@ -202,12 +202,6 @@ pub struct MembersConfig {
     /// Never removed (the house's bots, the room admins of the provisioner); people with
     /// power level 100 in a room are never removed either.
     pub keep: Vec<String>,
-    /// Write to a member who has not chosen their Matrix account (nobody new is invited for
-    /// them until they do): at most three times, two weeks apart.
-    pub ask_to_choose: bool,
-    /// Where people choose their account and link others (the identity provider's flow
-    /// `house-matrix-accounts`), for that message and the answer to `!link`.
-    pub choose_url: Option<String>,
     /// After a member chose an account, their other accounts in a room stay this many days
     /// after the chosen one joined it (`crate::membership::Grace`)…
     pub handover_days: u32,
@@ -229,8 +223,6 @@ impl Default for MembersConfig {
         Self {
             enabled: true,
             keep: Vec::new(),
-            ask_to_choose: false,
-            choose_url: None,
             handover_days: 7,
             handover_max_days: 30,
             subtenant_groups: Vec::new(),
@@ -240,14 +232,6 @@ impl Default for MembersConfig {
 }
 
 impl MembersConfig {
-    /// `choose_url`, trimmed; None when unset or empty.
-    pub fn choose_url(&self) -> Option<&str> {
-        self.choose_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-    }
-
     /// The handover's lengths.
     pub fn grace(&self) -> Grace {
         Grace {
@@ -256,14 +240,10 @@ impl MembersConfig {
         }
     }
 
-    /// Asking people to choose needs the address where they do it; a handover lasts at least
-    /// a day and at most [`HANDOVER_DAYS_MAX`] (a typo of many digits would otherwise reach
+    /// A handover lasts at least a day and at most [`HANDOVER_DAYS_MAX`] (a typo of many digits would otherwise reach
     /// past any date, and an old account would stay for good), and its longest is no shorter
     /// than the one after joining.
     pub fn check(&self) -> Result<()> {
-        if self.ask_to_choose && self.choose_url().is_none() {
-            bail!("[members] ask_to_choose needs choose_url (where people choose their account)");
-        }
         if self.handover_days == 0 || self.handover_max_days == 0 {
             bail!("[members] handover_days and handover_max_days must be at least 1");
         }
@@ -799,8 +779,8 @@ pub fn directory_groups(plenums: &[Plenum]) -> BTreeSet<String> {
 
 /// The groups whose people the bot serves: [`directory_groups`] and `[members]
 /// subtenant_groups` (a subtenant may be in their group alone before their kitchen's is added).
-/// Who is in one may ask for a link code and write to the bot, and the members' read asks for
-/// them. One list for both, so nobody is a member to one and a stranger to the other.
+/// Who is in one may link accounts (`!link`) and write to the bot, and the members' rooms are
+/// for them. One list for both, so nobody is a member to one and a stranger to the other.
 pub fn managed_groups(plenums: &[Plenum], subtenant_groups: &[String]) -> BTreeSet<String> {
     let mut groups = directory_groups(plenums);
     groups.extend(subtenant_groups.iter().cloned());
@@ -1046,8 +1026,7 @@ organizers = ["@anna:example.org"]
         let c = parse(
             r#"
 [directory]
-provider = "authentik"
-api_url = "https://login.example.org/api/v3"
+url = "http://directory:8080"
 
 [members]
 keep = ["@calendar-bot:example.org"]
@@ -1067,28 +1046,16 @@ access = "members"
         assert_eq!(ps[0].overview_title(), "Kitchen plenum 1st floor: Overview");
         let d = c.directory.as_ref().unwrap();
         assert_eq!(
-            (
-                d.token_env.as_str(),
-                d.refresh_minutes,
-                d.server_name.as_deref()
-            ),
-            ("DIRECTORY_TOKEN", 15, None)
+            (d.url.as_str(), d.token_env.as_str(), d.refresh_minutes),
+            ("http://directory:8080", "DIRECTORY_TOKEN", 15)
         );
         assert_eq!(c.members.keep.len(), 1);
-        // nobody is asked to choose unless the config says so, and where
-        assert!(!c.members.ask_to_choose && c.members.choose_url().is_none());
         c.members.check().unwrap();
-        let ask = |extra: &str| -> MembersConfig {
-            toml::from_str(&format!("ask_to_choose = true\n{extra}")).unwrap()
-        };
-        assert!(ask("").check().is_err());
-        assert!(ask("choose_url = ' '").check().is_err());
-        let m = ask("choose_url = ' https://login.example.org/if/flow/house-matrix-accounts/ '");
-        m.check().unwrap();
-        assert_eq!(
-            m.choose_url(),
-            Some("https://login.example.org/if/flow/house-matrix-accounts/")
-        );
+        // the provider's flow is gone: its keys are refused
+        for gone in ["ask_to_choose = true", "choose_url = 'https://x/'"] {
+            assert!(toml::from_str::<MembersConfig>(gone).is_err(), "{gone}");
+        }
+        let m = &c.members;
         // the handover: a week after joining, a month at most, unless the config says else
         assert_eq!(m.grace(), Grace::default());
         let grace = |extra: &str| -> Result<Grace> {
@@ -1140,8 +1107,7 @@ access = "members"
         assert!(toml::from_str::<MembersConfig>("subtenant_group = ['x']").is_err());
     }
 
-    const DIRECTORY: &str =
-        "[directory]\nprovider = 'authentik'\napi_url = 'https://login.example.org/api/v3'\n";
+    const DIRECTORY: &str = "[directory]\nurl = 'http://directory:8080'\n";
 
     fn grouped(key: &str, extra: &str) -> String {
         format!(

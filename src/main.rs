@@ -8,10 +8,8 @@
 //! own room, area in the wiki and Nextcloud calendar. The calendar is where the dates are
 //! (made, moved, cancelled, repeated there); the bot reads it over CalDAV and follows it. A
 //! plenum with a directory group keeps its room's members and its wiki editors in line with
-//! the group (the person's chosen account is invited), and answers `!link` in a direct chat
-//! from an account on another server (the code that links it to a house user); an account a
-//! person names in the identity provider's flow gets an invitation and that code without
-//! `!link` (`link_delivery`).
+//! the group (the person's preferred account is invited), and links Matrix accounts on other
+//! servers to people in the house directory with `!link` in a direct chat (`linking`).
 
 // tokio's test clock (`test-util`, a dev-dependency feature, which a build of all targets turns
 // on for the bot too) nests the bot's futures deeper than the compiler's default layout depth.
@@ -25,7 +23,6 @@ mod former;
 mod html;
 #[cfg(test)]
 mod inbound_tests;
-mod link_delivery;
 mod linking;
 mod membership;
 mod merge;
@@ -49,7 +46,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use mxbot_common::directory::{self, Directory, Snapshot};
+use mxbot_common::directory::{self, Directory};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
@@ -89,7 +86,6 @@ use tracing::{error, info, warn};
 use crate::{
     commands::Command,
     engine::{Chat, ChatMessage, Engine, Notice, Origin, Scope, Sender},
-    link_delivery::LinkChat,
     linking::LinkDesk,
     membership::Member,
     outline::Outline,
@@ -350,32 +346,6 @@ impl Chat for MatrixChat {
     }
 }
 
-impl LinkChat for MatrixChat {
-    async fn open(&self, account: &UserId) -> Result<Option<OwnedRoomId>> {
-        // an existing chat only when it is private now (the code goes into it)
-        Ok(self
-            .private_chat(account)
-            .await?
-            .map(|room| room.room_id().to_owned()))
-    }
-
-    async fn joined(&self, room: &RoomId, account: &UserId) -> Result<bool> {
-        let Some(room) = self.client.get_room(room) else {
-            return Ok(false);
-        };
-        match self.chats.check(&room, account).await {
-            private::Privacy::Private => Ok(true),
-            private::Privacy::NotPrivate(_) => Ok(false),
-            private::Privacy::Unknown => Err(crate::engine::AskAgain.into()),
-        }
-    }
-
-    async fn send(&self, room: &RoomId, markdown: &str, key: &str) -> Result<()> {
-        let room = self.room(room)?;
-        self.send_keyed(&room, markdown, key).await
-    }
-}
-
 const ADMIN_HELP: &str =
     "For everyone in the plenum rooms: !plenum · !top <topic> (also as a reply to a message) · \
 !minutes done · !minutes confidential|link|full [day] · !minutes as a reply (minutes from the \
@@ -385,8 +355,9 @@ running handovers (a member's old account → the one they chose, until when it 
 stays that end soon or are overdue (the directory's stay_until), and \
 !members confirm <plenum key|room> <digest> carries a room's held plan out once (the digest is \
 in the notice and in !members). \
-From an account on another server, !link <username> in a direct chat gives its link code; an \
-account named in the settings (Matrix accounts) is invited and gets it there.";
+People link accounts on other servers with !link in a direct chat with me (confirmed from \
+that account). Here: !link set <username> <account> · !link unset <username> <account> · \
+!link prefer <username> <account>|house (no confirmation asked).";
 
 type PlenumEngine = Engine<Outline, MatrixChat>;
 
@@ -471,8 +442,6 @@ async fn main() -> Result<()> {
     }
     if config.members.enabled {
         engine.me = Some(bot.user_id.clone());
-        engine.ask_to_choose = config.members.ask_to_choose;
-        engine.choose_url = config.members.choose_url().map(str::to_owned);
         engine.grace = config.members.grace();
         engine.subtenant_groups = config.members.subtenant_groups();
         engine.stay_reminder_days = config.members.stay_reminder_days;
@@ -480,48 +449,22 @@ async fn main() -> Result<()> {
             engine.stale_after = dir.stale_after();
         }
     }
-    // `!link`: the codes for linking an account on another server to a house user
-    let house_server = config
-        .directory
-        .as_ref()
-        .and_then(|d| d.server_name.clone())
-        .unwrap_or_else(|| bot.user_id.server_name().to_string());
-    let link_desk = Arc::new(LinkDesk::from_env(
-        &house_server,
-        config.members.choose_url(),
-    ));
-    if !link_desk.enabled() {
-        info!(
-            "!link: no {} set, linking answers that it is not set up",
-            linking::KEY_ENV
-        );
-    }
-    // Link requests from the provider's flow: the bot invites the account and sends the code.
-    // Direct chats from accounts the directory knows wait for its first read, so one that
-    // came while the bot was down is not rejected for want of it.
-    let link_requests = match (&config.directory, link_desk.key()) {
-        (Some(dir), Some(key)) => match Directory::new(dir, &bot.user_id) {
-            Ok(directory) => {
+    // `!link` and the direct chats from people's accounts need the directory; direct chats
+    // wait for its first read, so one that came while the bot was down is not rejected for
+    // want of it.
+    let directories = match &config.directory {
+        Some(dir) => match (Directory::new(dir), Directory::new(dir)) {
+            (Ok(read), Ok(write)) => {
                 bot.dm_accounts().wait_for_first_read();
-                Some((
-                    directory,
-                    link_delivery::Desk {
-                        key: key.to_vec(),
-                        house_server: house_server.clone(),
-                        choose_url: config.members.choose_url().map(str::to_owned),
-                    },
-                ))
+                Some((read, write))
             }
-            Err(e) => {
-                warn!("Link requests: {e:#}; none are served");
+            (Err(e), _) | (_, Err(e)) => {
+                warn!("Directory: {e:#}; no room is managed and !link is off");
                 None
             }
         },
-        _ => {
-            info!(
-                "Link requests: no [directory] or no {}, none are served",
-                linking::KEY_ENV
-            );
+        None => {
+            info!("No [directory]: no room is managed and !link is off");
             None
         }
     };
@@ -531,10 +474,18 @@ async fn main() -> Result<()> {
               calendar = %p.calendar, group = ?p.group, access = ?p.access, "Plenum");
     }
 
+    let (read, linking) = match directories {
+        Some((read, write)) => (
+            Some(read),
+            Some(Arc::new(Linking {
+                desk: LinkDesk::new(engine.managed_groups()),
+                directory: write,
+            })),
+        ),
+        None => (None, None),
+    };
     let own_room = Arc::new(OwnRoom::of(&bot.user_id));
-    inbound(&bot, &engine, &link_desk, &own_room)
-        .start()
-        .await?;
+    inbound(&bot, &engine, &linking, &own_room).start().await?;
     info!("Starting sync...");
     bot.initial_sync().await;
     match own_room.id(&bot.client).await {
@@ -575,141 +526,23 @@ async fn main() -> Result<()> {
     supervise_ticking("plenum ticker", Duration::from_secs(15 * 60), |alive| {
         ticker(Arc::clone(&engine), alive)
     });
-    match (&config.directory, config.members.enabled) {
-        (Some(dir), true) if engine.plenums.iter().any(|p| p.group.is_some()) => {
-            match Directory::new(dir, &bot.user_id) {
-                Ok(directory) => {
-                    let admins = (
-                        bot.admin.admin_list().clone(),
-                        config.security.admin_groups.clone(),
-                    );
-                    supervise_ticking(
-                        "room members",
-                        3 * (directory.config().refresh() + SLOW_ROUND),
-                        |alive| members_loop(Arc::clone(&engine), directory, admins, alive),
-                    );
-                }
-                Err(e) => warn!("Rooms: {e:#}; no room is managed"),
-            }
+    if let Some(directory) = read {
+        let members = config.members.enabled && engine.plenums.iter().any(|p| p.group.is_some());
+        if !members {
+            info!("Rooms: no plenum with a group, or [members] off: no room is managed");
         }
-        _ => info!("Rooms: no plenum with a group, or [members] off: no room is managed"),
-    }
-    if let Some((directory, desk)) = link_requests {
-        let chat = MatrixChat::new(
-            bot.client.clone(),
+        let admins = (
             bot.admin.admin_list().clone(),
-            bot.privacy(),
+            config.security.admin_groups.clone(),
         );
         let (bot, engine) = (bot.clone(), Arc::clone(&engine));
-        let state_path = store_path.join("state.json");
         supervise_ticking(
-            "link requests",
-            3 * (link_delivery::ROUND + SLOW_ROUND),
-            |alive| link_loop(bot, engine, chat, directory, desk, state_path, alive),
+            "directory",
+            3 * (directory.config().refresh() + SLOW_ROUND),
+            |alive| directory_loop(bot, engine, directory, admins, members, alive),
         );
     }
     bot.run().await
-}
-
-/// Every [`link_delivery::ROUND`]: the link requests (and every `refresh_minutes` the whole
-/// directory, for the accounts that may open a direct chat and for who claims an account),
-/// then a [`link_delivery::round`]. Only the people of the groups the bot serves
-/// (`Engine::managed_groups`, the subtenants' too) may ask for a code or write to the bot. The
-/// first good read takes up the direct-chat invites held for it. A directory that is down is another service's
-/// outage (`Alive::unavailable`; the deliveries under way go on); one that refuses the token or
-/// answers what the bot cannot read, and Matrix or the state failing, are this loop's failure.
-async fn link_loop(
-    bot: Bot,
-    engine: Arc<PlenumEngine>,
-    chat: MatrixChat,
-    directory: Directory,
-    desk: link_delivery::Desk,
-    state_path: std::path::PathBuf,
-    alive: Alive,
-) {
-    alive.expect_every(link_delivery::ROUND);
-    let pending = mxbot_common::status::queue("link_codes");
-    let skipped = mxbot_common::status::gauge("link_codes_skipped");
-    let gave_up = mxbot_common::status::gauge("link_codes_gave_up");
-    let groups = engine.managed_groups();
-    if groups.is_empty() {
-        warn!("Link requests: no plenum has a group, so nobody may ask for a code or write to me");
-    }
-    let mut snapshot: Option<Snapshot> = None;
-    let mut next_read = std::time::Instant::now();
-    let mut first = true;
-    loop {
-        alive.tick();
-        // the directory down (another service's outage), or refusing or unreadable (ours)
-        let mut unavailable: Vec<String> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        let mut sort = |what: &str, e: anyhow::Error| {
-            let line = format!("{what}: {e:#}");
-            if directory::is_outage(&e) {
-                unavailable.push(line);
-            } else {
-                failed.push(line);
-            }
-        };
-        if std::time::Instant::now() >= next_read {
-            match directory.snapshot(&Default::default()).await {
-                Ok(read) => {
-                    bot.dm_accounts().follow(&read, directory.config(), &groups);
-                    snapshot = Some(read);
-                    next_read = std::time::Instant::now() + directory.config().refresh();
-                    if std::mem::take(&mut first) {
-                        let bot = bot.clone();
-                        tokio::spawn(async move { bot.process_pending_invites().await });
-                    }
-                }
-                Err(e) => {
-                    sort("the directory", e);
-                    next_read = std::time::Instant::now() + Duration::from_secs(60);
-                }
-            }
-        }
-        let now = SystemTime::now();
-        // a read too old says nothing about who claims an account
-        let people = snapshot
-            .as_ref()
-            .filter(|s| !s.is_stale(directory.config(), now))
-            .map(|s| &s.people);
-        let requests = match directory.link_requests(&groups).await {
-            Ok(requests) => {
-                bot.dm_accounts()
-                    .announce(&requests, directory.server_name(), now);
-                Some(requests)
-            }
-            Err(e) => {
-                sort("link requests", e);
-                None
-            }
-        };
-        let report = link_delivery::round(
-            &chat,
-            &desk,
-            &engine.state,
-            &state_path,
-            requests.as_deref(),
-            people,
-            chrono::Utc::now(),
-        )
-        .await;
-        pending.set_since(report.pending, report.oldest.map(SystemTime::from));
-        skipped.set(report.skipped_day as f64);
-        gave_up.set(report.gave_up_day as f64);
-        failed.extend(report.errors.iter().map(|e| format!("link requests: {e}")));
-        if !failed.is_empty() {
-            alive.failed(failed.join("; "));
-        } else if !unavailable.is_empty() {
-            alive.unavailable(unavailable.join("; "));
-        } else if report.did_something() || report.pending > 0 {
-            alive.ok();
-        } else {
-            alive.idle();
-        }
-        tokio::time::sleep(link_delivery::ROUND).await;
-    }
 }
 
 /// The longest a round of the calendar or members loop normally takes, for their health check.
@@ -849,37 +682,55 @@ async fn keep_calendar(
     Ok(made)
 }
 
-/// The directory now and every `refresh_minutes` (one snapshot: its people and which groups
-/// exist), the rooms after it. While it cannot be read, or a guard stops the round (a stale
-/// read, a house group with nobody in it), the rooms stay as they are. A directory that is down
-/// (unreachable, timing out, 5xx, 429: `directory::is_outage`) is another service's outage
-/// (`Alive::unavailable`: in the status file and its alerts, never unhealthy, no restart); one
-/// that refuses the token or answers what the bot cannot read, and a guard that stops the
-/// round, count as failing (unhealthy after their time: someone has to fix the config or the
-/// bot).
-async fn members_loop(
+/// The directory now and every `refresh_minutes`: who may open a direct chat with the bot (the
+/// accounts of the people in the groups it serves, `Engine::managed_groups`), the admins from
+/// `[security] admin_groups` and, with `members`, the rooms. The first good read takes up the
+/// direct-chat invites held for it. While it cannot be read, or a guard stops the round (a
+/// stale read, a house group with nobody in it), the rooms stay as they are. A directory that
+/// is down (unreachable, timing out, 5xx, 429: `directory::is_outage`) is another service's
+/// outage (`Alive::unavailable`: in the status file and its alerts, never unhealthy, no
+/// restart); one that refuses the token or answers what the bot cannot read, and a guard that
+/// stops the round, count as failing (unhealthy after their time: someone has to fix the
+/// config or the bot).
+async fn directory_loop(
+    bot: Bot,
     engine: Arc<PlenumEngine>,
     directory: Directory,
     (admins, admin_groups): (Admins, Vec<String>),
+    members: bool,
     alive: Alive,
 ) {
     alive.expect_every(directory.config().refresh());
-    // the plenums' groups and the ones they require, and the subtenants' (a kitchen's room
-    // requires them too: a group the read does not know leaves that room alone); the same the
-    // link loop serves
-    let wanted = engine.managed_groups();
+    let groups = engine.managed_groups();
+    if groups.is_empty() {
+        warn!("Directory: no plenum has a group, so nobody may write to me or link an account");
+    }
+    let mut first = true;
     loop {
-        let read = directory.snapshot(&wanted).await;
-        // `[security] admin_groups`: their members' house accounts are admins while this read
-        // may be used (a linked account never is).
-        if let (Ok(snapshot), false) = (&read, admin_groups.is_empty()) {
-            admins.follow(snapshot, directory.config(), &admin_groups);
+        let read = directory.snapshot().await;
+        if let Ok(snapshot) = &read {
+            bot.dm_accounts()
+                .follow(snapshot, directory.config(), &groups);
+            // their members' house accounts are admins while this read may be used (a linked
+            // account never is)
+            if !admin_groups.is_empty() {
+                admins.follow(snapshot, directory.config(), &admin_groups);
+            }
+            if std::mem::take(&mut first) {
+                let bot = bot.clone();
+                tokio::spawn(async move { bot.process_pending_invites().await });
+            }
         }
         let outage = read.as_ref().err().is_some_and(directory::is_outage);
-        match engine.sync_members_after(read, chrono::Utc::now()).await {
+        let round = if members {
+            engine.sync_members_after(read, chrono::Utc::now()).await
+        } else {
+            read.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        match round {
             Ok(()) => alive.ok(),
-            Err(why) if outage => alive.unavailable(format!("room members: {why}")),
-            Err(why) => alive.failed(format!("room members: {why}")),
+            Err(why) if outage => alive.unavailable(format!("directory: {why}")),
+            Err(why) => alive.failed(format!("directory: {why}")),
         }
         tokio::time::sleep(directory.config().refresh()).await;
     }
@@ -1175,12 +1026,14 @@ const COMMANDS: Commands = Commands::flat(&[
     Spec::new("top", "📌", "a topic for the next protocol"),
     Spec::new("minutes", "📝", "minutes, their publication, the close"),
     Spec::new("members", "👥", "the rooms' held removals"),
-    Spec::new(
-        "link",
-        "🔗",
-        "the link code for an account on another server",
-    ),
+    Spec::new("link", "🔗", "link a Matrix account on another server"),
 ]);
+
+/// `!link` and the directory it writes to.
+struct Linking {
+    desk: LinkDesk,
+    directory: Directory,
+}
 
 /// How the bot receives: minutes, their edits and deletions from the plenums' rooms; its
 /// commands there, in its own room and (through the admin console) in an admin's direct chat;
@@ -1190,7 +1043,7 @@ const COMMANDS: Commands = Commands::flat(&[
 fn inbound(
     bot: &Bot,
     engine: &Arc<PlenumEngine>,
-    link_desk: &Arc<LinkDesk>,
+    linking: &Option<Arc<Linking>>,
     own_room: &Arc<OwnRoom>,
 ) -> InboundBuilder {
     let rooms = Arc::new(engine.rooms());
@@ -1233,15 +1086,25 @@ fn inbound(
             }
         })
         .on_command({
-            let (bot, engine, link_desk) = (bot.clone(), Arc::clone(engine), Arc::clone(link_desk));
+            let (bot, engine, linking) = (bot.clone(), Arc::clone(engine), linking.clone());
             move |event: Event, command: dispatch::Command| {
-                let (bot, engine, link_desk, rooms) = (
+                let (bot, engine, linking, rooms) = (
                     bot.clone(),
                     Arc::clone(&engine),
-                    Arc::clone(&link_desk),
+                    linking.clone(),
                     Arc::clone(&rooms),
                 );
-                async move { on_command(&bot, &engine, &link_desk, &rooms, &event, command.said).await }
+                async move {
+                    on_command(
+                        &bot,
+                        &engine,
+                        linking.as_deref(),
+                        &rooms,
+                        &event,
+                        command.said,
+                    )
+                    .await
+                }
             }
         })
         .on_reaction({
@@ -1270,8 +1133,8 @@ fn inbound(
 /// Whether the bot takes an event of `kind` from its room: minutes (messages), their edits and
 /// deletions from a plenum's room, and with `pins` a 📌 there ([`on_pin`]); a command there and
 /// in the bot's own room ([`OwnRoom`]);
-/// `!link` anywhere (a direct chat from an account the directory knows takes only that, and
-/// elsewhere it says where to ask). An admin's `!` text from their direct chat counts anyway
+/// `!link` anywhere (a direct chat with a person's account takes only that, and elsewhere it
+/// says where to ask). An admin's `!` text from their direct chat counts anyway
 /// (the console, `console_commands_only`); their other events there do not.
 async fn takes(
     rooms: &HashSet<OwnedRoomId>,
@@ -1394,24 +1257,40 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
 async fn on_command(
     bot: &Bot,
     engine: &PlenumEngine,
-    link_desk: &LinkDesk,
+    linking: Option<&Linking>,
     rooms: &HashSet<OwnedRoomId>,
     event: &Event,
     said: Said,
 ) -> Outcome {
     let room = &event.room;
     let body = said.body.as_str();
-    // `!link` from an account on another server, in its private chat with the bot (the one
-    // verdict; anywhere else it only says where). The code is in the answer only, never in the
-    // log. While the server cannot say whether the chat is private, the command comes again.
-    if LinkDesk::asks(body) {
+    // `!link`, only in the sender's private chat with the bot (anywhere else it only says
+    // where). While the server cannot say whether the chat is private, the command comes again.
+    if linking::parse(body).is_some() {
         let direct = !rooms.contains(room.room_id())
             && match engine.chat.chats.check(room, &event.sender).await {
                 private::Privacy::Private => true,
                 private::Privacy::NotPrivate(_) => false,
                 private::Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
             };
-        if let Some(answer) = link_desk.answer(&event.sender, body, direct, SystemTime::now()) {
+        let answer = match linking {
+            _ if !direct => Some(linking::ELSEWHERE.to_owned()),
+            Some(l) => {
+                l.desk
+                    .answer(
+                        &l.directory,
+                        &engine.chat,
+                        &event.sender,
+                        body,
+                        direct,
+                        event.console,
+                        SystemTime::now(),
+                    )
+                    .await
+            }
+            None => Some("🔗 `!link` ist hier nicht eingerichtet.".to_owned()),
+        };
+        if let Some(answer) = answer {
             info!(user = %event.sender, room = %room.room_id(), direct, "!link answered");
             let answer = message(&answer, &[]);
             if let Err(e) = send::post(room, &answer, &SendKey::fresh()).await {
@@ -1768,17 +1647,12 @@ mod tests {
 
     #[test]
     fn a_direct_chat_from_a_known_account_answers_only_link() {
-        let desk = LinkDesk::new(Some(b"test-key".to_vec()), "house.org", None);
-        let stranger = <&UserId>::try_from("@anna:matrix.org").unwrap();
         let dm = <&RoomId>::try_from("!dm:matrix.org").unwrap();
         let own = <&RoomId>::try_from("!own:house.org").unwrap();
-        let now = SystemTime::now();
-        // `!link` is answered there (with the code)
-        let answer = desk.answer(stranger, "!link anna", true, now).unwrap();
-        assert!(answer.contains("anna"), "{answer}");
+        assert!(linking::parse("!link confirm anna").is_some());
         // anything else is no `!link`, and the room takes no commands: `!plenum` goes unanswered
         for body in ["!plenum", "!members", "!top x", "!plenum help"] {
-            assert!(desk.answer(stranger, body, true, now).is_none(), "{body}");
+            assert!(linking::parse(body).is_none(), "{body}");
             assert!(!takes_commands(dm, Some(own)), "{body}");
         }
     }
