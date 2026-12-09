@@ -29,8 +29,3 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", fea
 toml     = "1"
 # The test clock, for the tests that wait for an event to come again (`Outcome::RetryIn`).
 tokio    = { version = "1", features = ["test-util"] }
-
-# A panic anywhere ends the bot and Docker restarts it, as a supervised task
-# that ends does (mxbot_common::supervise).
-[profile.release]
-panic = "abort"
