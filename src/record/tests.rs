@@ -679,8 +679,10 @@ fn long_minutes_are_read_in_time() {
         for source in [Source::Chat, Source::Wiki] {
             parse(text, source);
         }
+        // 10 s where an idle machine takes under 2 s: the release gate runs this test beside the
+        // other bots' image builds, and 3 s was too little there (3.8 s on 2026-12-09)
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(3),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "{:?} for {} bytes",
             start.elapsed(),
             text.len()
