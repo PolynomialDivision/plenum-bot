@@ -2,30 +2,35 @@
 
 use super::*;
 
+/// The room is needed for one thing, the message that the meeting starts: a room that takes
+/// no message is reported then, and holds up neither the page nor the close.
 #[tokio::test]
-async fn a_room_that_refuses_every_message_holds_up_no_close_and_is_reported() {
+async fn a_room_that_refuses_every_message_holds_up_nothing_and_is_reported() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
     *e.chat.fail.lock().unwrap() = true;
-    let report = e.tick(at(2026, 10, 29, 19, 0)).await; // prepared, not announced
+    let report = e.tick(at(2026, 10, 29, 19, 0)).await; // the page: no room needed
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
+    assert!(report.failed.is_empty(), "{report:?}");
+    edit_doc(e, "House plenum 2026-11-01", |t| {
+        t.push_str("\nDecision: Kompost kommt.\n")
+    });
+    let report = e.tick(at(2026, 11, 1, 19, 0)).await; // the start's message fails
     assert!(
         report.failed.iter().any(|f| f.contains("the room")),
         "{report:?}"
     );
-    edit_doc(e, "House plenum 2026-11-01", |t| {
-        t.push_str("\nDecision: Kompost kommt.\n")
-    });
-    e.tick(at(2026, 11, 1, 18, 30)).await; // the reminder fails too
     e.tick(at(2026, 11, 2, 9, 0)).await; // the result box
-    let report = e.tick(at(2026, 11, 2, 9, 1)).await; // the decisions; the summary fails
+    let report = e.tick(at(2026, 11, 2, 9, 1)).await; // the decisions, closed
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap().text;
     assert!(decisions.contains("Kompost kommt"), "{decisions}");
     let page = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
     assert!(page::has_box(&page), "{page}");
+    assert!(report.failed.is_empty(), "{report:?}");
     assert!(
-        report.failed.iter().any(|f| f.contains("the room")),
-        "{report:?}"
+        e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"]
+            .close
+            .done
     );
 }
 
@@ -72,8 +77,8 @@ async fn a_decision_list_that_refuses_the_close_is_reported() {
 async fn a_close_makes_no_pdf_on_the_page_or_in_the_room() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // prepared and announced
-    e.tick(at(2026, 11, 1, 18, 30)).await; // the reminder
+    e.tick(at(2026, 10, 29, 19, 0)).await; // prepared
+    e.tick(at(2026, 11, 1, 19, 0)).await; // the start
     edit_doc(e, "House plenum 2026-11-01", |t| {
         t.push_str("\nDecision: Kompost kommt.\n- [ ] Ben: Tonne kaufen\n")
     });
@@ -83,37 +88,23 @@ async fn a_close_makes_no_pdf_on_the_page_or_in_the_room() {
     e.tick(at(2026, 11, 2, 9, 1)).await; // closed
     let st = e.state.lock().await;
     let c = &st.plenums["house"].meetings["house-series#2026-11-01"].close;
-    assert!(c.done && c.summary.done);
+    assert!(c.done);
     // nothing about a PDF in the state either
     assert!(c.pdf_url.is_none() && !c.pdf_linked && !c.pdf_failed);
     assert!(c.pdf_room.txn.is_none() && !c.pdf_room.done && !c.pdf_room_failed);
     assert_eq!((c.pdf_attempts, c.pdf_room_attempts), (0, 0));
-    // the page: the note that the summary went into the room, and nothing else added
+    // the page: nothing added after the box (no note of a message either: none was sent)
     let page = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
-    for no in [page::PDF_LINE, "PDF", ".pdf", "attachments"] {
+    for no in [page::PDF_LINE, "PDF", ".pdf", "attachments", "📤"] {
         assert!(!page.contains(no), "{no} in {page}");
     }
-    let note = (page.lines())
-        .find(|l| l.starts_with("📤 Summary posted in Matrix"))
-        .expect("the note");
-    assert_eq!(
-        page.replacen(&format!(":::info\n{note}\n:::\n\n"), "", 1),
-        boxed,
-        "only the note was added"
-    );
-    // two writes after the box: the decisions into their list, the note onto the page
-    assert_eq!(*e.wiki.writes.lock().unwrap(), writes + 2);
-    // the room: the announcement, the reminder, the summary; each a text, none a file
+    assert_eq!(page, boxed, "the close adds nothing to the page");
+    // one write after the box: the decisions into their list
+    assert_eq!(*e.wiki.writes.lock().unwrap(), writes + 1);
+    // the room: the start's message, and nothing of the close
     let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert_eq!(
-        e.chat.kinds(),
-        [Notice::Link, Notice::Reminder, Notice::Summary]
-    );
-    let summary = &texts[2];
-    assert!(summary.contains("- Kompost kommt."), "{summary}");
-    assert!(summary.contains("https://wiki.test/doc/house-plenum-2026-11-01"));
-    assert!(!summary.contains("PDF"), "{summary}");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].starts_with("⏰"), "{texts:?}");
     drop(st);
     // done is done: a later tick adds nothing
     e.tick(at(2026, 11, 2, 10, 0)).await;
@@ -121,11 +112,11 @@ async fn a_close_makes_no_pdf_on_the_page_or_in_the_room() {
         e.wiki.by_title("House plenum 2026-11-01").unwrap().text,
         page
     );
-    assert_eq!(e.chat.texts().len(), 3);
+    assert_eq!(e.chat.texts().len(), 1);
 }
 
-/// A close an image from before left unfinished (its PDF attached and linked, the summary not
-/// sent): finished without touching the file's line on the page, and what the state says
+/// A close an image from before left unfinished (its PDF attached and linked): finished
+/// without touching the file's line on the page, and what the state says
 /// about the PDF stays as it was (state.rs: for a rollback).
 #[tokio::test]
 async fn a_close_begun_with_a_pdf_is_finished_and_its_pdf_left_alone() {
@@ -174,11 +165,12 @@ async fn a_close_begun_with_a_pdf_is_finished_and_its_pdf_left_alone() {
     let page = e.wiki.by_title("House plenum 2026-11-01").unwrap().text;
     assert_eq!(page.matches(page::PDF_LINE).count(), 1, "{page}");
     assert!(page.contains(&line), "the line as it was: {page}");
-    let summary = e.chat.texts().last().unwrap().clone();
     assert!(
-        summary.contains("- Kompost kommt.") && !summary.contains("PDF"),
-        "{summary}"
+        e.chat.texts().is_empty(),
+        "nothing of a close goes into the room"
     );
+    let decisions = e.wiki.by_title("House plenum: Decisions").unwrap().text;
+    assert!(decisions.contains("* Kompost kommt."), "{decisions}");
 }
 
 #[tokio::test]
@@ -256,73 +248,6 @@ async fn open_tasks_reach_minutes_made_already() {
     e.tick(at(2026, 11, 2, 9, 1)).await;
     let again = e.wiki.by_title("House plenum 2026-11-03").unwrap();
     assert_eq!(again.text.matches("Ben: buy a bin").count(), 1);
-}
-
-#[tokio::test]
-async fn people_mentioned_in_the_minutes_are_mentioned_in_the_chat() {
-    let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
-    let e = &t.engine;
-    let person = |username: &str, name: &str, account: &str| {
-        let house: OwnedUserId = account.try_into().unwrap();
-        DirPerson {
-            id: format!("u-{username}"),
-            username: username.into(),
-            name: name.into(),
-            email: None,
-            active: true,
-            groups: Default::default(),
-            stay_until: None,
-            matrix: mxbot_common::directory::Matrix {
-                house,
-                linked: Vec::new(),
-                preferred: None,
-            },
-        }
-    };
-    e.set_people(&People::new(vec![
-        person("ben", "Ben Berg", "@ben:house.org"),
-        person("anna", "Anna", "@anna:house.org"),
-        person("anna2", "Anna", "@anna2:house.org"), // two Annas: neither is pinged
-    ]));
-    e.tick(at(2026, 10, 29, 19, 0)).await;
-    {
-        let mut docs = e.wiki.docs.lock().unwrap();
-        let (d, _) = docs
-            .iter_mut()
-            .find(|(d, _)| d.title == "House plenum 2026-11-01")
-            .unwrap();
-        d.text.push_str(
-            "\n- [ ] @[Ben Berg](mention://m1/user/u1): Tonne kaufen\n\
-             - [ ] @[Anna](mention://m2/user/u2): Liste\n",
-        );
-    }
-    e.tick(at(2026, 11, 2, 9, 0)).await; // the result box
-    e.tick(at(2026, 11, 2, 9, 1)).await; // closed
-    let summary = e
-        .chat
-        .texts()
-        .into_iter()
-        .find(|t| t.contains("are closed"))
-        .expect("the summary");
-    assert!(
-        summary.contains("[Ben Berg](https://matrix.to/#/@ben:house.org): Tonne kaufen"),
-        "{summary}"
-    );
-    assert!(summary.contains("@Anna: Liste"), "{summary}");
-    let pinged = e.chat.pinged.lock().unwrap().clone();
-    assert_eq!(pinged.len(), 1);
-    assert_eq!(pinged[0].1, vec!["@ben:house.org".to_owned()]);
-    // the wiki keeps the mention as it was: the next minutes mention Ben again
-    let st = e.state.lock().await;
-    let carried: Vec<&str> = st.plenums["house"]
-        .open_tasks
-        .iter()
-        .map(|c| c.text.as_str())
-        .collect();
-    assert!(
-        carried.contains(&"@[Ben Berg](mention://m1/user/u1): Tonne kaufen"),
-        "{carried:?}"
-    );
 }
 
 #[tokio::test]

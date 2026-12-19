@@ -7,7 +7,7 @@ use crate::{
     schedule::{describe_day, describe_meeting, MeetingKey},
     state::{Carried, Top},
 };
-use mxbot_common::matrix_sdk::ruma::OwnedUserId;
+use mxbot_common::format::html_escape;
 
 /// The line agenda items from the chat are put above. It is plain text on purpose: Outline
 /// keeps it exactly as it is, while formatting would come back in another spelling.
@@ -213,6 +213,14 @@ pub fn render_template(
         .replace("{{date}}", &date.format("%-d %B %Y").to_string())
         .replace("{{time}}", &time)
         .replace("{{iso_date}}", &date.format("%Y-%m-%d").to_string());
+    if !plenum.decision_summary {
+        // no result is written onto this plenum's pages: the line that keeps its place and
+        // promises it is left out (chat minutes then go above the topics)
+        let marker = crate::page::RESULT_MARKER;
+        text = text
+            .replace(&format!("{marker}\n\n"), "")
+            .replace(marker, "");
+    }
     if text.contains(OPEN_TASKS_PLACEHOLDER) {
         text = text.replace(OPEN_TASKS_PLACEHOLDER, tasks_block.trim_end());
         // an empty placeholder leaves no blank lines behind
@@ -599,22 +607,27 @@ pub fn protocols_doc_text(plenum: &Plenum) -> String {
 /// An example of finished minutes (the page `<Name>: Example minutes`): how the template
 /// looks once a meeting was written down. Never read for decisions or tasks.
 pub fn example_doc_text(plenum: &Plenum) -> String {
+    // the result box as `summary::result_box` writes it from the minutes below, where the
+    // plenum has one (`decision_summary`)
+    let (result, about_result) = if plenum.decision_summary {
+        (
+            ":::success\n**Result of the plenum**\n\n**Bins in the yard**\n\n\
+             - ✅ we ask the landlord for a second yellow bin.\n\n**Compost bin**\n\n\
+             - ✅ we buy the compost bin from the house cash box.\n:::\n\n",
+            "The result box at the top is what the bot wrote when the minutes were closed: \
+             what was decided, and nothing else. It follows the minutes when they are \
+             corrected later, so correct them and not the box. ",
+        )
+    } else {
+        ("", "")
+    };
     format!(
         "_An example of finished minutes, to copy from. The real ones are under “{protocols}”; \
          the bot makes them from the template before each meeting._
 
 **{name}** · Sunday, 1 November 2026, 19:00
 
-:::success
-**Result of the plenum** (filled in by the bot when the minutes were closed)
-
-- ✅ Bins in the yard: we ask the landlord for a second yellow bin.
-- ✅ Compost bin: we buy the compost bin from the house cash box.
-- ⏭️ On the next page: Bike cellar (not reached)
-- 📌 Tasks: Ben: write to the landlord about the second bin by Friday; Cara: buy the compost bin by next Sunday
-:::
-
-## Topics
+{result}## Topics
 
 ### Bins in the yard
 
@@ -660,7 +673,7 @@ It is too full; old bikes could go. Goal: a discussion.
 
 - [x] Dan: put up the new cleaning rota
 
-_The result box at the top is what the bot wrote when the minutes were closed. The lines \
+_{about_result}The lines \
 starting with ✅ or with “Decision:” went into the list of decisions (other words work too: \
 “Approved:”, “Beschluss:”). “Bike cellar” has nothing below “Outcome”: it came onto the next \
 page by itself. Ben's task (a line with ➡️) and Cara's (a checklist item) are still open, so \
@@ -756,7 +769,7 @@ pub fn overview_text(
     };
     t.push_str(&format!(
         "\nThe meetings are in the calendar {calendar}: add, move or cancel them there, or \
-         make a series. This page, the agendas and the reminders follow it.\n"
+         make a series. This page and the meetings' pages follow it.\n"
     ));
     t.push_str(
         "\n## Bringing in a topic\n\nOpen the next meeting's page above and add a heading \
@@ -783,14 +796,26 @@ pub fn overview_text(
          comes along to the next page and shows here under \"Open tasks\"; tick it off when it \
          is done.\n\
          5. **After the meeting.** {after} after its end (or at once when someone writes \
-         `!minutes done` in the chat), the bot closes the page: a short result at its top, the \
+         `!minutes done` in the chat), the bot closes the page: {result}the \
          decisions into the list. A topic whose result stayed empty comes onto the next page \
-         by itself.\n\
-         6. **The chat.** Depending on the plenum's settings (`!plenum settings`) the bot posts \
-         only the link to each new page, or also a reminder and a summary. `!minutes \
-         confidential` keeps everything from a meeting's page out of the chat, `!minutes link` \
-         gives only the link; `!minutes full` the summary again (`!minutes confidential 14.11.` \
-         for another day).\n",
+         by itself. Minutes corrected later are still followed: the lists{and_box} say what \
+         the page says, a good hour after the last change.\n\
+         6. **The chat.** The bot writes one message there by itself: that a meeting starts, \
+         with the link to its page. Minutes, results and decisions are here in the wiki and \
+         are not posted. `!minutes confidential` keeps a meeting's link out of the chat too \
+         (`!minutes confidential 14.11.` for another day); `!minutes link` and `!minutes \
+         full` give it back.\n",
+        result = if plenum.decision_summary {
+            "what was decided goes into a box at its top (\"Result of the plenum\"; correct \
+             the minutes, not the box: one changed by hand is left as it is from then on), "
+        } else {
+            ""
+        },
+        and_box = if plenum.decision_summary {
+            " and the box"
+        } else {
+            ""
+        },
         before = page_opens(plenum),
         after = hours(plenum.close_after_hours),
         template = links.template,
@@ -843,115 +868,66 @@ pub fn overview_text(
     t
 }
 
-/// Said once when a meeting that was announced leaves the calendar.
-pub fn cancellation(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    publication: Publication,
-) -> String {
-    let mut text = format!(
-        "❌ **{}** on {} is cancelled (no longer in the calendar).",
-        plenum.name,
-        describe_meeting(key)
-    );
-    if publication != Publication::Confidential {
-        text.push_str(&format!(
-            " Its topics move to the next page; this one stays in the wiki: {link}"
-        ));
-    }
-    text
+/// The one message the bot sends into a plenum's room by itself: that a meeting starts
+/// (docs/PLENUM-PAGES.md §5). The meeting's name is the link to its page; a confidential
+/// meeting's is no link, and nothing of its page is in the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartNotice {
+    /// The plenum's name, as people wrote it in the configuration: text, never markup.
+    pub name: String,
+    /// The local time of the start, "19:00".
+    pub time: String,
+    /// The bot got to it after the start (it was down, or the page came late).
+    pub late: bool,
+    /// The page's address; None: not shown.
+    pub page: Option<String>,
 }
 
-/// The message with the page's link, when the page is open (again after a move:
-/// `moved_from`). A confidential meeting's says when it is and nothing from the wiki.
-pub fn announcement(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    moved_from: Option<MeetingKey>,
-    publication: Publication,
-) -> String {
-    let moved = moved_from
-        .map(|old| format!(" (moved from {})", describe_meeting(old)))
-        .unwrap_or_default();
-    if publication == Publication::Confidential {
-        return format!(
-            "🔒 **{}** on {}{moved}: confidential\n\nThe page is made in the wiki as usual; \
-             nothing from it comes into the chat.",
-            plenum.name,
-            describe_meeting(key)
-        );
+impl StartNotice {
+    /// `page`: only an address a client can open (http, https) is one.
+    pub fn new(plenum: &Plenum, key: MeetingKey, late: bool, page: Option<String>) -> Self {
+        Self {
+            name: plenum.name.clone(),
+            time: key.0.format("%H:%M").to_string(),
+            late,
+            page: page.filter(|url| {
+                let known = url.starts_with("https://") || url.starts_with("http://");
+                known && !url.contains(char::is_whitespace)
+            }),
+        }
     }
-    format!(
-        "📝 **{}** on {}{moved}: the page for its topics and minutes is open. Add your topics \
-         there, or write `!top <topic>` here.\n\n{link}",
-        plenum.name,
-        describe_meeting(key)
-    )
-}
 
-/// The link message of a meeting that left the calendar (`messages quiet` edits the message
-/// to this instead of posting the cancellation).
-pub fn cancelled_link(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    publication: Publication,
-) -> String {
-    let mut text = format!(
-        "❌ ~~**{}** on {}~~: cancelled.",
-        plenum.name,
-        describe_meeting(key)
-    );
-    if publication != Publication::Confidential {
-        text.push_str(&format!(
-            " Its topics move to the next page; this one stays in the wiki: {link}"
-        ));
+    fn verb(&self) -> &'static str {
+        if self.late {
+            "started"
+        } else {
+            "starts"
+        }
     }
-    text
-}
 
-/// `started`: the bot came back during the meeting.
-pub fn reminder(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    started: bool,
-    publication: Publication,
-) -> String {
-    let verb = if started { "started" } else { "starts" };
-    let mut text = format!(
-        "⏰ **{}** {verb} at {}.",
-        plenum.name,
-        key.0.format("%H:%M")
-    );
-    if publication != Publication::Confidential {
-        text.push_str(&format!("\n\nThe page: {link}"));
+    /// The text for clients that show no formatting, and for notifications: readable by
+    /// itself, the address after the sentence.
+    pub fn plain(&self) -> String {
+        let mut text = format!("⏰ {} {} at {}.", self.name, self.verb(), self.time);
+        if let Some(page) = &self.page {
+            text.push(' ');
+            text.push_str(page);
+        }
+        text
     }
-    text
-}
 
-/// When the minutes of a meeting that shares only the link, or nothing, are closed: no
-/// decision, task or name from them.
-pub fn closed_note(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    publication: Publication,
-) -> String {
-    match publication {
-        Publication::Confidential => format!(
-            "🔒 The minutes of **{}** on {} are closed. They are confidential: the decisions \
-             and tasks are in the wiki only.",
-            plenum.name,
-            describe_meeting(key)
-        ),
-        _ => format!(
-            "✅ The minutes of **{}** on {} are closed: {link}",
-            plenum.name,
-            describe_meeting(key)
-        ),
+    /// The formatted text (Matrix HTML): the name in bold, as the link.
+    pub fn html(&self) -> String {
+        let name = html_escape(&self.name);
+        let name = match &self.page {
+            Some(page) => format!("<a href=\"{}\">{name}</a>", html_escape(page)),
+            None => name,
+        };
+        format!(
+            "⏰ <strong>{name}</strong> {} at {}.",
+            self.verb(),
+            self.time
+        )
     }
 }
 
@@ -970,173 +946,12 @@ pub fn may_share_task(task: &str, withheld: &[String]) -> bool {
 pub fn publication_text(publication: Publication) -> &'static str {
     match publication {
         Publication::Full => {
-            "the link, and after the meeting a summary with the decisions and open tasks"
+            "the page's link when the meeting starts; `!minutes template` names the page's \
+             topics and the open tasks"
         }
-        Publication::Link => "only the link to the minutes, no summary",
-        Publication::Confidential => "nothing from the minutes: no link, no summary",
+        Publication::Link => "the page's link when the meeting starts, nothing else from it",
+        Publication::Confidential => "nothing from the page, no link either",
     }
-}
-
-/// The summary when the protocol is closed.
-pub fn summary(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    outcome: &Outcome,
-    decisions_link: Option<&str>,
-) -> String {
-    let mut text = format!(
-        "✅ The minutes of **{}** on {} are closed: {link}",
-        plenum.name,
-        describe_meeting(key)
-    );
-    if outcome.decisions.is_empty() {
-        text.push_str("\n\nNo decisions recorded.");
-    } else {
-        text.push_str("\n\n**Decisions**\n");
-        for d in &outcome.decisions {
-            text.push_str(&format!("\n- {d}"));
-        }
-        if let Some(l) = decisions_link {
-            text.push_str(&format!("\n\nAll decisions: {l}"));
-        }
-    }
-    if !outcome.tasks.is_empty() {
-        text.push_str("\n\n**Open tasks**\n");
-        for t in &outcome.tasks {
-            text.push_str(&format!("\n- {t}"));
-        }
-    }
-    text
-}
-
-/// The longest minutes message (CHAT-MINUTES.md §8); in place of a longer one the room gets
-/// the summary, with the link to the page.
-pub const MINUTES_MESSAGE_MAX: usize = 16_000;
-
-/// A line of the page as a line of the message: list marks as "- ", checkboxes as ☐ and ☑.
-fn message_line(line: &str) -> String {
-    match strip_list_marker(line.trim()) {
-        (Some(false), rest) => format!("☐ {}", rest.trim()),
-        (Some(true), rest) => format!("☑ {}", rest.trim()),
-        (None, rest) => rest.trim().to_owned(),
-    }
-}
-
-/// The page's notice that its minutes went into the plenum's room (PLENUM-PAGES.md §13):
-/// when, in the plenum's time zone, and a link to the message; in the form of the notice chat
-/// minutes have on their page. `summary`: the message has the decisions and tasks, not the
-/// minutes in full. `updated`: when the message was last edited to follow the page. It gives
-/// times and never says the message is current.
-pub fn publication_note<T: chrono::TimeZone>(
-    at: chrono::DateTime<T>,
-    link: &str,
-    summary: bool,
-    updated: Option<chrono::DateTime<T>>,
-) -> String
-where
-    T::Offset: std::fmt::Display,
-{
-    let what = if summary { "Summary posted" } else { "Posted" };
-    let updated = updated.map_or_else(String::new, |u| {
-        format!(", updated on {}", u.format("%-d %B %Y at %H:%M"))
-    });
-    format!(
-        ":::info\n📤 {what} in Matrix on {}{updated} · [View in Matrix]({link})\n:::",
-        at.format("%-d %B %Y at %H:%M")
-    )
-}
-
-/// The first words of the line of [`publication_note`] (after its emoji).
-pub const PUBLICATION_MARK: &str = "📤";
-
-/// The minutes written on the page as one message (CHAT-MINUTES.md §8): when and who, each topic with its
-/// result, the decisions, what moves on, the open tasks (`outcome`: without the withheld
-/// ones; a result line holding one is left out too), the link. No tables, checkboxes as ☐.
-/// None above [`MINUTES_MESSAGE_MAX`].
-pub fn minutes_message(
-    plenum: &Plenum,
-    key: MeetingKey,
-    link: &str,
-    topics: &[crate::page::Topic],
-    outcome: &Outcome,
-    withheld: &[String],
-) -> Option<String> {
-    use crate::page::Reading;
-    let mut text = format!(
-        "📋 **Minutes of {}**, {}",
-        plenum.name,
-        describe_meeting(key)
-    );
-    // who was there and who wrote stays on the page: the room hears what was decided
-    for t in topics {
-        text.push_str(&format!("\n\n**{}**", t.title()));
-        match t.reading {
-            Reading::NotReached | Reading::NoResult => text.push_str(" (on the next page)"),
-            Reading::Check => text.push_str(" (two \"Outcome\" lines, see the page)"),
-            Reading::Decided | Reading::Discussed => {}
-        }
-        for line in &t.result {
-            let (_, rest) = strip_list_marker(line.trim());
-            if !may_share_task(rest, withheld) {
-                continue;
-            }
-            text.push_str(&format!("\n- {}", message_line(line)));
-        }
-    }
-    if !outcome.decisions.is_empty() {
-        text.push_str("\n\n**Decisions**\n");
-        for d in &outcome.decisions {
-            text.push_str(&format!("\n- {d}"));
-        }
-    }
-    let moved: Vec<String> = topics
-        .iter()
-        .filter(|t| t.reading.carried())
-        .map(|t| t.title())
-        .collect();
-    if !moved.is_empty() {
-        text.push_str(&format!("\n\n**Postponed:** {}", moved.join(", ")));
-    }
-    if !outcome.tasks.is_empty() {
-        text.push_str("\n\n**Open tasks**\n");
-        for t in &outcome.tasks {
-            text.push_str(&format!("\n- ☐ {t}"));
-        }
-    }
-    text.push_str(&format!("\n\nThe page: {link}"));
-    (text.chars().count() <= MINUTES_MESSAGE_MAX).then_some(text)
-}
-
-/// The text for Matrix: each mention of a wiki user in Outline's Markdown
-/// (`@[Ben](mention://<id>/user/<user id>)`, the form Outline writes and reads back as a live
-/// mention) as a Matrix mention of the person `account` finds for the shown name, else as
-/// the plain `@Ben`; a mention of something else (`mention://…/issue/…`) as its label. With
-/// the accounts it mentions, each once, so the message can ping them.
-pub fn for_matrix(
-    text: &str,
-    account: impl Fn(&str) -> Option<OwnedUserId>,
-) -> (String, Vec<OwnedUserId>) {
-    let mut out = String::with_capacity(text.len());
-    let mut users: Vec<OwnedUserId> = Vec::new();
-    let mut at = 0;
-    for m in mentions(text) {
-        out.push_str(&text[at..m.span.start]);
-        let is_user = m.target.split('/').nth(1) == Some("user");
-        match is_user.then(|| account(m.label)).flatten() {
-            Some(id) => {
-                out.push_str(&format!("[{}](https://matrix.to/#/{id})", m.label));
-                if !users.contains(&id) {
-                    users.push(id);
-                }
-            }
-            None if is_user => out.push_str(&format!("@{}", m.label)),
-            None => out.push_str(m.label),
-        }
-        at = m.span.end;
-    }
-    out.push_str(&text[at..]);
-    (out, users)
 }
 
 /// A wiki mention in a text: `@[label](mention://target)`.
@@ -1188,10 +1003,24 @@ pub(crate) fn outside_mentions(text: &str, f: impl Fn(&str) -> String) -> String
     out
 }
 
-/// A text from the wiki with its mentions as names (`@Ben Berg`): for a list or a message
-/// that is no page people write in.
+/// A text from the wiki with its mentions as names: each mention of a wiki user in Outline's
+/// Markdown (`@[Ben](mention://<id>/user/<user id>)`, the form Outline writes and reads back
+/// as a live mention) as the plain `@Ben`, a mention of something else
+/// (`mention://…/issue/…`) as its label. For a list or an answer that is no page people
+/// write in.
 pub(crate) fn plain_mentions(text: &str) -> String {
-    for_matrix(text, |_| None).0
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for m in mentions(text) {
+        out.push_str(&text[at..m.span.start]);
+        if m.target.split('/').nth(1) == Some("user") {
+            out.push('@');
+        }
+        out.push_str(m.label);
+        at = m.span.end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 #[cfg(test)]
@@ -1210,7 +1039,6 @@ mod tests {
             collection: "House plenum".into(),
             calendar: "plenum-house".into(),
             prepare_days: 3,
-            remind_minutes: 30,
             duration_minutes: 120,
             close_after_hours: 12,
             organizers: HashSet::new(),
@@ -1219,67 +1047,14 @@ mod tests {
             manage_room: true,
             access: crate::config::Access::House,
             publication: crate::config::Publication::Full,
-            messages: crate::config::Messages::All,
             room_settings: true,
             page_after_days: None,
+            decision_summary: false,
         }
     }
 
     fn key() -> MeetingKey {
         "2026-11-01 19:00".parse().unwrap()
-    }
-
-    #[test]
-    fn the_minutes_as_one_message() {
-        let page = "**House plenum**\n\n| Facilitation | Minutes | Present |\n|---|---|---|\n| Anna | Ben | all |\n\n## Topics\n\n### Bins\n\n**Result:** yellow ones\n\nDecision: We buy yellow bins.\n\n* [ ] Ben: order them\n\n* [ ] Cara: secret task\n\n### Garden\n\nResult:\n\n## Tasks\n\n- [ ] Ben: order them\n- [ ] Cara: secret task\n";
-        let topics = crate::page::topics(page);
-        let withheld = vec!["Cara: secret task".to_owned()];
-        let outcome = extract(page);
-        let shown = Outcome {
-            decisions: outcome.decisions.clone(),
-            tasks: (outcome.tasks.iter())
-                .filter(|t| may_share_task(t, &withheld))
-                .cloned()
-                .collect(),
-        };
-        let text = minutes_message(
-            &plenum(),
-            key(),
-            "https://wiki/x",
-            &topics,
-            &shown,
-            &withheld,
-        )
-        .unwrap();
-        // nobody's name from the page's old people row: who was there stays on the page
-        assert!(
-            text.starts_with(
-                "📋 **Minutes of House plenum**, Sunday, 1 November 2026 at 19:00\n\n**Bins**"
-            ),
-            "{text}"
-        );
-        assert!(
-            !text.contains("Facilitation") && !text.contains("Present"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "**Bins**\n- yellow ones\n- Decision: We buy yellow bins.\n- ☐ Ben: order them"
-            ),
-            "{text}"
-        );
-        assert!(text.contains("**Garden** (on the next page)"));
-        assert!(text.contains("**Decisions**\n\n- We buy yellow bins."));
-        assert!(text.contains("**Postponed:** Garden"));
-        assert!(text.contains("**Open tasks**\n\n- ☐ Ben: order them"));
-        assert!(!text.contains("secret") && !text.contains('|'), "{text}");
-        assert!(text.ends_with("The page: https://wiki/x"));
-        let long: Vec<String> = (0..2000).map(|i| format!("decision number {i}")).collect();
-        let big = Outcome {
-            decisions: long,
-            tasks: Vec::new(),
-        };
-        assert!(minutes_message(&plenum(), key(), "x", &[], &big, &[]).is_none());
     }
 
     fn top(text: &str) -> Top {
@@ -1298,7 +1073,19 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(crate::page::TOPIC_MARKER));
-        assert!(text.contains(crate::page::RESULT_MARKER));
+        // the result's place is kept only where a result is written
+        assert!(!text.contains(crate::page::RESULT_MARKER));
+        assert!(text.contains("19:00\n\n## Topics"), "{text}");
+        let mut with_result = plenum();
+        with_result.decision_summary = true;
+        let kept = render_template(DEFAULT_TEMPLATE, &with_result, key(), &[]);
+        assert!(
+            kept.contains(&format!(
+                "19:00\n\n{}\n\n## Topics",
+                crate::page::RESULT_MARKER
+            )),
+            "{kept}"
+        );
         // a page with topics and none in it yet
         assert!(crate::page::has_topics(&text));
         assert!(crate::page::topics(&text).is_empty(), "{text}");
@@ -1420,61 +1207,17 @@ mod tests {
     }
 
     #[test]
-    fn wiki_mentions_become_matrix_mentions() {
-        let ben: OwnedUserId = "@ben:house.org".try_into().unwrap();
-        let known = {
-            let ben = ben.clone();
-            move |label: &str| (label == "Ben Berg").then(|| ben.clone())
-        };
-        let (text, users) = for_matrix(
-            "- @[Ben Berg](mention://a1/user/u1): bins, and @[Ben Berg](mention://a2/user/u1) \
-             again; @[Cara](mention://a3/user/u2) too, see @[Epic](mention://a4/issue/i1). \
-             Mail me @[home] or (here)",
-            &known,
-        );
+    fn wiki_mentions_become_plain_names() {
         assert_eq!(
-            text,
-            "- [Ben Berg](https://matrix.to/#/@ben:house.org): bins, and \
-             [Ben Berg](https://matrix.to/#/@ben:house.org) again; @Cara too, see Epic. \
+            plain_mentions(
+                "- @[Ben Berg](mention://a1/user/u1): bins, and @[Ben Berg](mention://a2/user/u1) \
+                 again; @[Cara](mention://a3/user/u2) too, see @[Epic](mention://a4/issue/i1). \
+                 Mail me @[home] or (here)"
+            ),
+            "- @Ben Berg: bins, and @Ben Berg again; @Cara too, see Epic. \
              Mail me @[home] or (here)"
         );
-        assert_eq!(users, vec![ben]);
-        assert_eq!(
-            for_matrix("no mention", &known),
-            ("no mention".to_owned(), vec![])
-        );
-    }
-
-    #[test]
-    fn only_a_wiki_mention_of_a_known_person_pings_in_the_chat() {
-        let ben: OwnedUserId = "@ben:house.org".try_into().unwrap();
-        let known = {
-            let ben = ben.clone();
-            move |label: &str| (label == "Ben").then(|| ben.clone())
-        };
-        // what someone typed into the wiki: a Matrix ID, a pill link, @room, raw HTML
-        let (text, users) = for_matrix(
-            "- @[Ben](mention://a1/user/u1) asks @eve:house.org and \
-             [Eve](https://matrix.to/#/@eve:house.org), @room <b>loud</b>",
-            &known,
-        );
-        assert_eq!(users, vec![ben.clone()]);
-        // as the bot sends it (`send_mentioning`: `message` in main.rs)
-        let json = users
-            .iter()
-            .fold(
-                mxbot_common::format::Message::markdown(
-                    mxbot_common::format::Text::new().trusted_markup(text),
-                ),
-                |m, u| m.mention(u),
-            )
-            .to_json(None);
-        assert_eq!(
-            json["m.mentions"],
-            serde_json::json!({"user_ids": ["@ben:house.org"]})
-        );
-        let html = json["formatted_body"].as_str().unwrap();
-        assert!(html.contains("&lt;b&gt;loud&lt;/b&gt;"), "{html}");
+        assert_eq!(plain_mentions("no mention"), "no mention");
     }
 
     #[test]
@@ -1525,27 +1268,6 @@ Decisions were taken quickly.
         );
     }
 
-    #[test]
-    fn the_summary_lists_what_was_decided() {
-        let o = Outcome {
-            decisions: vec!["Compost".into()],
-            tasks: vec!["Anna orders".into()],
-        };
-        let s = summary(
-            &plenum(),
-            key(),
-            "https://w/doc/x",
-            &o,
-            Some("https://w/doc/b"),
-        );
-        assert!(s.contains("- Compost"));
-        assert!(s.contains("- Anna orders"));
-        assert!(s.contains("All decisions: https://w/doc/b"));
-        assert!(!s.contains("PDF"), "{s}");
-        let none = summary(&plenum(), key(), "l", &Outcome::default(), None);
-        assert!(none.contains("No decisions"));
-    }
-
     fn carried(text: &str) -> Carried {
         Carried {
             text: text.into(),
@@ -1578,40 +1300,69 @@ Decisions were taken quickly.
         );
     }
 
+    /// The one message into a room: the name and the time, the page's address only when it
+    /// is given, and only an address a client opens.
     #[test]
-    fn a_confidential_meeting_brings_nothing_from_the_wiki_into_the_chat() {
+    fn the_start_of_a_meeting_in_both_forms() {
         let link = "https://wiki.test/doc/house-plenum-2026-11-01";
-        let moved = Some("2026-10-31 19:00".parse().unwrap());
-        let texts = [
-            announcement(&plenum(), key(), link, moved, Publication::Confidential),
-            reminder(&plenum(), key(), link, false, Publication::Confidential),
-            cancellation(&plenum(), key(), link, Publication::Confidential),
-            cancelled_link(&plenum(), key(), link, Publication::Confidential),
-            closed_note(&plenum(), key(), link, Publication::Confidential),
-        ];
-        for t in &texts {
-            assert!(!t.contains("wiki.test") && !t.contains("2 items"), "{t}");
-            assert!(t.contains("House plenum"), "{t}");
-        }
-        assert!(texts[0].contains("Sunday, 1 November 2026 at 19:00 (moved from Saturday"));
-        assert!(texts[0].contains("confidential"));
-        assert!(texts[4].contains("are closed") && texts[4].contains("confidential"));
-
-        // link only: the link, never a decision or a task
-        let a = announcement(&plenum(), key(), link, None, Publication::Link);
-        assert!(a.contains(link) && a.contains("page"), "{a}");
-        assert!(reminder(&plenum(), key(), link, true, Publication::Link).contains(link));
-        let closed = closed_note(&plenum(), key(), link, Publication::Link);
-        assert!(closed.contains(link) && !closed.contains("PDF"), "{closed}");
-
-        // full: as always, and how to share less
-        let a = announcement(&plenum(), key(), link, None, Publication::Full);
-        assert!(
-            a.ends_with(&format!("`!top <topic>` here.\n\n{link}")),
-            "{a}"
+        let n = StartNotice::new(&plenum(), key(), false, Some(link.to_owned()));
+        assert_eq!(
+            n.plain(),
+            format!("⏰ House plenum starts at 19:00. {link}")
         );
-        assert!(cancellation(&plenum(), key(), link, Publication::Full).contains(link));
-        assert!(cancelled_link(&plenum(), key(), link, Publication::Full).contains(link));
+        assert_eq!(
+            n.html(),
+            format!("⏰ <strong><a href=\"{link}\">House plenum</a></strong> starts at 19:00.")
+        );
+        // told late: it says so
+        let late = StartNotice::new(&plenum(), key(), true, None);
+        assert_eq!(late.plain(), "⏰ House plenum started at 19:00.");
+        assert_eq!(
+            late.html(),
+            "⏰ <strong>House plenum</strong> started at 19:00."
+        );
+        // no page given (a confidential meeting): nothing of the wiki in either form
+        let quiet = StartNotice::new(&plenum(), key(), false, None);
+        for text in [quiet.plain(), quiet.html()] {
+            assert!(!text.contains("wiki") && !text.contains("href"), "{text}");
+        }
+        // an address that is none a client opens is left out, not shown broken
+        for odd in [
+            "javascript:alert(1)",
+            "matrix:u/eve:example.org",
+            "/doc/relative",
+            "https://wiki.test/doc/a b",
+            "https://wiki.test/doc/a\n<b>",
+            "",
+        ] {
+            let n = StartNotice::new(&plenum(), key(), false, Some(odd.to_owned()));
+            assert_eq!(n.page, None, "{odd:?}");
+            assert_eq!(n.plain(), "⏰ House plenum starts at 19:00.");
+        }
+    }
+
+    /// What people typed (a plenum's name) and what the wiki gave (the address) are text and
+    /// an attribute's value in the HTML: they cannot add markup or leave the attribute.
+    #[test]
+    fn the_start_escapes_the_name_and_the_address() {
+        let mut p = plenum();
+        p.name = "Küche <3 & \"Garten\" 'Hof' </strong><script>".into();
+        let url = "https://wiki.test/doc/a?x=1&y=\"onmouseover=\"x'<>";
+        let n = StartNotice::new(&p, key(), false, Some(url.to_owned()));
+        let html = n.html();
+        assert_eq!(
+            html,
+            "⏰ <strong><a href=\"https://wiki.test/doc/a?x=1&amp;y=&quot;onmouseover=&quot;x&#39;&lt;&gt;\">\
+             Küche &lt;3 &amp; &quot;Garten&quot; &#39;Hof&#39; &lt;/strong&gt;&lt;script&gt;</a></strong> starts at 19:00."
+        );
+        // the tags are the bot's own five, whatever the values are
+        let tags: Vec<&str> = html
+            .match_indices('<')
+            .map(|(i, _)| &html[i..i + 3])
+            .collect();
+        assert_eq!(tags, ["<st", "<a ", "</a", "</s"]);
+        // the plain form says it as it is
+        assert_eq!(n.plain(), format!("⏰ {} starts at 19:00. {url}", p.name));
     }
 
     #[test]

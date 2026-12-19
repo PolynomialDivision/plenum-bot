@@ -1004,26 +1004,44 @@ pub fn topics_heading_line(markdown: &str) -> Option<String> {
     topics_heading(&ls).map(|i| ls[i].to_owned())
 }
 
-/// Whether the page has its result box.
+/// Whether the page has a result box.
+#[cfg(test)]
 pub fn has_box(markdown: &str) -> bool {
-    markdown.lines().any(|l| clean(l).starts_with(BOX_TITLE))
+    !boxes(markdown).is_empty()
 }
 
-/// Where the result box is in the page's Markdown: from its `:::success` line to the end of
-/// the `:::` that closes it.
-pub fn box_range(markdown: &str) -> Option<std::ops::Range<usize>> {
+/// Where the page's result boxes are in its Markdown (a page has one, or none): each from
+/// the line that opens its notice to the end of the `:::` that closes it.
+pub fn boxes(markdown: &str) -> Vec<std::ops::Range<usize>> {
     let mut lines = Vec::new();
     let mut at = 0;
     for line in markdown.split_inclusive('\n') {
         lines.push((at, line));
         at += line.len();
     }
-    let title = (1..lines.len()).find(|&i| {
-        lines[i - 1].1.trim().starts_with(":::") && clean(lines[i].1).starts_with(BOX_TITLE)
-    })?;
-    let close = (title + 1..lines.len()).find(|&i| lines[i].1.trim() == ":::")?;
-    let (to, line) = lines[close];
-    Some(lines[title - 1].0..to + line.trim_end_matches(['\n', '\r']).len())
+    let mut found = Vec::new();
+    let mut i = 1;
+    while i < lines.len() {
+        let titled =
+            NOTICES.contains(&lines[i - 1].1.trim()) && clean(lines[i].1).starts_with(BOX_TITLE);
+        let close = (titled)
+            .then(|| (i + 1..lines.len()).find(|&j| lines[j].1.trim() == ":::"))
+            .flatten();
+        let Some(close) = close else {
+            i += 1;
+            continue;
+        };
+        let (to, line) = lines[close];
+        found.push(lines[i - 1].0..to + line.trim_end_matches(['\n', '\r']).len());
+        i = close + 2;
+    }
+    found
+}
+
+/// The first of [`boxes`].
+#[cfg(test)]
+pub fn box_range(markdown: &str) -> Option<std::ops::Range<usize>> {
+    boxes(markdown).into_iter().next()
 }
 
 /// The page without its result box (it repeats the decisions) and without the template's
@@ -1060,13 +1078,6 @@ pub fn without_box(markdown: &str) -> String {
     out.join("\n")
 }
 
-/// Chat minutes of the meeting, for its result box (docs/CHAT-MINUTES.md): their section is
-/// on the page; of the page's topics without a result only those they postpone move on.
-pub struct ChatBox<'a> {
-    /// The minutes' postponed lines: the topics they name move on, the others do not.
-    pub postponed: &'a [String],
-}
-
 /// Whether a postponed line of chat minutes names `topic`.
 pub fn postponed_names(postponed: &[String], topic: &Topic) -> bool {
     postponed
@@ -1084,194 +1095,15 @@ pub fn postponed_block(text: &str, from: NaiveDate, link: &str) -> String {
     )
 }
 
-/// The result box (§4.4): what was decided (by topic) and discussed, what moves on, the tasks.
-/// `decisions`: all of the page's, also those outside a topic.
-#[cfg(test)]
-pub fn result_box(decisions: &[String], topics: &[Topic], tasks: &[String]) -> String {
-    result_box_with(decisions, topics, tasks, None)
-}
-
-/// [`result_box`] of a meeting with chat minutes: their link first; of the topics without a
-/// result only those a postponed line names move on, the others are in the chat minutes.
-#[cfg(test)]
-pub fn result_box_with(
-    decisions: &[String],
-    topics: &[Topic],
-    tasks: &[String],
-    chat: Option<&ChatBox>,
-) -> String {
-    result_box_full(decisions, topics, tasks, chat, &Glance::default())
-}
-
-/// What else the box shows at a glance: the open questions, the information given and the
-/// next plenum's agenda, as the minutes wrote them (marked lines only: nothing is guessed).
-#[derive(Default, Debug, Clone, PartialEq)]
-pub struct Glance {
-    pub questions: Vec<String>,
-    pub info: Vec<String>,
-    pub next: Vec<String>,
-}
-
-impl Glance {
-    /// From a record of minutes (the page's or the chat's).
-    pub fn of(record: &crate::record::Record) -> Glance {
-        use crate::record::Kind;
-        let text =
-            |k: Kind| -> Vec<String> { record.of(k).map(crate::record::with_topic).collect() };
-        Glance {
-            questions: text(Kind::Question),
-            info: text(Kind::Info),
-            next: record.next.clone(),
-        }
-    }
-
-    /// Both, without a line twice.
-    pub fn and(mut self, other: Glance) -> Glance {
-        for (to, from) in [
-            (&mut self.questions, other.questions),
-            (&mut self.info, other.info),
-            (&mut self.next, other.next),
-        ] {
-            for line in from {
-                if !to.iter().any(|l| crate::minutes::same(l, &line)) {
-                    to.push(line);
-                }
-            }
-        }
-        self
-    }
-}
-
-/// A decision's line in the box: a compromise and a rejection by their own mark.
-fn decision_item(topic: Option<&str>, d: &str) -> String {
-    let (mark, text) = if let Some(rest) = d.strip_prefix("🤝 ") {
-        ("🤝 Compromise", rest)
-    } else if let Some(rest) = d.strip_prefix("❌ ") {
-        ("❌ Rejected", rest)
-    } else {
-        ("✅ Decided", d)
-    };
-    let text = literal(&plain_mentions(text));
-    match topic {
-        Some(t) => format!("{} {t}: {text}", mark.split(' ').next().unwrap_or(mark)),
-        None => format!("{mark}: {text}"),
-    }
-}
-
-/// [`result_box_with`] and what else the minutes say at a glance (CHAT-MINUTES.md §6).
-pub fn result_box_full(
-    decisions: &[String],
-    topics: &[Topic],
-    tasks: &[String],
-    chat: Option<&ChatBox>,
-    glance: &Glance,
-) -> String {
-    let name = |t: &Topic| literal(&plain_mentions(&t.title()));
-    let names = |r: Reading| -> Vec<String> {
-        topics
-            .iter()
-            .filter(|t| t.reading == r)
-            .map(&name)
-            .collect()
-    };
-    let mut items: Vec<String> = Vec::new();
-    let mut shown: Vec<&String> = Vec::new();
-    for t in topics.iter().filter(|t| t.reading == Reading::Decided) {
-        for d in &t.decisions {
-            items.push(decision_item(Some(&name(t)), d));
-            shown.push(d);
-        }
-    }
-    for d in decisions.iter().filter(|d| !shown.contains(d)) {
-        items.push(decision_item(None, d));
-    }
-    let discussed = names(Reading::Discussed);
-    if !discussed.is_empty() {
-        items.push(format!("💬 Discussed: {}", discussed.join(", ")));
-    }
-    let mut moved: Vec<String> = Vec::new();
-    if let Some(c) = chat {
-        let open: Vec<&Topic> = topics.iter().filter(|t| t.reading.carried()).collect();
-        let (named, rest): (Vec<&Topic>, Vec<&Topic>) = open
-            .into_iter()
-            .partition(|t| postponed_names(c.postponed, t));
-        moved.extend(named.iter().map(|t| format!("{} (postponed)", name(t))));
-        moved.extend(
-            (c.postponed.iter())
-                .filter(|line| {
-                    !topics
-                        .iter()
-                        .any(|t| postponed_names(&[(*line).clone()], t))
-                })
-                .map(|line| format!("{} (postponed)", literal(&plain_mentions(line)))),
-        );
-        if !rest.is_empty() {
-            let rest: Vec<String> = rest.iter().map(|t| name(t)).collect();
-            items.push(format!("📝 In the chat minutes: {}", rest.join(", ")));
-        }
-    } else {
-        moved.extend(
-            names(Reading::NotReached)
-                .into_iter()
-                .map(|n| format!("{n} (not reached)")),
-        );
-        moved.extend(
-            names(Reading::NoResult)
-                .into_iter()
-                .map(|n| format!("{n} (no result written)")),
-        );
-    }
-    if !moved.is_empty() {
-        items.push(format!("⏭️ On the next page: {}", moved.join(", ")));
-    }
-    let check = names(Reading::Check);
-    if !check.is_empty() {
-        items.push(format!(
-            "❓ Two \"Outcome\" lines, so not carried over (copy it to the next page if it is still open): {}",
-            check.join(", ")
-        ));
-    }
-    if !tasks.is_empty() {
-        let tasks: Vec<String> = tasks.iter().map(|t| literal(&plain_mentions(t))).collect();
-        items.push(format!("📌 Tasks: {}", tasks.join("; ")));
-    }
-    let lines = |v: &[String]| -> String {
-        v.iter()
-            .map(|l| literal(&plain_mentions(l)))
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
-    if !glance.questions.is_empty() {
-        items.push(format!("❓ Open questions: {}", lines(&glance.questions)));
-    }
-    if !glance.info.is_empty() {
-        items.push(format!("ℹ️ Information: {}", lines(&glance.info)));
-    }
-    // the next plenum's agenda, but for what moves onto the next page already
-    let postponed = chat.map_or(&[][..], |c| c.postponed);
-    let next: Vec<String> = (glance.next.iter())
-        .filter(|n| !postponed.iter().any(|p| crate::minutes::same(p, n)))
-        .cloned()
-        .collect();
-    if !next.is_empty() {
-        items.push(format!("🗓️ Next plenum: {}", lines(&next)));
-    }
-    if items.is_empty() {
-        items.push("Nothing was written down.".to_owned());
-    }
-    let mut text = format!(
-        ":::success\n**{BOX_TITLE}** (filled in by the bot when the minutes were closed)\n\n"
-    );
-    for i in items {
-        text.push_str(&format!("- {i}\n"));
-    }
-    text.push_str(":::");
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result box with these decisions, as the bot writes it (`summary::result_box`).
+    fn result_box(decisions: &[&str]) -> String {
+        let lines: Vec<String> = decisions.iter().map(|d| format!("- ✅ {d}")).collect();
+        format!(":::success\n**{BOX_TITLE}**\n\n{}\n:::", lines.join("\n"))
+    }
 
     /// The section's end line is found by its words: with the emoji as Outline may give it
     /// back (without its variation selector, or escaped), not by a sentence that only quotes
@@ -1563,29 +1395,43 @@ Notes only, no result line.
         assert_eq!(topics(&old).len(), 1);
     }
 
+    /// The result box repeats what the page says: it is found as the page's one box, and
+    /// nothing in it is read as the page's (a decision, a task, a topic), whether it is the
+    /// decisions' box or the one a version before wrote.
     #[test]
-    fn the_box_says_what_came_of_it_and_is_read_once() {
+    fn the_box_is_found_and_never_read_as_the_page() {
         let text = page();
         let t = topics(&text);
         let all = crate::protocol::extract(&text).decisions;
-        let mut decisions = all.clone();
-        decisions.push("outside any topic".into());
-        let b = result_box(&decisions, &t, &["Anna: order it".into()]);
-        assert!(b.contains("- ✅ Washing machine: we buy a new one"), "{b}");
-        assert!(b.contains("- ✅ Decided: outside any topic"), "{b}");
-        assert!(
-            b.contains("Bike cellar (not reached), Garden (no result written)"),
-            "{b}"
+        let before = format!(
+            ":::success\n**{BOX_TITLE}** (filled in by the bot when the minutes were closed)\n\n- ✅ Washing machine: we buy a new one\n- ⏭️ On the next page: Bike cellar (not reached)\n- 📌 Tasks: Anna: order it\n:::"
         );
-        assert!(b.contains("not carried over (copy it"), "{b}");
+        for b in [
+            result_box(&["Washing machine: we buy a new one", "Decision: one more"]),
+            before,
+        ] {
+            let page = text.replace(RESULT_MARKER, &format!("\n\n{b}\n\n"));
+            let found = boxes(&page);
+            assert_eq!(found.len(), 1, "{page}");
+            assert_eq!(&page[found[0].clone()], b);
+            let plain = without_box(&page);
+            assert!(!plain.contains("Washing machine: we buy"));
+            assert!(!plain.contains("one more"));
+            assert!(plain.contains("### Washing machine"));
+            assert_eq!(crate::protocol::extract(&page).decisions, all);
+            assert_eq!(topics(&page), t);
+            let read = crate::record::parse(&plain, crate::record::Source::Wiki).to_read();
+            assert!(!format!("{read:?}").contains("one more"), "{read:?}");
+        }
+        let b = result_box(&["x"]);
         let page = text.replace(RESULT_MARKER, &format!("\n\n{b}\n\n"));
         assert!(has_box(&page));
         assert!(!has_box(&text));
-        let plain = without_box(&page);
-        assert!(!plain.contains("Washing machine: we buy"));
-        assert!(plain.contains("### Washing machine"));
-        assert_eq!(crate::protocol::extract(&page).decisions, all);
-        assert_eq!(topics(&page), t);
+        // a line that only names the box is none, nor is a notice of another title
+        assert!(boxes(&format!("**{BOX_TITLE}**\n\n- x\n")).is_empty());
+        assert!(boxes(":::info\nHelp\n:::\n\nResult of the plenum: fine\n").is_empty());
+        // two are two
+        assert_eq!(boxes(&format!("{b}\n\n{b}\n")).len(), 2);
     }
 
     #[test]
@@ -1680,7 +1526,7 @@ Notes only, no result line.
         assert!(t[1].reading.carried());
         assert_eq!(crate::protocol::extract(page).decisions, ["yellow ones"]);
         // the result box and the help are never read
-        let boxed = format!("{}\n\n{page}", result_box(&["old".into()], &[], &[]));
+        let boxed = format!("{}\n\n{page}", result_box(&["Decision: old"]));
         assert_eq!(crate::protocol::extract(&boxed).decisions, ["yellow ones"]);
         assert_eq!(topics(&boxed), t);
     }
@@ -1731,7 +1577,8 @@ Notes only, no result line.
         );
         assert_eq!(o.tasks, ["Ben: call the electrician"]);
         // the result box repeats decisions with its own marks: not read twice
-        let boxed = format!("{}\n\n{page}", result_box(&o.decisions, &t, &o.tasks));
+        let decided: Vec<&str> = o.decisions.iter().map(String::as_str).collect();
+        let boxed = format!("{}\n\n{page}", result_box(&decided));
         assert_eq!(crate::protocol::extract(&boxed).decisions, o.decisions);
     }
 
@@ -2222,8 +2069,9 @@ Notes only, no result line.
         }
     }
 
-    /// A decision that goes on after a Shift-Enter is one decision in the box: the topics
-    /// are read from the same lines as the page's decisions (`protocol::extract`).
+    /// A decision that goes on after a Shift-Enter is one decision, for the lists and in the
+    /// box: the topics are read from the same lines as the page's decisions
+    /// (`protocol::extract`).
     #[test]
     fn a_decision_continued_after_shift_enter_is_in_the_box_once() {
         let page = page_of(&[(
@@ -2234,8 +2082,10 @@ Notes only, no result line.
         let t = topics(&page);
         assert_eq!(o.decisions, ["we buy one from the cash box"]);
         assert_eq!(t[0].decisions, o.decisions);
-        let b = result_box(&o.decisions, &t, &o.tasks);
+        let read = crate::record::parse(&without_box(&page), crate::record::Source::Wiki);
+        let b = crate::summary::result_box(&crate::summary::decisions(&[&read])).expect("a box");
         assert_eq!(b.matches("we buy one").count(), 1, "{b}");
+        assert!(b.contains("from the cash box"), "{b}");
     }
 
     /// A topic carried on is not read for its tasks again on the next page: they were read at

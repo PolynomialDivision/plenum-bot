@@ -62,7 +62,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         st: &mut State,
         p: &Plenum,
         sender: &Sender,
-        room: &RoomId,
         name: &str,
         value: Option<&str>,
         now: DateTime<Utc>,
@@ -138,19 +137,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 ""
             }
         );
-        // changed elsewhere (an admin's direct chat): the room hears it, unless it is quiet
-        // (before the change or after it)
-        let now_p = self.effective(st, p);
-        let was_p = plenum_settings::apply(p, &before_values);
-        if room != p.room
-            && sends(now_p.messages, Notice::Setting)
-            && sends(was_p.messages, Notice::Setting)
-        {
-            let txn = format!("plenum-setting-{}", uuid::Uuid::new_v4());
-            if let Err(e) = self.chat.send(&p.room, &said, Notice::Setting, &txn).await {
-                warn!(plenum = %p.key, "Telling the room about a setting: {e:#}");
-            }
-        }
         said
     }
 }

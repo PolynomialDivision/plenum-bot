@@ -643,15 +643,6 @@ pub fn gate(
     }
 }
 
-/// Where a mention or a message to `person` goes: their address, else (an unusable preference)
-/// the first of their accounts no one else claims.
-pub fn address(people: &People, person: &Person) -> Option<OwnedUserId> {
-    match people.contact(person) {
-        Contact::Chosen(id) => Some(id),
-        _ => people.accounts(person).next().map(UserId::to_owned),
-    }
-}
-
 /// What the bot told whom, per person (their username).
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 pub struct Notices {
@@ -1797,17 +1788,6 @@ mod tests {
             }
         );
         assert!(!r.hold.as_ref().unwrap().confirmed);
-    }
-
-    #[test]
-    fn the_address_is_the_choice_else_the_house_account() {
-        let s = snap(vec![
-            person("a", &[], &[], None),
-            person("b", &[], &["@b:matrix.org"], Some("@b:matrix.org")),
-        ]);
-        let of = |name: &str| address(&s.people, s.people.by_username(name).unwrap());
-        assert_eq!(of("a"), Some(id("@a:h")));
-        assert_eq!(of("b"), Some(id("@b:matrix.org")));
     }
 
     #[test]

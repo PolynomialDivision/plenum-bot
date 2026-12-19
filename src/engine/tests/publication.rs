@@ -1,4 +1,6 @@
-//! What of the minutes goes into the chat (`!minutes full|link|confidential`).
+//! What of a meeting's page comes into the chat (`!minutes full|link|confidential`): the
+//! link in the message that it starts and in the answers to commands, and for `full` the
+//! page's topics and the open tasks in `!minutes template`. Never the minutes themselves.
 
 use super::*;
 
@@ -10,21 +12,6 @@ async fn say(e: &Engine<FakeWiki, FakeChat>, who: &Sender, s: &str, now: DateTim
 async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_chat() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    let house: OwnedUserId = "@ben:house.org".try_into().unwrap();
-    e.set_people(&People::new(vec![DirPerson {
-        id: "u-ben".into(),
-        username: "ben".into(),
-        name: "Ben Berg".into(),
-        email: None,
-        active: true,
-        groups: Default::default(),
-        stay_until: None,
-        matrix: mxbot_common::directory::Matrix {
-            house,
-            linked: Vec::new(),
-            preferred: None,
-        },
-    }]));
     let now = at(2026, 10, 20, 12, 0);
     let a = e
         .command(&room(), &anna(), cmd("!minutes confidential"), now)
@@ -35,7 +22,7 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
     );
     e.command(&room(), &anna(), cmd("!top Müll"), now).await;
 
-    e.tick(at(2026, 10, 29, 19, 0)).await; // prepared and announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // prepared
     let doc = e.wiki.by_title("House plenum 2026-11-01").expect("made");
     assert!(doc.text.contains("### Müll"), "chat items still go in");
     let a = e
@@ -49,7 +36,7 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         a.contains("Minutes: confidential") && !a.contains("2026-11-01"),
         "{a}"
     );
-    e.tick(at(2026, 11, 1, 18, 30)).await; // the reminder
+    e.tick(at(2026, 11, 1, 19, 0)).await; // it starts
     edit_doc(e, "House plenum 2026-11-01", |t| {
         t.push_str(
             "\nDecision: Kompost kommt.\n- [ ] @[Ben Berg](mention://m1/user/u1): Tonne kaufen\n",
@@ -62,14 +49,22 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
     e.tick(at(2026, 11, 2, 9, 1)).await; // closed
 
     let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "announcement, reminder, closed: {texts:?}");
-    for t in &texts {
-        for secret in ["wiki.test", "Kompost", "Tonne", "Ben", "Müll", "item"] {
-            assert!(!t.contains(secret), "{secret} in {t}");
-        }
+    assert_eq!(
+        texts,
+        ["⏰ House plenum starts at 19:00."],
+        "its start, without a link"
+    );
+    let a = e
+        .command(
+            &room(),
+            &anna(),
+            cmd("!minutes template"),
+            at(2026, 11, 2, 9, 2),
+        )
+        .await;
+    for secret in ["wiki.test", "Kompost", "Tonne", "Ben", "Müll"] {
+        assert!(!a.contains(secret), "{secret} in the template: {a}");
     }
-    assert!(texts[2].contains("are closed") && texts[2].contains("confidential"));
-    assert!(e.chat.pinged.lock().unwrap().is_empty(), "nobody pinged");
     // The wiki got everything as always.
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
     assert!(
@@ -78,29 +73,35 @@ async fn a_confidential_meeting_keeps_its_minutes_in_the_wiki_and_out_of_the_cha
         decisions.text
     );
 
-    // The open task comes along to December's minutes, which are shared in full: its
-    // summary has December's own task, not the one from the confidential meeting.
+    // The open task comes along to December's page, which is shared in full: what is
+    // asked for in the chat there (the template) has December's own task, not the one
+    // from the confidential meeting.
     e.tick(at(2026, 12, 3, 19, 0)).await;
     let december = e.wiki.by_title("House plenum 2026-12-06").expect("made");
     assert!(december.text.contains("Tonne kaufen"), "{}", december.text);
-    assert!(e.chat.texts()[3].contains("wiki.test/doc/house-plenum-2026-12-06"));
     edit_doc(e, "House plenum 2026-12-06", |t| {
         t.push_str("\n- [ ] Cara: Liste schreiben\n")
     });
+    e.tick(at(2026, 12, 6, 19, 0)).await;
+    assert!(e.chat.texts()[1].contains("wiki.test/doc/house-plenum-2026-12-06"));
     e.tick(at(2026, 12, 7, 9, 0)).await;
     e.tick(at(2026, 12, 7, 9, 1)).await;
-    let summary = e.chat.texts().last().unwrap().clone();
-    assert!(summary.contains("- Cara: Liste schreiben"), "{summary}");
-    assert!(!summary.contains("Tonne"), "{summary}");
-    assert!(e.chat.pinged.lock().unwrap().is_empty());
+    assert_eq!(e.chat.texts().len(), 2, "two starts, nothing else");
+    let st = e.state.lock().await;
+    let ps = &st.plenums["house"];
+    assert!(ps.withheld_tasks.iter().any(|t| t.contains("Tonne kaufen")));
+    let shared: Vec<&str> = (ps.open_tasks.iter())
+        .filter(|t| protocol::may_share_task(&t.text, &ps.withheld_tasks))
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(shared, ["Cara: Liste schreiben"]);
 }
 
 #[tokio::test]
 async fn link_only_shares_the_link_and_nothing_from_the_minutes() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // announced in full, as before
-    assert!(e.chat.texts()[0].contains("the page for its topics and minutes is open"));
+    e.tick(at(2026, 10, 29, 19, 0)).await;
     let a = e
         .command(
             &room(),
@@ -113,18 +114,14 @@ async fn link_only_shares_the_link_and_nothing_from_the_minutes() {
     edit_doc(e, "House plenum 2026-11-01", |t| {
         t.push_str("\nDecision: Kompost kommt.\n- [ ] Ben: Tonne kaufen\n")
     });
-    e.tick(at(2026, 11, 1, 18, 30)).await;
+    e.tick(at(2026, 11, 1, 19, 0)).await;
     e.tick(at(2026, 11, 2, 9, 0)).await;
     e.tick(at(2026, 11, 2, 9, 1)).await;
     let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    let link = "https://wiki.test/doc/house-plenum-2026-11-01";
-    assert!(
-        texts[1].contains(link) && texts[2].contains(link),
-        "{texts:?}"
+    assert_eq!(
+        texts,
+        ["⏰ House plenum starts at 19:00. https://wiki.test/doc/house-plenum-2026-11-01"]
     );
-    assert!(texts[2].contains("are closed"));
-    assert!(!texts[2].contains("Kompost") && !texts[2].contains("Tonne"));
     let st = e.state.lock().await;
     assert!(
         st.plenums["house"].meetings["house-series#2026-11-01"]
@@ -134,47 +131,37 @@ async fn link_only_shares_the_link_and_nothing_from_the_minutes() {
     assert_eq!(st.plenums["house"].withheld_tasks, ["Ben: Tonne kaufen"]);
 }
 
+/// The setting is read when the message is sent: a change before the start reaches it, also
+/// after a try that failed and a restart.
 #[tokio::test]
-async fn a_change_reaches_a_close_that_failed_and_holds_after_a_restart() {
+async fn a_change_reaches_a_start_that_failed_and_holds_after_a_restart() {
     let mut t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
     e.tick(at(2026, 10, 29, 19, 0)).await;
-    edit_doc(e, "House plenum 2026-11-01", |t| {
-        t.push_str("\nDecision: Kompost kommt.\n")
-    });
-    // The close begins while Matrix is down: what is for the wiki is done, the chat fails.
+    // The meeting starts while Matrix is down.
     *e.chat.fail.lock().unwrap() = true;
-    e.tick(at(2026, 11, 2, 9, 0)).await;
-    assert!(
-        !e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"]
-            .close
-            .done
-    );
-    // Before the next try someone makes it confidential: the meeting whose minutes are open.
+    e.tick(at(2026, 11, 1, 19, 0)).await;
+    assert!(e.chat.texts().is_empty());
+    // Before the next try someone makes it confidential: the meeting that is on.
     let a = e
         .command(
             &room(),
             &anna(),
             cmd("!minutes confidential"),
-            at(2026, 11, 2, 9, 1),
+            at(2026, 11, 1, 19, 1),
         )
         .await;
     assert!(a.contains("Sunday, 1 November 2026"), "{a}");
-    assert!(
-        a.contains("in the chat already"),
-        "the announcement had the link: {a}"
-    );
+    // (the failed try's message never arrived, but the bot cannot know: it says so)
+    assert!(a.contains("in the chat already"), "{a}");
 
     restart(&mut t).await;
     let e = &t.engine;
-    e.tick(at(2026, 11, 2, 9, 2)).await;
+    e.tick(at(2026, 11, 1, 19, 2)).await;
     let texts = e.chat.texts();
-    assert_eq!(texts.len(), 1, "{texts:?}");
-    assert!(texts[0].contains("confidential") && !texts[0].contains("Kompost"));
-    let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
-    assert_eq!(decisions.text.matches("Kompost kommt").count(), 1);
-    e.tick(at(2026, 11, 2, 9, 3)).await;
-    assert_eq!(e.chat.texts().len(), 1, "closed once");
+    assert_eq!(texts, ["⏰ House plenum started at 19:00."], "no link");
+    e.tick(at(2026, 11, 1, 19, 3)).await;
+    assert_eq!(e.chat.texts().len(), 1, "told once");
 }
 
 #[tokio::test]
@@ -219,10 +206,12 @@ async fn a_plenum_can_be_confidential_by_default() {
     let t = setup(vec![p]);
     let e = &t.engine;
     e.tick(at(2026, 10, 29, 19, 0)).await;
-    let texts = e.chat.texts();
+    let a = e
+        .command(&room(), &anna(), cmd("!plenum"), at(2026, 10, 30, 9, 0))
+        .await;
     assert!(
-        texts[0].starts_with("🔒") && !texts[0].contains("wiki.test"),
-        "{texts:?}"
+        a.contains("no link either") && !a.contains("2026-11-01"),
+        "the page is not linked: {a}"
     );
     // sharing more than the config says is for the organizers and the admins
     let a = e
@@ -244,8 +233,8 @@ async fn a_plenum_can_be_confidential_by_default() {
         )
         .await;
     assert!(a.starts_with("🔗"), "{a}");
-    e.tick(at(2026, 11, 1, 18, 30)).await;
-    assert!(e.chat.texts()[1].contains("wiki.test/doc/finance-plenum-2026-11-01"));
+    e.tick(at(2026, 11, 1, 19, 0)).await;
+    assert!(e.chat.texts()[0].contains("wiki.test/doc/finance-plenum-2026-11-01"));
 }
 
 #[tokio::test]
@@ -285,12 +274,13 @@ async fn a_day_picks_the_meeting_and_the_setting_follows_it_through_the_calendar
     assert!(a.starts_with("🔗") && a.contains("10:00"), "{a}");
     let a = say("!plenum", now).await;
     assert!(
-        a.contains("In the chat: the link, and after"),
+        a.contains("In the chat: the page's link when the meeting starts; `!minutes template`"),
         "November in full: {a}"
     );
 
     // November is shared as always.
     e.tick(at(2026, 10, 29, 19, 0)).await;
+    e.tick(at(2026, 11, 1, 19, 0)).await;
     e.tick(at(2026, 11, 2, 9, 0)).await;
     e.tick(at(2026, 11, 2, 9, 1)).await;
     assert!(e.chat.texts()[0].contains("wiki.test"));
@@ -310,20 +300,16 @@ async fn a_day_picks_the_meeting_and_the_setting_follows_it_through_the_calendar
     )
     .await;
     e.tick(at(2026, 12, 4, 19, 0)).await;
-    // its page opens once the extra meeting on the 6th is over, or a day before
+    // the extra meeting on the 6th at 10:00 shares only the link; the moved one starts on
+    // the 7th, confidential
+    e.tick(at(2026, 12, 6, 10, 0)).await;
     e.tick(at(2026, 12, 6, 19, 0)).await;
+    e.tick(at(2026, 12, 7, 19, 0)).await;
     let texts = e.chat.texts();
-    let december: Vec<&String> = texts
-        .iter()
-        .filter(|t| t.contains("7 December 2026"))
-        .collect();
-    assert_eq!(december.len(), 1, "{texts:?}");
-    assert!(december[0].starts_with("🔒") && !december[0].contains("wiki.test"));
-    let extra: Vec<&String> = texts.iter().filter(|t| t.contains("10:00")).collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(
-        extra
-            .iter()
-            .all(|t| !t.contains("Decisions") && !t.contains("summary")),
-        "{extra:?}"
+        texts[1].contains("starts at 10:00") && texts[1].contains("wiki.test"),
+        "{texts:?}"
     );
+    assert_eq!(texts[2], "⏰ House plenum starts at 19:00.", "{texts:?}");
 }

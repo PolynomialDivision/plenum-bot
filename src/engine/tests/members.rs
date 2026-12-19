@@ -950,24 +950,3 @@ async fn a_restart_between_rounds_repeats_nothing() {
     assert!(t.engine.chat.dms.lock().unwrap().is_empty());
     assert!(t.engine.chat.admin_notes.lock().unwrap().is_empty());
 }
-
-#[tokio::test]
-async fn mentions_go_to_the_chosen_account_else_the_house_account() {
-    let e = managing(vec![house_with_group()]);
-    let mut gone = resident("gone", &[]);
-    gone.active = false;
-    e.set_people(&People::new(vec![
-        linked(resident("ben", &[]), "@ben:matrix.org", true),
-        linked(resident("anna", &[]), "@anna:matrix.org", false),
-        gone,
-    ]));
-    assert_eq!(
-        e.account_of("ben").map(|a| a.to_string()).as_deref(),
-        Some("@ben:matrix.org")
-    );
-    assert_eq!(
-        e.account_of("Anna").map(|a| a.to_string()).as_deref(),
-        Some("@anna:x")
-    );
-    assert_eq!(e.account_of("gone"), None);
-}

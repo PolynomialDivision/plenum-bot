@@ -10,7 +10,7 @@ async fn room_settings_follow_the_organizers_and_the_house() {
     let e = &t.engine;
     let now = at(2026, 10, 20, 12, 0);
     let a = e
-        .command(&room(), &anna(), cmd("!plenum set messages quiet"), now)
+        .command(&room(), &anna(), cmd("!plenum set page_days 5"), now)
         .await;
     assert!(a.contains("Only the plenum's organizers"), "{a}");
     let cara = Sender {
@@ -18,22 +18,19 @@ async fn room_settings_follow_the_organizers_and_the_house() {
         name: "Cara".into(),
     };
     let a = e
-        .command(&room(), &cara, cmd("!plenum set messages quiet"), now)
+        .command(&room(), &cara, cmd("!plenum set page_days 5"), now)
         .await;
     assert!(
-        a.contains("Cara changed `messages` of House plenum: all → **quiet**"),
+        a.contains("Cara changed `page_days` of House plenum: 3 → **5**"),
         "{a}"
     );
     let a = e
         .command(&room(), &anna(), cmd("!plenum settings"), now)
         .await;
-    assert!(
-        a.contains("`messages`: **quiet** (set in this room)"),
-        "{a}"
-    );
+    assert!(a.contains("`page_days`: **5** (set in this room)"), "{a}");
     assert!(a.contains("Last change: Cara"), "{a}");
     let a = e
-        .command(&room(), &cara, cmd("!plenum set messages quiet"), now)
+        .command(&room(), &cara, cmd("!plenum set page_days 5"), now)
         .await;
     assert!(a.contains("already"), "{a}");
     let a = e
@@ -41,7 +38,7 @@ async fn room_settings_follow_the_organizers_and_the_house() {
         .await;
     assert!(a.contains("1 to 60"), "{a}");
     let a = e
-        .command(&room(), &cara, cmd("!plenum reset messages"), now)
+        .command(&room(), &cara, cmd("!plenum reset page_days"), now)
         .await;
     assert!(a.contains("(the default again)"), "{a}");
     // the settings are kept in a file of their own
@@ -57,32 +54,39 @@ async fn room_settings_follow_the_organizers_and_the_house() {
     let t = setup(vec![fixed]);
     let a = t
         .engine
-        .command(&room(), &anna(), cmd("!plenum set reminder 60"), now)
+        .command(&room(), &anna(), cmd("!plenum set page_days 5"), now)
         .await;
     assert!(a.contains("set centrally"), "{a}");
 }
 
+/// What a room once chose for the bot's messages is no setting any more: its stored value
+/// stays in the file (a version before reads it) and does nothing, and it cannot be set.
 #[tokio::test]
-async fn a_setting_from_an_admin_is_said_in_a_room_that_hears_everything() {
+async fn the_settings_of_messages_are_gone_and_their_stored_values_do_nothing() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    let dm: OwnedRoomId = "!dm:x".try_into().unwrap();
+    {
+        let mut st = e.state.lock().await;
+        let own = st.settings.plenums.entry("house".into()).or_default();
+        own.values.insert("messages".into(), "all".into());
+        own.values.insert("reminder".into(), "60".into());
+        e.save(&st).await.unwrap();
+    }
+    let now = at(2026, 10, 20, 12, 0);
     let a = e
-        .command_in(
-            &dm,
-            &admin(),
-            crate::commands::parse_for("!plenum set house reminder 60", &["house"]).unwrap(),
-            at(2026, 10, 20, 12, 0),
-            Scope::AdminDm,
-        )
+        .command(&room(), &anna(), cmd("!plenum settings"), now)
         .await;
-    assert!(a.contains("30 → **60**"), "{a}");
-    assert_eq!(e.chat.kinds(), [Notice::Setting]);
-    // and the reminder comes an hour before
+    assert!(!a.contains("messages") && !a.contains("reminder"), "{a}");
+    for text in ["!plenum set messages all", "!plenum set reminder 60"] {
+        let a = e.command(&room(), &anna(), cmd(text), now).await;
+        assert!(a.contains("There is no setting"), "{a}");
+    }
+    // no reminder an hour before, whatever the file says: only the start
     e.tick(at(2026, 10, 29, 19, 0)).await;
     e.tick(at(2026, 11, 1, 18, 0)).await;
-    assert_eq!(
-        e.chat.kinds(),
-        [Notice::Setting, Notice::Link, Notice::Reminder]
-    );
+    assert!(e.chat.texts().is_empty());
+    e.tick(at(2026, 11, 1, 19, 0)).await;
+    assert_eq!(e.chat.texts().len(), 1);
+    let saved = std::fs::read_to_string(t._dir.path().join("settings.json")).unwrap();
+    assert!(saved.contains("\"reminder\": \"60\""), "{saved}");
 }

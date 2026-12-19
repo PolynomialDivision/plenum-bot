@@ -1,14 +1,14 @@
 //! A closed meeting's page stays its minutes (`engine/follow.rs`, PLENUM-PAGES.md §15): the
-//! room's message, the plenum's lists and the result box follow what the page says later.
+//! plenum's lists and the result box follow what the page says later. The room hears nothing
+//! of it, as it heard nothing of the close.
 
 use super::*;
 
 const PAGE: &str = "House plenum 2026-11-15";
 
-/// A meeting written on its page and closed on 16 November at 09:01, its minutes in the room
-/// as one message. The message's event.
-async fn closed_from_the_wiki(e: &Engine<FakeWiki, FakeChat>) -> String {
-    ben_is_known(e);
+/// A meeting written on its page and closed on 16 November at 09:01, without a word in the
+/// room.
+async fn closed_from_the_wiki(e: &Engine<FakeWiki, FakeChat>) {
     pages_made(e).await;
     top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
     edit_page(e, PAGE, |t| {
@@ -17,12 +17,13 @@ async fn closed_from_the_wiki(e: &Engine<FakeWiki, FakeChat>) -> String {
     e.tick(at(2026, 11, 16, 9, 0)).await;
     e.tick(at(2026, 11, 16, 9, 1)).await;
     assert!(closed(e, NOV15));
-    let texts = e.chat.texts();
-    assert!(texts
-        .last()
-        .unwrap()
-        .starts_with("📋 **Minutes of House plenum**"));
-    format!("$ev-{}", texts.len() - 1)
+    assert!(quiet(e), "{:?}", e.chat.texts());
+}
+
+/// Nothing went into the room, and the admins were told nothing: following is the wiki's
+/// business alone.
+fn said_nothing(e: &Engine<FakeWiki, FakeChat>) -> bool {
+    quiet(e) && admin_notes(e).is_empty() && e.chat.dms.lock().unwrap().is_empty()
 }
 
 /// A tick every minute of 16 November from `from` to `to` (hour, minute); none may fail.
@@ -49,13 +50,6 @@ fn page(e: &Engine<FakeWiki, FakeChat>) -> String {
     e.wiki.by_title(PAGE).unwrap().text
 }
 
-fn edits_of(e: &Engine<FakeWiki, FakeChat>, event: &str) -> Vec<String> {
-    (e.chat.edits.lock().unwrap().iter())
-        .filter(|(_, ev, _, _)| ev == event)
-        .map(|(_, _, text, _)| text.clone())
-        .collect()
-}
-
 fn tasks_of(e: &Engine<FakeWiki, FakeChat>) -> Vec<String> {
     open_tasks(&e.state.try_lock().unwrap())
 }
@@ -65,18 +59,18 @@ fn decision_list(e: &Engine<FakeWiki, FakeChat>) -> String {
 }
 
 #[tokio::test]
-async fn a_closed_page_changed_in_the_wiki_is_followed_by_the_room_the_lists_and_the_box() {
+async fn a_closed_page_changed_in_the_wiki_is_followed_by_the_lists_and_the_box_in_silence() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
-    let sent = e.chat.texts().len();
+    closed_from_the_wiki(e).await;
     assert!(decisions_of(e).iter().any(|d| d.contains("yellow bins")));
 
-    // nobody changes the page: nothing is written, nothing is edited
+    // nobody changes the page: nothing is written
     let before = page(e);
+    let list_before = decision_list(e);
     minutes_pass(e, (9, 2), (9, 59)).await;
     assert_eq!(page(e), before);
-    assert!(e.chat.edits.lock().unwrap().is_empty());
+    assert_eq!(decision_list(e), list_before);
 
     // someone corrects the decision and adds a task, an hour after the close
     edit_page(e, PAGE, |t| {
@@ -89,24 +83,12 @@ async fn a_closed_page_changed_in_the_wiki_is_followed_by_the_room_the_lists_and
     });
     // seen, but people may still be writing: not followed yet
     minutes_pass(e, (10, 0), (10, 50)).await;
-    assert!(e.chat.edits.lock().unwrap().is_empty());
+    assert_eq!(decision_list(e), list_before);
     assert!(decisions_of(e).iter().any(|d| d.contains("yellow bins")));
 
-    // the page has said the same for an hour: everything follows it
+    // the page has said the same for an hour: the wiki follows it, and nobody is told
     minutes_pass(e, (10, 51), (11, 10)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(
-        edits[0].starts_with("📋 **Minutes of House plenum**")
-            && edits[0].contains("We buy green bins.")
-            && !edits[0].contains("yellow bins")
-            && edits[0].contains("Anna: pay the bill"),
-        "{}",
-        edits[0]
-    );
-    // edited, not sent again, and nobody is pinged by it
-    assert_eq!(e.chat.texts().len(), sent);
-    assert_eq!(e.chat.pinged.lock().unwrap().len(), 1);
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
     // the lists
     let decisions = decisions_of(e);
     assert!(
@@ -132,63 +114,75 @@ async fn a_closed_page_changed_in_the_wiki_is_followed_by_the_room_the_lists_and
         top.contains("green bins") && !top.contains("yellow"),
         "{top}"
     );
-    assert!(top.contains("pay the bill"), "{top}");
-    assert_eq!(now.matches("📤").count(), 1, "{now}");
     assert!(
-        now.contains(
-            "📤 Posted in Matrix on 16 November 2026 at 09:01, updated on 16 November 2026 at 11:01 · [View in Matrix]("
-        ),
-        "{now}"
+        !top.contains("pay the bill"),
+        "a task is no decision: {top}"
     );
+    // (no line about a message in Matrix: there is none)
+    assert!(!now.contains("📤") && !now.contains("in Matrix"), "{now}");
 
     // the bot's own writes to the page do not make it follow again
     minutes_pass(e, (11, 11), (13, 30)).await;
     assert_eq!(page(e), now);
-    assert_eq!(edits_of(e, &event).len(), 1);
     assert_eq!(decision_list(e).matches("(updated").count(), 1);
     assert_eq!(decisions_of(e).len(), 1);
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
 async fn a_change_taken_back_within_the_hour_changes_nothing() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     minutes_pass(e, (9, 2), (11, 0)).await;
     let before = (page(e), decision_list(e), decisions_of(e), tasks_of(e));
     edit_page(e, PAGE, |t| *t = decided(t, "yellow", "green"));
     minutes_pass(e, (11, 1), (11, 40)).await;
     edit_page(e, PAGE, |t| *t = decided(t, "green", "yellow"));
     minutes_pass(e, (11, 41), (14, 0)).await;
-    assert!(edits_of(e, &event).is_empty());
     assert_eq!(
         (page(e), decision_list(e), decisions_of(e), tasks_of(e)),
         before
     );
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
-async fn people_still_writing_put_the_following_off_and_get_one_edit() {
+async fn people_still_writing_put_the_following_off_and_are_followed_once() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     edit_page(e, PAGE, |t| *t = decided(t, "yellow", "green"));
     minutes_pass(e, (9, 2), (9, 50)).await;
     edit_page(e, PAGE, |t| *t = decided(t, "green", "blue"));
     minutes_pass(e, (9, 51), (10, 40)).await;
-    assert!(edits_of(e, &event).is_empty(), "the page was changed again");
+    // the page was changed again: nothing followed yet
+    assert!(
+        !decision_list(e).contains("(updated"),
+        "{}",
+        decision_list(e)
+    );
+    assert!(decisions_of(e).iter().any(|d| d.contains("yellow bins")));
     minutes_pass(e, (10, 41), (11, 30)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(edits[0].contains("blue bins"), "{}", edits[0]);
-    assert_eq!(decision_list(e).matches("(updated").count(), 1);
+    let decisions = decisions_of(e);
+    assert!(
+        decisions.len() == 1 && decisions[0].contains("blue bins"),
+        "{decisions:?}"
+    );
+    let list = decision_list(e);
+    assert_eq!(list.matches("(updated").count(), 1, "{list}");
+    assert!(
+        list.contains("blue bins") && !list.contains("green bins"),
+        "{list}"
+    );
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
 async fn a_task_ticked_on_the_closed_page_is_open_no_more() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     assert!(tasks_of(e).iter().any(|t| t.contains("order them")));
     edit_page(e, PAGE, |t| {
         *t = t.replacen("- [ ] @[Ben Berg]", "- [x] @[Ben Berg]", 1)
@@ -198,55 +192,41 @@ async fn a_task_ticked_on_the_closed_page_is_open_no_more() {
     // the decision did not change: no block in the decision list
     assert!(!decision_list(e).contains("(updated"));
     assert_eq!(decisions_of(e).len(), 1);
-    // the message shows the task ticked no more as open
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(!edits[0].contains("☐"), "{}", edits[0]);
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
+/// Following a page needs no room: with the homeserver down no tick fails, the wiki follows
+/// the page all the same, and nothing is made up for once the homeserver is back.
 #[tokio::test]
-async fn a_room_that_does_not_take_the_edit_gets_it_later_and_nothing_twice() {
+async fn a_homeserver_that_is_down_holds_up_no_following_and_nothing_is_sent_later() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     minutes_pass(e, (9, 2), (9, 59)).await;
     edit_page(e, PAGE, |t| *t = decided(t, "yellow", "green"));
     minutes_pass(e, (10, 0), (10, 55)).await;
     // the homeserver is down when the page is followed
     *e.chat.fail.lock().unwrap() = true;
-    let mut failed = 0;
-    for min in 56..=59 {
-        failed += e.tick(at(2026, 11, 16, 10, min)).await.failed.len();
-    }
-    for min in 0..=10 {
-        failed += e.tick(at(2026, 11, 16, 11, min)).await.failed.len();
-    }
-    assert!(failed > 0, "the tick says the room failed");
-    assert!(edits_of(e, &event).is_empty());
-    // the lists followed already
+    minutes_pass(e, (10, 56), (11, 10)).await;
     assert!(decisions_of(e).iter().any(|d| d.contains("green bins")));
+    let now = page(e);
+    assert!(now[page::box_range(&now).unwrap()].contains("green bins"));
     *e.chat.fail.lock().unwrap() = false;
     minutes_pass(e, (11, 11), (12, 0)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(edits[0].contains("green bins"));
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
     // nothing twice
     assert_eq!(decisions_of(e).len(), 1, "{:?}", decisions_of(e));
     assert_eq!(decision_list(e).matches("(updated").count(), 1);
-    assert_eq!(page(e).matches("📤").count(), 1);
+    assert_eq!(page(e), now);
 }
 
 #[tokio::test]
-async fn a_box_people_changed_stays_theirs_while_the_room_follows_the_page() {
+async fn a_box_people_changed_stays_theirs_while_the_lists_follow_the_page() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     edit_page(e, PAGE, |t| {
-        *t = t.replacen(
-            "- ✅ Bins: We buy yellow bins.",
-            "- ✅ Bins: yellow, as Cara said",
-            1,
-        );
+        *t = t.replacen("- ✅ We buy yellow bins.", "- ✅ yellow, as Cara said", 1);
         *t = t.replacen(
             "Decision: We buy yellow bins.",
             "Decision: We buy green bins.",
@@ -255,21 +235,31 @@ async fn a_box_people_changed_stays_theirs_while_the_room_follows_the_page() {
     });
     minutes_pass(e, (9, 2), (10, 40)).await;
     let now = page(e);
-    assert!(now.contains("- ✅ Bins: yellow, as Cara said"), "{now}");
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(edits[0].contains("green bins"));
+    assert!(now.contains("- ✅ yellow, as Cara said"), "{now}");
+    assert_eq!(now.matches(page::BOX_TITLE).count(), 1, "{now}");
     assert!(decisions_of(e).iter().any(|d| d.contains("green bins")));
+    assert!(decision_list(e).contains("We buy green bins."));
+    // the room hears nothing; the admins are told once that the box is not kept up
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    let notes = admin_notes(e);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("someone changed it"), "{notes:?}");
+    // and it stays theirs, whatever the page says later
+    edit_page(e, PAGE, |t| *t = decided(t, "green", "blue"));
+    minutes_pass(e, (10, 41), (12, 30)).await;
+    assert!(page(e).contains("- ✅ yellow, as Cara said"));
+    assert!(decisions_of(e).iter().any(|d| d.contains("blue bins")));
+    assert_eq!(admin_notes(e).len(), 1);
 }
 
 #[tokio::test]
 async fn a_page_closed_by_a_version_before_is_followed_from_how_it_reads_at_the_first_check() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     // as the version before (`b320999`) saved its close: only the fields it had; nothing
-    // about the page after its close, the message it sent or the box it wrote. The page
-    // changed since without anything following.
+    // about the page after its close or the box it wrote. The page changed since without
+    // anything following.
     {
         let mut st = e.state.lock().await;
         let c = &mut st
@@ -304,8 +294,8 @@ async fn a_page_closed_by_a_version_before_is_followed_from_how_it_reads_at_the_
     minutes_pass(e, (9, 2), (11, 30)).await;
     assert!(!decision_list(e).contains("(updated"));
     assert!(decisions_of(e).iter().any(|d| d.contains("yellow bins")));
-    // a change from then on is followed by the lists; the room's message is not one the
-    // bot knows, and the box not one it knows it wrote: neither is touched
+    // a change from then on is followed by the lists; the box is not one the bot knows it
+    // wrote: it is not touched
     edit_page(e, PAGE, |t| *t = decided(t, "green", "blue"));
     minutes_pass(e, (11, 31), (13, 0)).await;
     // (the overview has what the page says now, and not, beside it, the decision the lists
@@ -314,18 +304,17 @@ async fn a_page_closed_by_a_version_before_is_followed_from_how_it_reads_at_the_
     assert_eq!(decisions.len(), 1, "{decisions:?}");
     assert!(decisions[0].contains("blue bins"), "{decisions:?}");
     assert_eq!(decision_list(e).matches("(updated").count(), 1);
-    assert!(edits_of(e, &event).is_empty(), "{:?}", edits_of(e, &event));
-    assert!(e.chat.edits.lock().unwrap().is_empty());
     let now = page(e);
     assert_eq!(now[page::box_range(&now).unwrap()], box_before);
-    assert!(!now.contains("updated on"), "{now}");
+    assert!(!now.contains("updated on") && !now.contains("📤"), "{now}");
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
 async fn an_archived_page_is_left_alone_and_a_page_is_not_followed_for_ever() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     minutes_pass(e, (9, 2), (10, 30)).await;
     let id = e.wiki.by_title(PAGE).unwrap().id;
     let archive = |on: bool| {
@@ -336,38 +325,57 @@ async fn an_archived_page_is_left_alone_and_a_page_is_not_followed_for_ever() {
     edit_page(e, PAGE, |t| *t = decided(t, "yellow", "green"));
     archive(true);
     minutes_pass(e, (10, 31), (12, 30)).await;
-    assert!(edits_of(e, &event).is_empty());
+    assert!(decisions_of(e).iter().any(|d| d.contains("yellow bins")));
+    assert!(!decision_list(e).contains("(updated"));
     // back again: followed
     archive(false);
     minutes_pass(e, (12, 31), (14, 0)).await;
-    assert_eq!(edits_of(e, &event).len(), 1);
-
-    // five weeks later the page is the wiki's alone
-    edit_page(e, PAGE, |t| *t = decided(t, "green", "blue"));
-    for hour in 8..12 {
-        for min in 0..60 {
-            e.tick(at(2026, 12, 22, hour, min)).await;
-        }
-    }
-    assert_eq!(edits_of(e, &event).len(), 1);
     assert!(decisions_of(e).iter().any(|d| d.contains("green bins")));
+    assert_eq!(decision_list(e).matches("(updated").count(), 1);
+
+    // five weeks later the page is read once a day: a change is still followed, a day at
+    // the latest after it was made, and then as any change (once it has settled)
+    let reads = |e: &Engine<FakeWiki, FakeChat>| {
+        (e.wiki.reads.lock().unwrap().iter())
+            .filter(|r| **r == id)
+            .count()
+    };
+    let day = |d: u32| async move {
+        for hour in 0..24 {
+            for min in 0..60 {
+                e.tick(at(2026, 12, d, hour, min)).await;
+            }
+        }
+    };
+    day(21).await;
+    let before = reads(e);
+    day(22).await;
+    assert_eq!(reads(e), before + 1, "a quiet page: one read a day");
+    edit_page(e, PAGE, |t| *t = decided(t, "green", "blue"));
+    day(23).await;
+    assert_eq!(decision_list(e).matches("(updated").count(), 2);
+    assert!(decisions_of(e).iter().any(|d| d.contains("blue bins")));
+    assert!(page(e).contains("- ✅ We buy blue bins."), "{}", page(e));
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
+    // followed, the page is watched closely again for a while; then once a day again
+    let before = reads(e);
+    day(24).await;
+    assert!(reads(e) > before + 24, "{}", reads(e) - before);
 }
 
 #[tokio::test]
-async fn a_summary_in_the_room_follows_the_page_too() {
-    // minutes not taken from the chat: the room gets the summary of the page
+async fn with_chat_minutes_off_a_closed_page_is_followed_in_the_wiki_alone_too() {
+    // minutes not taken from the chat: the close and what follows it are as quiet
     let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
     t.engine.minutes.from_chat = false;
     let e = &t.engine;
-    ben_is_known(e);
     pages_made(e).await;
     edit_page(e, PAGE, |t| t.push_str("\nDecision: We buy yellow bins.\n"));
     e.tick(at(2026, 11, 16, 9, 0)).await;
     e.tick(at(2026, 11, 16, 9, 1)).await;
     assert!(closed(e, NOV15));
-    let texts = e.chat.texts();
-    let event = format!("$ev-{}", texts.len() - 1);
-    assert!(texts.last().unwrap().contains("We buy yellow bins."));
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
+    assert_eq!(decisions_of(e), ["We buy yellow bins."]);
     edit_page(e, PAGE, |t| {
         *t = t.replacen(
             "Decision: We buy yellow bins.",
@@ -376,18 +384,20 @@ async fn a_summary_in_the_room_follows_the_page_too() {
         )
     });
     minutes_pass(e, (9, 2), (10, 40)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(decisions_of(e), ["We buy green bins."]);
+    let list = decision_list(e);
     assert!(
-        edits[0].contains("We buy green bins.") && !edits[0].contains("yellow"),
-        "{}",
-        edits[0]
+        list.contains("(updated 16 Nov 2026, ") && list.contains("We buy green bins."),
+        "{list}"
     );
     let now = page(e);
+    let top = &now[page::box_range(&now).unwrap()];
     assert!(
-        now.contains("📤 Summary posted in Matrix on 16 November 2026 at 09:01, updated on"),
-        "{now}"
+        top.contains("green bins") && !top.contains("yellow"),
+        "{top}"
     );
+    assert!(!now.contains("📤") && !now.contains("in Matrix"), "{now}");
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -408,32 +418,21 @@ async fn a_page_with_chat_minutes_follows_its_own_text_beside_them() {
     assert!(decisions.contains(&chat[0]));
     let list = decision_list(e);
     assert!(list.contains("(page updated 16 Nov 2026, "), "{list}");
-    // the section is as it was; the bot's own message of the page (sent at the close, when
-    // the page had nothing) shows the page's own text now, not the chat minutes
+    // the section is as it was, and the room has heard of none of it
     assert!(!filing_of(e, NOV15).ahead);
-    let edits = e.chat.edits.lock().unwrap();
-    let own: Vec<&String> = (edits.iter())
-        .filter(|(_, ev, _, _)| !ev.starts_with("$re-"))
-        .map(|(_, _, text, _)| text)
-        .collect();
-    assert_eq!(own.len(), 1, "{own:?}");
-    assert!(
-        own[0].contains("cellar gets a lock") && !own[0].contains("Räder"),
-        "{}",
-        own[0]
-    );
+    assert!(nov15_body(e).contains("Beschluss: Räder ohne Schild"));
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
-async fn a_later_meeting_kept_from_the_chat_does_not_edit_the_message_of_a_page_nobody_changed() {
-    // what the room's message would say depends on more than the page (the tasks later
+async fn a_later_meeting_kept_from_the_chat_changes_nothing_of_a_page_nobody_changed() {
+    // what the bot would write for a page depends on more than the page (the tasks later
     // meetings keep from the chat, the settings, how the bot writes it): only a change of
     // the page itself is followed
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
+    closed_from_the_wiki(e).await;
     minutes_pass(e, (9, 2), (11, 0)).await;
-    assert!(edits_of(e, &event).is_empty());
     // the next meeting is shared as a link only; its page carries the task on, so its
     // close keeps the task from the chat
     e.tick(at(2026, 11, 28, 19, 0)).await;
@@ -457,45 +456,49 @@ async fn a_later_meeting_kept_from_the_chat_does_not_edit_the_message_of_a_page_
             "{withheld:?}"
         );
     }
-    let before = page(e);
+    let before = (page(e), decision_list(e), decisions_of(e));
     for hour in 9..13 {
         for min in 0..60 {
             let report = e.tick(at(2026, 12, 2, hour, min)).await;
             assert!(report.failed.is_empty(), "{:?}", report.failed);
         }
     }
-    assert!(edits_of(e, &event).is_empty(), "{:?}", edits_of(e, &event));
-    assert_eq!(page(e), before);
+    assert_eq!((page(e), decision_list(e), decisions_of(e)), before);
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
-async fn a_change_of_the_settings_alone_edits_no_message_of_the_past() {
-    // chat minutes switched off a week after the close: the room's message of a page nobody
-    // changed stays the minutes it is (it would now be written as a summary)
+async fn a_change_of_the_settings_alone_rewrites_nothing_of_the_past() {
+    // chat minutes switched off a week after the close: a page nobody changed, and what the
+    // lists have of it, stay as they are
     let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let event = closed_from_the_wiki(&t.engine).await;
+    closed_from_the_wiki(&t.engine).await;
     minutes_pass(&t.engine, (9, 2), (11, 0)).await;
     t.engine.minutes.from_chat = false;
     let e = &t.engine;
     let before = page(e);
+    let list_before = decision_list(e);
     for hour in 9..13 {
         for min in 0..60 {
             let report = e.tick(at(2026, 11, 23, hour, min)).await;
             assert!(report.failed.is_empty(), "{:?}", report.failed);
         }
     }
-    assert!(edits_of(e, &event).is_empty(), "{:?}", edits_of(e, &event));
     assert_eq!(page(e), before);
-    // a change of the page is followed, as it is written now
+    assert_eq!(decision_list(e), list_before);
+    // a change of the page is followed
     edit_page(e, PAGE, |t| *t = decided(t, "yellow", "green"));
     for hour in 13..16 {
         for min in 0..60 {
             e.tick(at(2026, 11, 23, hour, min)).await;
         }
     }
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(edits[0].contains("green bins"), "{}", edits[0]);
+    let decisions = decisions_of(e);
+    assert!(
+        decisions.len() == 1 && decisions[0].contains("green bins"),
+        "{decisions:?}"
+    );
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -534,7 +537,7 @@ async fn a_task_ticked_on_the_closed_page_after_the_next_close_is_open_no_more()
 #[tokio::test]
 async fn a_restart_after_the_decision_lists_block_writes_nothing_twice() {
     let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let event = closed_from_the_wiki(&t.engine).await;
+    closed_from_the_wiki(&t.engine).await;
     minutes_pass(&t.engine, (9, 2), (9, 59)).await;
     edit_page(&t.engine, PAGE, |t| *t = decided(t, "yellow", "green"));
     minutes_pass(&t.engine, (10, 0), (10, 50)).await;
@@ -567,69 +570,16 @@ async fn a_restart_after_the_decision_lists_block_writes_nothing_twice() {
         decisions.len() == 1 && decisions[0].contains("green bins"),
         "{decisions:?}"
     );
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert_eq!(page(e).matches("updated on").count(), 1);
-}
-
-#[tokio::test]
-async fn the_pin_follows_a_message_that_becomes_the_summary_and_the_minutes_again() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    let event = closed_from_the_wiki(e).await;
-    assert_eq!(e.chat.pinned_in(ROOM), std::slice::from_ref(&event));
-    // the page grows too long for one message: the room's message becomes the summary,
-    // which is not what the pin is for
-    let long = " and so on".repeat(2000);
-    edit_page(e, PAGE, |t| {
-        *t = t.replacen(
-            "**Outcome**\n\nyellow ones",
-            &format!("**Outcome**\n\nyellow ones{long}"),
-            1,
-        )
-    });
-    minutes_pass(e, (9, 2), (10, 40)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 1, "{}", edits.len());
-    assert!(
-        !edits[0].starts_with("📋 **Minutes of"),
-        "{}",
-        &edits[0][..80]
-    );
-    assert!(edits[0].contains("We buy yellow bins."));
-    assert!(
-        e.chat.pinned_in(ROOM).is_empty(),
-        "{:?}",
-        e.chat.pinned_in(ROOM)
-    );
-    assert!(
-        page(e).contains("📤 Summary posted in Matrix on"),
-        "{}",
-        page(e)
-    );
-    // shortened again: the minutes in full, pinned again
-    edit_page(e, PAGE, |t| *t = t.replacen(&long, "", 1));
-    minutes_pass(e, (10, 41), (12, 20)).await;
-    let edits = edits_of(e, &event);
-    assert_eq!(edits.len(), 2, "{}", edits.len());
-    assert!(
-        edits[1].starts_with("📋 **Minutes of House plenum**"),
-        "{}",
-        edits[1]
-    );
-    assert_eq!(e.chat.pinned_in(ROOM), std::slice::from_ref(&event));
-    assert!(page(e).contains("📤 Posted in Matrix on"), "{}", page(e));
-    // and nothing more while nothing changes
-    minutes_pass(e, (12, 21), (13, 30)).await;
-    assert_eq!(edits_of(e, &event).len(), 2);
-    assert_eq!(e.chat.pinned_in(ROOM), [event]);
+    let now = page(e);
+    assert_eq!(now.matches(page::BOX_TITLE).count(), 1, "{now}");
+    assert!(now[page::box_range(&now).unwrap()].contains("green bins"));
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
 async fn a_page_written_the_way_the_house_writes_minutes_closes_with_its_results() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    ben_is_known(e);
     pages_made(e).await;
     top(
         e,
@@ -665,30 +615,16 @@ async fn a_page_written_the_way_the_house_writes_minutes_closes_with_its_results
     assert!(closed(e, NOV15));
     assert_eq!(decisions_of(e), ["We buy a second yellow bin."]);
     assert_eq!(tasks_of(e), ["Ben orders the bin"]);
-    // the box at the top, the room's message
+    // the box at the top; the room hears nothing
     let closed_page = page(e);
     let boxed = &closed_page[page::box_range(&closed_page).unwrap()];
-    assert!(
-        boxed.contains("✅ Bins: We buy a second yellow bin."),
-        "{boxed}"
+    // the decision under its topic, and nothing that is none: not the task, the open
+    // question, what was put off or what nobody got to
+    assert_eq!(
+        boxed,
+        ":::success\n**Result of the plenum**\n\n**Bins**\n\n- ✅ We buy a second yellow bin.\n:::"
     );
-    assert!(boxed.contains("Ben orders the bin"), "{boxed}");
-    assert!(
-        boxed.contains("Garden party") && boxed.contains("Tool shelf"),
-        "{boxed}"
-    );
-    let texts = e.chat.texts();
-    let message = texts.last().unwrap();
-    assert!(
-        message.starts_with("📋 **Minutes of House plenum**"),
-        "{message}"
-    );
-    assert!(
-        message.contains(
-            "**Bins**\n- ✅ Approved: We buy a second yellow bin.\n- ➡️ ToDo: Ben orders the bin"
-        ),
-        "{message}"
-    );
+    assert!(said_nothing(e), "{:?}", e.chat.texts());
     // what was put off and what was not reached wait for the next page, in the same shape
     let st = e.state.lock().await;
     let waiting = &st.plenums["house"].open_topics;
@@ -707,7 +643,6 @@ async fn a_page_with_the_label_of_before_still_closes_with_its_results() {
     // a page made by the version before: "**Result:**" below each topic
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    ben_is_known(e);
     pages_made(e).await;
     edit_page(e, PAGE, |t| {
         *t = t.replacen(
@@ -743,7 +678,6 @@ async fn a_page_with_the_label_of_before_still_closes_with_its_results() {
 async fn a_page_written_in_german_closes_with_its_results() {
     let t = setup(vec![plenum("house", "House plenum", ROOM)]);
     let e = &t.engine;
-    ben_is_known(e);
     pages_made(e).await;
     edit_page(e, PAGE, |t| {
         *t = t.replacen(

@@ -2,125 +2,6 @@
 
 use super::*;
 
-fn quiet() -> Plenum {
-    let mut p = plenum("house", "House plenum", "!house:x");
-    p.messages = Messages::Quiet;
-    p
-}
-
-/// The link message of a meeting, as the room shows it now.
-async fn link_shown(e: &Engine<FakeWiki, FakeChat>, id: &str) -> String {
-    let event = e.state.lock().await.plenums["house"].meetings[id]
-        .link
-        .clone()
-        .expect("a link message")
-        .event;
-    e.chat.shown(&event).unwrap()
-}
-
-#[tokio::test]
-async fn quiet_posts_only_the_link_and_edits_it() {
-    let t = setup(vec![quiet()]);
-    let e = &t.engine;
-    let a = e
-        .command(&room(), &anna(), cmd("!top Müll"), at(2026, 10, 20, 12, 0))
-        .await;
-    assert!(a.contains("Noted"), "answers still come: {a}");
-    e.tick(at(2026, 10, 29, 19, 0)).await;
-    assert_eq!(e.chat.kinds(), [Notice::Link]);
-    // moved: the message is edited, no new one
-    calendar(
-        e,
-        "house",
-        |l| {
-            for o in l.iter_mut().filter(|o| o.id == "house-series#2026-11-01") {
-                *o = occ(&o.id.clone(), "2026-11-02 19:00");
-            }
-        },
-        at(2026, 10, 30, 9, 0),
-    )
-    .await;
-    e.tick(at(2026, 10, 30, 9, 0)).await;
-    e.tick(at(2026, 10, 30, 9, 1)).await;
-    assert_eq!(e.chat.kinds(), [Notice::Link]);
-    let shown = link_shown(e, "house-series#2026-11-01").await;
-    assert!(
-        shown.contains("Monday, 2 November") && shown.contains("moved from"),
-        "{shown}"
-    );
-    // no reminder, nothing after the meeting; the page has its result all the same
-    for (d, h, m) in [(2, 18, 30), (2, 19, 0), (3, 9, 0), (3, 9, 1), (3, 10, 0)] {
-        e.tick(at(2026, 11, d, h, m)).await;
-    }
-    assert_eq!(e.chat.kinds(), [Notice::Link]);
-    let doc = e.wiki.by_title("House plenum 2026-11-02").unwrap();
-    assert!(page::has_box(&doc.text), "{}", doc.text);
-    assert!(
-        e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"]
-            .close
-            .done
-    );
-    // the next page: one more link; its cancellation edits it
-    e.tick(at(2026, 12, 3, 19, 0)).await;
-    assert_eq!(e.chat.kinds(), [Notice::Link, Notice::Link]);
-    calendar(
-        e,
-        "house",
-        |l| l.retain(|o| o.id != "house-series#2026-12-06"),
-        at(2026, 12, 4, 9, 0),
-    )
-    .await;
-    e.tick(at(2026, 12, 4, 9, 0)).await;
-    assert_eq!(e.chat.kinds(), [Notice::Link, Notice::Link]);
-    let shown = link_shown(e, "house-series#2026-12-06").await;
-    assert!(shown.contains("cancelled"), "{shown}");
-    // a setting changed in an admin's direct chat: not said in a quiet room
-    let dm: OwnedRoomId = "!dm:x".try_into().unwrap();
-    let a = e
-        .command_in(
-            &dm,
-            &admin(),
-            crate::commands::parse_for("!plenum set house reminder 60", &["house"]).unwrap(),
-            at(2026, 12, 4, 10, 0),
-            Scope::AdminDm,
-        )
-        .await;
-    assert!(a.contains("changed"), "{a}");
-    assert_eq!(e.chat.kinds(), [Notice::Link, Notice::Link]);
-    // switched to all: nothing stale comes now
-    let a = e
-        .command(
-            &room(),
-            &anna(),
-            cmd("!plenum set messages all"),
-            at(2026, 12, 4, 10, 1),
-        )
-        .await;
-    assert!(a.contains("quiet → **all**"), "{a}");
-    e.tick(at(2026, 12, 4, 10, 2)).await;
-    assert_eq!(e.chat.kinds(), [Notice::Link, Notice::Link]);
-    assert!(e.chat.pinged.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn all_tags_every_message_and_quiet_passes_only_the_link() {
-    for messages in [Messages::All, Messages::Quiet] {
-        for notice in [
-            Notice::Link,
-            Notice::Moved,
-            Notice::Reminder,
-            Notice::Cancelled,
-            Notice::Summary,
-            Notice::Setting,
-        ] {
-            assert_eq!(
-                sends(messages, notice),
-                messages == Messages::All || notice == Notice::Link
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_topic_from_a_confidential_meeting_keeps_the_next_one_confidential() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
@@ -145,10 +26,11 @@ async fn a_topic_from_a_confidential_meeting_keeps_the_next_one_confidential() {
         "{}",
         december.text
     );
-    let announced = e.chat.texts().last().unwrap().clone();
-    assert!(
-        announced.starts_with("🔒") && !announced.contains("wiki.test"),
-        "{announced}"
+    // its start is told without the link to its page
+    e.tick(at(2026, 12, 6, 19, 0)).await;
+    assert_eq!(
+        e.chat.texts().last().unwrap(),
+        "⏰ House plenum starts at 19:00."
     );
     let st = e.state.lock().await;
     assert_eq!(
@@ -345,14 +227,9 @@ async fn with_page_after_the_next_page_opens_the_day_after_and_only_once() {
     );
     let nov = e.wiki.by_title("House plenum 2026-11-01").unwrap();
     assert_eq!(nov.text.matches("### Fahrräder").count(), 1, "{}", nov.text);
-    // the link message once, and only the open page is pinned
-    let links = e
-        .chat
-        .kinds()
-        .iter()
-        .filter(|k| **k == Notice::Link)
-        .count();
-    assert_eq!(links, 2, "October's and November's");
+    // a new page is no news in the room; only the open page is pinned in the wiki
+    let told = e.chat.texts();
+    assert!(told.iter().all(|t| t.starts_with("⏰")), "{told:?}");
     assert_eq!(pinned_titles(e), ["House plenum 2026-11-01"]);
     // restarts and ticks make nothing twice
     restart(&mut t).await;
@@ -361,11 +238,7 @@ async fn with_page_after_the_next_page_opens_the_day_after_and_only_once() {
         e.tick(at(2026, 10, d, 12, 0)).await;
     }
     assert_eq!(page_titles(e).len(), 2);
-    assert_eq!(
-        e.chat.kinds(),
-        Vec::<Notice>::new(),
-        "no second link message"
-    );
+    assert!(e.chat.texts().is_empty(), "nothing is said about it");
     let nov = e.wiki.by_title("House plenum 2026-11-01").unwrap();
     assert_eq!(nov.text.matches("### Fahrräder").count(), 1);
     // a topic from the chat goes onto it at once
@@ -467,7 +340,7 @@ async fn a_page_open_for_weeks_follows_a_move_and_a_cancellation() {
     let e = &t.engine;
     october_closed(e).await;
     e.tick(at(2026, 10, 5, 0, 0)).await;
-    // November moves to the 8th: the same page, renamed, announced again
+    // November moves to the 8th: the same page, renamed
     calendar(
         e,
         "house",
@@ -489,11 +362,10 @@ async fn a_page_open_for_weeks_follows_a_move_and_a_cancellation() {
         page_titles(e),
         ["House plenum 2026-10-04", "House plenum 2026-11-08"]
     );
-    let kinds = e.chat.kinds();
-    assert_eq!(
-        kinds.iter().filter(|k| **k == Notice::Moved).count(),
-        1,
-        "{kinds:?}"
+    let told = e.chat.texts();
+    assert!(
+        told.iter().all(|t| !t.contains("8 November")),
+        "a move is in the calendar and on the page, not in the room: {told:?}"
     );
     // then it is cancelled: its page says so, December's opens at once (the meeting
     // before it is October's), and the cancelled page's topics move once its time is over
@@ -562,7 +434,8 @@ async fn a_series_made_anew_keeps_the_open_page() {
     assert_eq!(m.start, Some("2026-11-01 20:00".parse().unwrap()));
     assert!(!ps.meetings.contains_key("house-series#2026-11-01"));
     drop(st);
-    assert!(!e.chat.kinds().contains(&Notice::Cancelled));
+    let told = e.chat.texts();
+    assert!(told.iter().all(|t| !t.contains("cancel")), "{told:?}");
 }
 
 #[tokio::test]
@@ -715,8 +588,9 @@ async fn a_copy_of_the_event_keeps_the_meetings_own_publication() {
         page_titles(e),
         ["House plenum 2026-10-04", "House plenum 2026-11-01"]
     );
+    e.tick(at(2026, 11, 1, 19, 0)).await;
     let last = e.chat.sent.lock().unwrap().last().unwrap().1.clone();
-    assert!(last.starts_with("🔒"), "{last}");
+    assert_eq!(last, "⏰ House plenum starts at 19:00.", "without the link");
 }
 
 #[test]
@@ -739,37 +613,4 @@ fn the_day_after_is_a_local_day() {
             "{day}"
         );
     }
-}
-
-#[tokio::test]
-async fn the_result_box_is_written_once_and_given_up_when_it_does_not_stay() {
-    let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
-    let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await;
-    e.tick(at(2026, 11, 2, 9, 0)).await; // written
-    *e.chat.fail.lock().unwrap() = true; // the room fails: the close repeats
-    for m in 1..4 {
-        e.tick(at(2026, 11, 2, 9, m)).await;
-    }
-    let doc = e.wiki.by_title("House plenum 2026-11-01").unwrap();
-    assert_eq!(doc.text.matches(page::BOX_TITLE).count(), 1, "{}", doc.text);
-    *e.chat.fail.lock().unwrap() = false;
-    e.tick(at(2026, 11, 2, 9, 5)).await;
-    assert!(e.chat.texts().last().unwrap().contains("are closed"));
-
-    // in December the box is lost every time (a race with a browser): given up
-    e.tick(at(2026, 12, 3, 19, 0)).await;
-    for m in 0..=BOX_ATTEMPTS {
-        e.tick(at(2026, 12, 7, 9, m)).await;
-        edit_doc(e, "House plenum 2026-12-06", |t| {
-            *t = page::without_box(t).replace("\n\n\n", "\n")
-        });
-    }
-    e.tick(at(2026, 12, 7, 9, 30)).await;
-    assert!(e.chat.texts().last().unwrap().contains("6 December 2026"));
-    assert!(
-        e.state.lock().await.plenums["house"].meetings["house-series#2026-12-06"]
-            .close
-            .done
-    );
 }

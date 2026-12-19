@@ -2,8 +2,8 @@
 //! plenums' rooms (the kitchen's encrypted), another room, the bot's own room (by its alias),
 //! a direct chat from an account on another server and an admin's direct chat.
 //!
-//! The wiki does not answer (nothing listens on its address): minutes are taken and marked
-//! 📥, their copy waits for the next tick. What the tests read is the bot's state and what it
+//! The wiki does not answer (nothing listens on its address): minutes are taken in silence,
+//! their copy waits for the next tick. What the tests read is the bot's state and what it
 //! sent.
 
 use std::{
@@ -23,7 +23,7 @@ use mxbot_common::{
 use serde_json::{json, Value};
 
 use crate::{
-    config::{Access, Messages, Plenum, Publication},
+    config::{Access, Plenum, Publication},
     engine::Engine,
     outline::Outline,
     state::{State, Withdrawn},
@@ -180,7 +180,6 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         collection: "Plena".into(),
         calendar: format!("plenum-{key}"),
         prepare_days: 3,
-        remind_minutes: 30,
         duration_minutes: 120,
         close_after_hours: 12,
         organizers: Default::default(),
@@ -189,9 +188,9 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         manage_room: true,
         access: Access::House,
         publication: Publication::Full,
-        messages: Messages::All,
         room_settings: true,
         page_after_days: None,
+        decision_summary: false,
     }
 }
 
@@ -453,7 +452,8 @@ async fn what_is_taken_as_minutes_followed_and_withdrawn_and_what_not() {
             MINUTES.replace('\n', " / ")
         )]
     );
-    assert_eq!(bench.sends().await, ["house react 📥 on $minutes"]);
+    // taken in silence: no reaction, no reply
+    assert_eq!(bench.sends().await, Vec::<String>::new());
 
     // nothing for: the same event again, the bot's own minutes, a notice, a keep account's,
     // minutes in a room that is no plenum's, a reaction on the minutes
@@ -511,13 +511,7 @@ async fn what_is_taken_as_minutes_followed_and_withdrawn_and_what_not() {
             kitchen.replace('\n', " / ")
         )]
     );
-    assert_eq!(
-        bench.sends().await,
-        [
-            "house react 📥 on $two-days",
-            "kitchen react 📥 on $kitchen"
-        ]
-    );
+    assert_eq!(bench.sends().await, Vec::<String>::new());
 
     // an edit by its sender: the minutes follow it (its new text, not the "* " fallback); by
     // someone else: left alone; an edit that makes a message minutes: taken under its ID
@@ -554,7 +548,7 @@ async fn what_is_taken_as_minutes_followed_and_withdrawn_and_what_not() {
             format!("$draft {BEN}: {}", draft_now.replace('\n', " / ")),
         ]
     );
-    assert_eq!(bench.sends().await, ["house react 📥 on $draft"]);
+    assert_eq!(bench.sends().await, Vec::<String>::new());
 
     // deleted in the room, either shape of redaction: withdrawn; a redaction in a room that
     // is no plenum's, of the same ID: nothing
@@ -623,7 +617,7 @@ async fn an_edit_by_another_makes_no_minutes_of_a_message() {
         bench.minutes("house").await,
         [format!("$notes {ALICE}: {}", MINUTES.replace('\n', " / "))]
     );
-    assert_eq!(bench.sends().await, ["house react 📥 on $notes"]);
+    assert_eq!(bench.sends().await, Vec::<String>::new());
 }
 
 /// While on, `/event` answers 503 (a homeserver restarting); above every other answer.
@@ -860,10 +854,10 @@ async fn minutes_and_topics_from_commands_and_their_answers() {
             notes.replace('\n', " / ")
         )]
     );
+    // the command is answered, and that is all: no reaction on the minutes
     let sent = bench.sends().await;
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[0], "house react 📥 on $notes", "{sent:?}");
-    assert!(sent[1].starts_with("house say 📥"), "{sent:?}");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("house say 📥"), "{sent:?}");
 
     // `!minutes` with the minutes in it; one 20 minutes old is no command, and no minutes
     let own = "Protokoll vom Küchentreffen\nBeschluss: neue Schwämme\nAnwesend: Ben\nEnde";
@@ -885,10 +879,7 @@ async fn minutes_and_topics_from_commands_and_their_answers() {
 
     assert_eq!(
         bench.sends().await,
-        [
-            "house react 📥 on $with-text",
-            "house say 📥 Noted. The wiki does not answer just now: the minutes are filed as soon as it does.",
-        ]
+        ["house say 📥 Noted. The wiki does not answer just now: the minutes are filed as soon as it does."]
     );
 
     // `!minutes undo` as the answer to them: withdrawn
@@ -1144,76 +1135,48 @@ async fn a_topic_sent_while_the_bot_was_away_is_taken_within_a_day_and_no_other_
     );
 }
 
+/// The one message the bot sends into a room by itself, through the SDK: with the engine's
+/// transaction (sent again after a restart it is the same event), pinging nobody; a room the
+/// bot is not in is an error the engine tries again on.
 #[tokio::test]
-async fn the_bots_edits_go_to_its_message_with_the_engines_transactions_and_ping_nobody() {
+async fn the_start_goes_out_with_the_engines_transaction_and_pings_nobody() {
     use crate::engine::Chat as _;
     let bench = plenum_bot().await;
     let chat = &bench.engine.chat;
-    let edit =
-        |text: &'static str, txn: &'static str| chat.edit(room(HOUSE), "$link-before", text, txn);
-    edit("📋 **moved**", "plenum-edit-$link-before-1")
+    let notice = crate::protocol::StartNotice {
+        name: "House plenum".into(),
+        time: "19:00".into(),
+        late: false,
+        page: Some("https://wiki.example.org/doc/a-b".into()),
+    };
+    let first = (chat.announce_start(room(HOUSE), &notice, "plenum-start-1"))
         .await
         .unwrap();
-    // the same again (a restart before the engine kept it): the same transaction
-    edit("📋 **moved**", "plenum-edit-$link-before-1")
+    let again = (chat.announce_start(room(HOUSE), &notice, "plenum-start-1"))
         .await
         .unwrap();
-    edit("📋 cancelled", "plenum-edit-$link-before-2")
-        .await
-        .unwrap();
-    // a room the bot is not in: an error, the engine tries again
+    assert_eq!(first, again, "the event the transaction made");
     assert!(chat
-        .edit(
-            room("!nowhere:example.org"),
-            "$link-before",
-            "x",
-            "plenum-edit-x"
-        )
+        .announce_start(room("!nowhere:example.org"), &notice, "plenum-start-x")
         .await
         .is_err());
 
     let mut txns: Vec<String> = (bench.server.requests_to("/send/m.room.message/").await)
         .iter()
-        .map(|r| r.url.path().rsplit('/').next().unwrap().replace("%24", "$"))
+        .map(|r| r.url.path().rsplit('/').next().unwrap().to_owned())
         .collect();
     txns.dedup();
-    assert_eq!(
-        txns,
-        ["plenum-edit-$link-before-1", "plenum-edit-$link-before-2"]
-    );
-    let sent = bench.server.sent().await;
-    for edit in &sent {
+    assert_eq!(txns, ["plenum-start-1"]);
+    for sent in bench.server.sent().await {
+        assert_eq!(sent.room.as_str(), HOUSE);
+        assert_eq!(sent.content["msgtype"], "m.text");
+        assert_eq!(sent.content["m.mentions"], json!({}));
+        assert!(sent.content.get("m.relates_to").is_none(), "{sent:?}");
         assert_eq!(
-            edit.content["m.relates_to"],
-            json!({"rel_type": "m.replace", "event_id": "$link-before"})
+            sent.content["formatted_body"],
+            "⏰ <strong><a href=\"https://wiki.example.org/doc/a-b\">House plenum</a></strong> starts at 19:00."
         );
-        assert_eq!(edit.content["m.mentions"], json!({}));
-        assert_eq!(edit.content["m.new_content"]["m.mentions"], json!({}));
     }
-    assert_eq!(sent[0].content["body"], "* 📋 **moved**");
-    assert_eq!(
-        sent[0].content["m.new_content"]["formatted_body"],
-        "<p>📋 <strong>moved</strong></p>"
-    );
-    assert_eq!(
-        sent.last().unwrap().content["m.new_content"]["body"],
-        "📋 cancelled"
-    );
-}
-
-#[tokio::test]
-async fn an_edit_to_the_text_the_message_shows_already_is_not_sent() {
-    use crate::engine::Chat as _;
-    let bench = plenum_bot().await;
-    let chat = &bench.engine.chat;
-    chat.edit(room(HOUSE), "$answer", "📥 Filed", "plenum-edit-$answer-1")
-        .await
-        .unwrap();
-    // asked again with the next count (the engine could not keep the first): it shows that
-    chat.edit(room(HOUSE), "$answer", "📥 Filed", "plenum-edit-$answer-2")
-        .await
-        .unwrap();
-    assert_eq!(bench.server.sent().await.len(), 1);
 }
 
 /// A notice for the admins goes into the admin's direct chat only (not the stranger's, not a

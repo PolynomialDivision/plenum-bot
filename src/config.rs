@@ -70,7 +70,7 @@ impl Default for TopicsConfig {
     }
 }
 
-/// The longest `[minutes] wait_days` and `nudge_days`.
+/// The longest `[minutes] wait_days`.
 pub const MINUTES_DAYS_MAX: u32 = 30;
 
 /// `[minutes]`: off by default; without `from_chat` none of the other keys does anything.
@@ -82,12 +82,11 @@ pub struct MinutesConfig {
     /// A meeting whose page has no result waits this many days after its end for minutes
     /// from the chat before it closes empty (0: it closes as without chat minutes).
     pub wait_days: u32,
-    /// One reminder that no minutes came, this many days after the meeting (0: none).
-    pub nudge_days: u32,
-    /// Pin the latest minutes message in the room.
-    pub pin: bool,
-    /// Post the fill-in template after the reminder (`messages all` only).
-    pub template: bool,
+    /// Retired ([`Config::retired`]): the room is not reminded of missing minutes, nothing
+    /// is pinned, and the template comes only when someone asks for it.
+    pub nudge_days: Option<u32>,
+    pub pin: Option<bool>,
+    pub template: Option<bool>,
 }
 
 impl Default for MinutesConfig {
@@ -95,61 +94,40 @@ impl Default for MinutesConfig {
         Self {
             from_chat: false,
             wait_days: 7,
-            nudge_days: 2,
-            pin: true,
-            template: true,
+            nudge_days: None,
+            pin: None,
+            template: None,
         }
     }
 }
 
 impl MinutesConfig {
     pub fn check(&self) -> Result<()> {
-        for (name, days) in [
-            ("wait_days", self.wait_days),
-            ("nudge_days", self.nudge_days),
-        ] {
-            if days > MINUTES_DAYS_MAX {
-                bail!("[minutes] {name} ({days}) must be 0 to {MINUTES_DAYS_MAX}");
-            }
+        if self.wait_days > MINUTES_DAYS_MAX {
+            bail!(
+                "[minutes] wait_days ({}) must be 0 to {MINUTES_DAYS_MAX}",
+                self.wait_days
+            );
         }
         Ok(())
     }
 }
 
-/// What the bot posts in a plenum's room by itself (docs/PLENUM-PAGES.md §5). Answers to a
-/// command are not affected.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What `messages` chose until the bot went quiet for every plenum (docs/PLENUM-PAGES.md
+/// §5): still read, so that a configuration from before starts ([`Config::retired`]).
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Messages {
-    /// Only the link to a meeting's new page; a move or a cancellation edits that message.
     Quiet,
-    /// The link, the reminder, cancellations and moves, the summary.
-    #[default]
     All,
-}
-
-impl Messages {
-    pub fn from_word(word: &str) -> Option<Self> {
-        match word.to_lowercase().as_str() {
-            "quiet" => Some(Self::Quiet),
-            "all" => Some(Self::All),
-            _ => None,
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Quiet => "quiet",
-            Self::All => "all",
-        }
-    }
 }
 
 /// `[pages]`: the house's values; `[pages.plenum.<key>]` one plenum's.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct PagesConfig {
-    pub messages: Messages,
+    /// Retired ([`Config::retired`]).
+    pub messages: Option<Messages>,
     /// The people of a plenum may change its settings in its room (`!plenum set`).
     pub room_settings: bool,
     /// The next page opens this many days after the meeting before it (0: as soon as that is
@@ -161,7 +139,7 @@ pub struct PagesConfig {
 impl Default for PagesConfig {
     fn default() -> Self {
         Self {
-            messages: Messages::All,
+            messages: None,
             room_settings: true,
             page_after_days: None,
             plenum: BTreeMap::new(),
@@ -173,9 +151,15 @@ impl Default for PagesConfig {
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PagesPlenumConfig {
+    /// Retired ([`Config::retired`]).
     pub messages: Option<Messages>,
     pub room_settings: Option<bool>,
     pub page_after_days: Option<u32>,
+    /// The decisions of a meeting as a box at the top of its page ([`Plenum::decision_summary`]).
+    /// Set for a plenum, not for the house: a result that names decisions is wanted where
+    /// the minutes are written to be read for them.
+    #[serde(default)]
+    pub decision_summary: bool,
 }
 
 /// The longest `prepare_days` (a page opens at most this many days before its meeting).
@@ -183,9 +167,6 @@ pub const PREPARE_DAYS_MAX: u32 = 60;
 
 /// The longest `page_after_days`.
 pub const PAGE_AFTER_DAYS_MAX: u32 = 60;
-
-/// The latest reminder, in minutes before the start (a day).
-pub const REMIND_MINUTES_MAX: u32 = 1440;
 
 /// The longest `[members] handover_days` and `handover_max_days`: a year.
 pub const HANDOVER_DAYS_MAX: u32 = 365;
@@ -414,13 +395,13 @@ fn default_timeout() -> u64 {
 #[serde(deny_unknown_fields, default)]
 pub struct Defaults {
     pub timezone: String,
-    /// The protocol is created and announced this many days before the meeting.
+    /// The meeting's page is made this many days before the meeting.
     pub prepare_days: u32,
-    /// A reminder this many minutes before the start; 0 = none.
-    pub remind_minutes: u32,
+    /// Retired ([`Config::retired`]): the one message is at the start.
+    pub remind_minutes: Option<u32>,
     pub duration_minutes: u32,
-    /// The protocol is closed (decisions collected, summary) this many hours after the
-    /// end, unless someone says `!minutes done` earlier.
+    /// The protocol is closed (decisions collected) this many hours after the end, unless
+    /// someone says `!minutes done` earlier.
     pub close_after_hours: u32,
     /// What of a meeting's minutes goes into the chat, unless it is set for the meeting
     /// (`!minutes link`, `!minutes confidential`).
@@ -432,7 +413,7 @@ impl Default for Defaults {
         Self {
             timezone: "Europe/Berlin".to_owned(),
             prepare_days: 3,
-            remind_minutes: 30,
+            remind_minutes: None,
             duration_minutes: 120,
             close_after_hours: 12,
             publication: Publication::Full,
@@ -458,6 +439,7 @@ pub struct PlenumConfig {
     pub calendar: Option<String>,
     #[serde(default)]
     pub prepare_days: Option<u32>,
+    /// Retired ([`Config::retired`]).
     #[serde(default)]
     pub remind_minutes: Option<u32>,
     #[serde(default)]
@@ -502,7 +484,6 @@ pub struct Plenum {
     /// The calendar's slug in the bot's account.
     pub calendar: String,
     pub prepare_days: u32,
-    pub remind_minutes: u32,
     pub duration_minutes: u32,
     pub close_after_hours: u32,
     pub organizers: HashSet<OwnedUserId>,
@@ -514,13 +495,16 @@ pub struct Plenum {
     pub access: Access,
     /// For a meeting nobody set it for.
     pub publication: Publication,
-    /// `[pages]`: what the bot posts by itself (the room's setting comes on top).
-    pub messages: Messages,
     /// The room may change its settings (`!plenum set`).
     pub room_settings: bool,
     /// `[pages] page_after_days`: the page opens this many days after the meeting before
     /// (None: only `prepare_days` before its own).
     pub page_after_days: Option<u32>,
+    /// `[pages.plenum.<key>] decision_summary`: when a meeting's minutes are closed, the
+    /// decisions they record go into a box at the top of its page ("Result of the plenum"),
+    /// which follows the minutes from then on (`result_box.rs`). In the wiki only, never in
+    /// the room. Off: the bot writes no such box and leaves those on older pages as they are.
+    pub decision_summary: bool,
 }
 
 impl Plenum {
@@ -580,6 +564,39 @@ impl Config {
             .timezone
             .parse()
             .map_err(|e| anyhow::anyhow!("[defaults] timezone {:?}: {e}", self.defaults.timezone))
+    }
+
+    /// The keys that are set and do nothing any more: what they chose were messages, pins
+    /// and reminders the bot no longer sends (docs/PLENUM-PAGES.md §5). They are still
+    /// taken, so that the deployed file starts this version and the one before it alike;
+    /// main.rs names them once at the start.
+    pub fn retired(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut note = |set: bool, key: String| {
+            if set {
+                keys.push(key);
+            }
+        };
+        note(
+            self.defaults.remind_minutes.is_some(),
+            "[defaults] remind_minutes".to_owned(),
+        );
+        for p in &self.plenums {
+            let key = format!("[[plenum]] {} remind_minutes", p.key);
+            note(p.remind_minutes.is_some(), key);
+        }
+        note(self.pages.messages.is_some(), "[pages] messages".to_owned());
+        for (key, pages) in &self.pages.plenum {
+            note(
+                pages.messages.is_some(),
+                format!("[pages.plenum.{key}] messages"),
+            );
+        }
+        let m = &self.minutes;
+        note(m.nudge_days.is_some(), "[minutes] nudge_days".to_owned());
+        note(m.pin.is_some(), "[minutes] pin".to_owned());
+        note(m.template.is_some(), "[minutes] template".to_owned());
+        keys
     }
 
     /// Every plenum checked and completed with the defaults.
@@ -681,7 +698,6 @@ impl Config {
                 collection: p.collection.trim().to_owned(),
                 calendar,
                 prepare_days: p.prepare_days.unwrap_or(self.defaults.prepare_days),
-                remind_minutes: p.remind_minutes.unwrap_or(self.defaults.remind_minutes),
                 duration_minutes: duration,
                 close_after_hours: p
                     .close_after_hours
@@ -692,22 +708,18 @@ impl Config {
                 manage_room: p.manage_room,
                 access: p.access,
                 publication: p.publication.unwrap_or(self.defaults.publication),
-                messages: (self.pages.plenum.get(&p.key))
-                    .and_then(|o| o.messages)
-                    .unwrap_or(self.pages.messages),
                 room_settings: (self.pages.plenum.get(&p.key))
                     .and_then(|o| o.room_settings)
                     .unwrap_or(self.pages.room_settings),
                 page_after_days: (self.pages.plenum.get(&p.key))
                     .and_then(|o| o.page_after_days)
                     .or(self.pages.page_after_days),
+                decision_summary: (self.pages.plenum.get(&p.key))
+                    .is_some_and(|o| o.decision_summary),
             });
             let last = out.last().expect("pushed");
             if !(1..=PREPARE_DAYS_MAX).contains(&last.prepare_days) {
                 bail!("{at}: prepare_days is 1 to {PREPARE_DAYS_MAX}");
-            }
-            if last.remind_minutes > REMIND_MINUTES_MAX {
-                bail!("{at}: remind_minutes is 0 to {REMIND_MINUTES_MAX}");
             }
             if last
                 .page_after_days
@@ -857,6 +869,47 @@ readers = ["calendar-bot"]
     }
 
     #[test]
+    fn the_result_box_is_off_unless_a_plenum_has_it_switched_on() {
+        let plenum = |key: &str| {
+            format!(
+                "[[plenum]]\nkey = \"{key}\"\nname = \"{key}\"\nroom = \"!{key}:example.org\"\n\
+                 collection = \"{key}\"\n"
+            )
+        };
+        let both = format!("{}{}", plenum("house"), plenum("kitchen"));
+        let on = |c: &Config| -> Vec<bool> {
+            (c.plenums().unwrap().iter())
+                .map(|p| p.decision_summary)
+                .collect()
+        };
+        assert_eq!(on(&parse(&both)), [false, false], "as before");
+        let c = parse(&format!(
+            "{both}[pages.plenum.house]\ndecision_summary = true\n"
+        ));
+        assert_eq!(on(&c), [true, false]);
+        // beside a plenum's other page settings, and switched off in words
+        let c = parse(&format!(
+            "{both}[pages.plenum.house]\npage_after_days = 2\ndecision_summary = true\n\
+             [pages.plenum.kitchen]\ndecision_summary = false\n"
+        ));
+        assert_eq!(on(&c), [true, false]);
+        // not a setting of the house's as a whole, not for a plenum there is none of, and
+        // nothing but yes or no
+        for wrong in [
+            "[pages]\ndecision_summary = true\n",
+            "[pages.plenum.house]\ndecision_summary = \"house\"\n",
+            "[pages.plenum.house]\ndecision_summaries = true\n",
+        ] {
+            let text = format!("{BASE}{both}{wrong}");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{wrong}");
+        }
+        let c = parse(&format!(
+            "{both}[pages.plenum.garden]\ndecision_summary = true\n"
+        ));
+        assert!(c.plenums().is_err());
+    }
+
+    #[test]
     fn the_example_config_is_accepted() {
         let c: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         assert_eq!(c.plenums().unwrap().len(), 2);
@@ -948,12 +1001,12 @@ readers = ["calendar-bot"]
                       room = \"!house:example.org\"\ncollection = \"House plenum\"\n";
         let c = parse(plenum);
         let m = &c.minutes;
-        assert!(!m.from_chat && m.pin && m.template);
-        assert_eq!((m.wait_days, m.nudge_days), (7, 2));
+        assert!(!m.from_chat);
+        assert_eq!(m.wait_days, 7);
         let c = parse(&format!(
-            "[minutes]\nfrom_chat = true\nwait_days = 0\nnudge_days = 30\npin = false\n{plenum}"
+            "[minutes]\nfrom_chat = true\nwait_days = 0\n{plenum}"
         ));
-        assert!(c.minutes.from_chat && !c.minutes.pin && c.minutes.template);
+        assert!(c.minutes.from_chat);
         c.minutes.check().unwrap();
         let c = parse(&format!("[minutes]\nwait_days = 31\n{plenum}"));
         assert!(c.minutes.check().is_err());
@@ -1002,7 +1055,6 @@ organizers = ["@anna:example.org"]
         );
         let ps = c.plenums().unwrap();
         assert_eq!(ps[0].prepare_days, 5);
-        assert_eq!(ps[0].remind_minutes, 30);
         assert_eq!(ps[1].prepare_days, 1);
         assert_eq!(
             (ps[0].calendar.as_str(), ps[1].calendar.as_str()),

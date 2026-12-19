@@ -43,7 +43,7 @@ async fn the_bots_former_template_and_example_get_the_new_texts() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
     e.tick(at(2026, 10, 1, 12, 0)).await; // the area, no page yet
-    let p = protocol::tests_plenum();
+    let p = e.plenums[0].clone();
     as_the_old_bot_left_it(e, "House plenum: Template", &former::templates()[1]);
     as_the_old_bot_left_it(e, "House plenum: Example minutes", &former::examples(&p)[0]);
     // state.json of the old bot: no fingerprints
@@ -60,6 +60,23 @@ async fn the_bots_former_template_and_example_get_the_new_texts() {
     assert_eq!(tpl.text, protocol::DEFAULT_TEMPLATE);
     let eg = e.wiki.by_title("House plenum: Example minutes").unwrap();
     assert_eq!(eg.text, protocol::example_doc_text(&p));
+    // the example of the version before this one (its result box had topics and tasks too)
+    let last = former::examples(&p).pop().unwrap();
+    assert!(last.contains("- 📌 Tasks: Ben"), "{last}");
+    as_the_old_bot_left_it(e, "House plenum: Example minutes", &last);
+    (e.state.lock().await.plenums.get_mut("house").unwrap())
+        .written
+        .clear();
+    e.tick(at(2026, 10, 1, 14, 2)).await;
+    let eg = e.wiki.by_title("House plenum: Example minutes").unwrap();
+    assert_eq!(eg.text, protocol::example_doc_text(&p));
+    assert!(eg
+        .text
+        .contains("**Compost bin**\n\n- ✅ we buy the compost bin"));
+    // (a plenum without the result box has an example without one)
+    let mut plain = p.clone();
+    plain.decision_summary = false;
+    assert!(!protocol::example_doc_text(&plain).contains(page::BOX_TITLE));
     e.tick(at(2026, 10, 29, 19, 0)).await;
     let nov = e.wiki.by_title("House plenum 2026-11-01").unwrap();
     assert!(nov.text.contains("## Topics"), "{}", nov.text);
@@ -145,7 +162,6 @@ async fn a_deleted_decision_list_or_collection_comes_back() {
         .by_title("House plenum: Decisions")
         .expect("created again");
     assert!(list.text.contains("Kompost."), "{}", list.text);
-    assert!(e.chat.texts().last().unwrap().contains("are closed:"));
     // The collection is looked up again for the next protocol.
     e.wiki.collections.lock().unwrap().clear();
     e.tick(at(2026, 12, 3, 19, 0)).await;

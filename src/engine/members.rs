@@ -17,46 +17,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         config::living_groups(&self.plenums, &self.subtenant_groups)
     }
 
-    /// Who the wiki's mentions are: every active person of a fresh read of the directory, by
-    /// their shown name and by their login (a mention carries the name the wiki shows, which it
-    /// takes from the house login), with their chosen account, else their house account
-    /// ([`membership::address`]: a mention is no invitation, so an unchosen house account may
-    /// be pinged). A name two people share names nobody.
-    pub fn set_people(&self, people: &People) {
-        let mut index: HashMap<String, Option<OwnedUserId>> = HashMap::new();
-        for person in people.active() {
-            let Some(account) = membership::address(people, person) else {
-                continue;
-            };
-            let mut keys = vec![name_key(&person.username)];
-            if !person.name.trim().is_empty() {
-                keys.push(name_key(&person.name));
-            }
-            keys.dedup();
-            for key in keys {
-                index
-                    .entry(key)
-                    .and_modify(|known| {
-                        if known.as_ref() != Some(&account) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(account.clone()));
-            }
-        }
-        *self.accounts_by_name.lock().unwrap() = index;
-    }
-
-    /// The account of the person the wiki shows as `name`, if exactly one.
-    pub(super) fn account_of(&self, name: &str) -> Option<OwnedUserId> {
-        self.accounts_by_name
-            .lock()
-            .unwrap()
-            .get(&name_key(name))
-            .cloned()
-            .flatten()
-    }
-
     /// [`Self::sync_members`] after a read of the directory: when it failed, every room stays
     /// as it is. Err: why nothing changed (the read, or a guard), for the loop's health.
     pub async fn sync_members_after(
@@ -67,8 +27,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         match read {
             Ok(snapshot) => {
                 let snapshot = Arc::new(snapshot);
-                // who the wiki's @ mentions are, for the summaries in the chat
-                self.set_people(&snapshot.people);
                 *self.snapshot.lock().unwrap() = Some(Arc::clone(&snapshot));
                 let synced = self.sync_members(&snapshot, now).await;
                 // not when a guard stopped the round: the read is not to be acted on
@@ -609,14 +567,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             ),
         }
     }
-}
-
-/// A name as it is compared: lower case, whitespace collapsed.
-fn name_key(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 /// The rule of a plenum's room (`crate::membership::Rule`): its group, and who of it

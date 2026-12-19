@@ -442,22 +442,6 @@ pub fn same_task(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// The one reminder that no minutes came for a meeting (`link`: its page, not in a
-/// confidential meeting).
-pub fn nudge(plenum: &str, start: MeetingKey, link: Option<&str>) -> String {
-    let mut text = format!(
-        "📝 No minutes for **{plenum}** on {} yet. Post them here as a message whose first line \
-         starts with \"Protokoll\" or \"Minutes\" (or answer the message that has them with \
-         `!minutes`), or write them on the page",
-        crate::schedule::describe_meeting(start)
-    );
-    match link {
-        Some(link) => text.push_str(&format!(": {link}")),
-        None => text.push_str(" in the wiki."),
-    }
-    text
-}
-
 /// A name or a line from the chat as Markdown that stays text.
 pub fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1451,16 +1435,6 @@ Nobody wanted to talk about the cellar.";
         assert_eq!(u("Protokoll 15.11.", nov15), None, "used");
         assert_eq!(u("Protokoll", nov15), None, "none written");
         assert_eq!(u("Protokoll 3.9.", day(2026, 9, 3)), None, "moved there");
-    }
-
-    #[test]
-    fn the_nudge_names_both_words() {
-        let start: MeetingKey = "2026-11-15 19:00".parse().unwrap();
-        let text = nudge("House plenum", start, None);
-        assert!(
-            text.contains("starts with \"Protokoll\" or \"Minutes\""),
-            "{text}"
-        );
     }
 
     #[test]

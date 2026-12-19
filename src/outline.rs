@@ -1209,7 +1209,6 @@ mod against_outline {
             collection: collection.clone(),
             calendar: "plenum-house".into(),
             prepare_days: 3,
-            remind_minutes: 30,
             duration_minutes: 120,
             close_after_hours: 12,
             organizers: HashSet::new(),
@@ -1218,9 +1217,9 @@ mod against_outline {
             manage_room: true,
             access: crate::config::Access::House,
             publication: crate::config::Publication::Full,
-            messages: crate::config::Messages::All,
             room_settings: true,
             page_after_days: None,
+            decision_summary: true,
         };
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(
@@ -1257,8 +1256,7 @@ mod against_outline {
             .await;
         assert!(a.contains("Noted"), "{a}");
         engine.tick(at(10, 29, 19)).await;
-        let texts = engine.chat.texts();
-        assert_eq!(texts.len(), 1, "announced: {texts:?}");
+        assert!(engine.chat.texts().is_empty(), "a new page is no news");
         let col = engine
             .wiki
             .ensure_collection(None, &collection, crate::config::Access::House, None)
@@ -1326,11 +1324,9 @@ mod against_outline {
         assert!(a.contains("closed in a moment"), "{a}");
         engine.tick(at(11, 1, 21)).await; // the result box
         engine.tick(at(11, 1, 22)).await; // seen there: closed
-        let texts = engine.chat.texts();
-        let summary = texts.last().unwrap();
-        assert!(summary.contains("- Gelbe Tonne in den Hof."), "{summary}");
-        assert!(!summary.contains("Mallory"), "{summary}");
-        assert!(summary.contains("- Ben: Schild malen"), "{summary}");
+                                          // the room heard that it started (19:00 was never ticked here: nothing), and nothing
+                                          // of the close
+        assert!(engine.chat.texts().is_empty(), "{:?}", engine.chat.texts());
 
         let decisions = listed(&engine.wiki, &col, "House plenum: Decisions").await;
         assert!(
@@ -1338,6 +1334,7 @@ mod against_outline {
             "{}",
             decisions.text
         );
+        assert!(!decisions.text.contains("Mallory"), "{}", decisions.text);
         let doc = engine.wiki.doc(&doc.id).await.unwrap().unwrap();
         // no PDF: no link line, no attachment
         assert!(!doc.text.contains(crate::page::PDF_LINE), "{}", doc.text);
@@ -1571,49 +1568,18 @@ mod against_outline {
             .await
             .unwrap());
 
-        // the page's note that its minutes went into the room: its line is found as read and
-        // replaced by the one that says when the message was updated (`follow.rs`)
+        // a page read twice gives the same
         let noted = uuid::Uuid::new_v4().to_string();
-        let link = minutes::matrix_link(room, "$ev1:example.org", "@bot:example.org");
-        let at = chrono::Utc::now().with_timezone(&tz);
-        let note = protocol::publication_note(at, &link, false, None);
         wiki.create_doc(
             &noted,
             &col,
             None,
             "House plenum 2026-11-17",
-            &format!("**House plenum**\n\n{note}\n\n## Topics\n\n### Bins\n"),
+            "**House plenum**\n\n## Topics\n\n### Bins\n",
         )
         .await
         .unwrap();
-        let back = page_text_of(&wiki, &noted, "publication note").await;
-        // what the closed page gives (`follow.rs`) before the bot's write to it
-        let gives = |text: &str| {
-            (
-                crate::page::topics(text),
-                protocol::extract(text),
-                crate::page::without_box(text),
-            )
-        };
-        let before = gives(&back);
-        let line = (back.lines())
-            .find(|l| l.contains(protocol::PUBLICATION_MARK) && l.contains("ev1:example.org"))
-            .expect("the note's line with the event in it")
-            .to_owned();
-        let updated = protocol::publication_note(at, &link, false, Some(at));
-        let want = updated.lines().nth(1).unwrap();
-        assert!(wiki.patch(&noted, &line, want).await.unwrap(), "{line}");
-        let back = page_text_of(&wiki, &noted, "publication note updated").await;
-        assert_eq!(
-            back.matches(protocol::PUBLICATION_MARK).count(),
-            1,
-            "{back}"
-        );
-        assert!(back.contains(", updated on "), "{back}");
-        assert!(back.contains("## Topics"), "{back}");
-        // the bot's own write changes nothing the page gives, so it never makes the bot
-        // follow the page again; and a page read twice gives the same
-        assert_eq!(gives(&back), before, "{back}");
+        let back = page_text_of(&wiki, &noted, "a page").await;
         let again = page_text_of(&wiki, &noted, "read again").await;
         assert_eq!(again, back);
         // archived: still read, and known as archived (nothing is written to it then)
@@ -1798,19 +1764,118 @@ mod against_outline {
             "{outcome:?}"
         );
 
-        // 4. the result box at the top
-        let result_box = page::result_box(&outcome.decisions, &topics, &outcome.tasks);
-        eprintln!("--- box sent:\n{result_box}\n---");
+        // 4. the result box at the top, and what the bot relies on to know it as its own
+        // after Outline's round trip (`result_box.rs`): it is found again as the page's one
+        // box, it reads as it was written (its stamp: nothing hidden marks it), it is
+        // replaced by exactly its text as read, and taken away the same way. With what
+        // people type into minutes: signs of Markdown, an amount, lines below a decision.
+        use crate::{
+            record::{Detail, Kind},
+            result_box::{step, Look, Step},
+            state::{BoxWrite, OwnBox},
+            summary::{Decision, Group},
+        };
+        let detail = |level, text: &str| Detail {
+            level,
+            text: text.to_owned(),
+        };
+        let groups = |amount: &str| {
+            vec![
+                Group {
+                    topic: Some("Trockner [neu] *wichtig* <b>".into()),
+                    decisions: vec![Decision {
+                        kind: Kind::Approved,
+                        text: format!("Wir kaufen einen Trockner für ca. {amount} €."),
+                        details: vec![
+                            detail(1, "Er kommt ins dritte Bad"),
+                            detail(2, "nur von Oktober bis März: 1. Stock, #3"),
+                        ],
+                    }],
+                },
+                Group {
+                    topic: None,
+                    decisions: vec![Decision {
+                        kind: Kind::Rejected,
+                        text: "ein zweiter Kühlschrank_im_Flur".into(),
+                        details: Vec::new(),
+                    }],
+                },
+            ]
+        };
+        let look = |page: &str, want: Option<&str>| -> (OwnBox, Step) {
+            let mut own = OwnBox::default();
+            let step = step(
+                &mut own,
+                &Look {
+                    page,
+                    want,
+                    legacy: None,
+                    replace_legacy: false,
+                    settle: None,
+                    now: chrono::Utc::now(),
+                },
+            );
+            (own, step)
+        };
+        let sent = crate::summary::result_box(&groups("1.000")).expect("decisions");
+        eprintln!("--- box sent:\n{sent}\n---");
         assert!(wiki
-            .patch(&id, page::RESULT_MARKER, &format!("\n\n{result_box}\n\n"))
+            .patch(&id, page::RESULT_MARKER, &format!("\n\n{sent}\n\n"))
             .await
             .unwrap());
         let text = page_text(&wiki, &id, "with the box").await;
-        assert!(page::has_box(&text), "{text}");
+        let found = page::boxes(&text);
+        assert_eq!(found.len(), 1, "{text}");
+        let shown = text[found[0].clone()].to_owned();
+        eprintln!("--- box read:\n{shown}\n---");
+        assert_eq!(
+            crate::merge::stamp(&shown),
+            crate::merge::stamp(&sent),
+            "the box reads as it was written"
+        );
         assert!(!page::has_box(&page::without_box(&text)), "{text}");
         assert!(!text.contains(page::RESULT_MARKER), "{text}");
         assert_eq!(protocol::extract(&text), outcome);
         assert_eq!(page::topics(&text), topics);
+        // the bot's next look, its write still an intent: seen, and nothing to write
+        let mut own = OwnBox {
+            writing: Some(BoxWrite::Put(crate::merge::stamp(&sent))),
+            ..Default::default()
+        };
+        let rest = step(
+            &mut own,
+            &Look {
+                page: &text,
+                want: Some(&sent),
+                legacy: None,
+                replace_legacy: false,
+                settle: None,
+                now: chrono::Utc::now(),
+            },
+        );
+        assert_eq!(rest, Step::Rest);
+        assert_eq!(own.written, Some(crate::merge::stamp(&sent)));
+        // a change: exactly the box as read is found by the patch, and the new one reads
+        // as written again
+        let next = crate::summary::result_box(&groups("1.200")).expect("decisions");
+        assert!(wiki.patch(&id, &shown, &next).await.unwrap(), "{shown}");
+        let text = page_text(&wiki, &id, "the box changed").await;
+        let found = page::boxes(&text);
+        assert_eq!(found.len(), 1, "{text}");
+        let shown = text[found[0].clone()].to_owned();
+        assert_eq!(crate::merge::stamp(&shown), crate::merge::stamp(&next));
+        assert!(shown.contains("1.200") && !text.contains("1.000"), "{text}");
+        // a word changed by a person: not the bot's any more
+        let edited = text.replace("dritte Bad", "zweite Bad");
+        assert!(matches!(look(&edited, Some(&next)).1, Step::Leave(_)));
+        // taken away: the marker is in its place again, and the page is as before the box
+        assert!(wiki.patch(&id, &shown, page::RESULT_MARKER).await.unwrap());
+        let text = page_text(&wiki, &id, "the box taken away").await;
+        assert!(page::boxes(&text).is_empty(), "{text}");
+        assert!(text.contains(page::RESULT_MARKER), "{text}");
+        assert_eq!(protocol::extract(&text), outcome);
+        assert_eq!(page::topics(&text), topics);
+        assert_eq!(look(&text, None), (OwnBox::default(), Step::Rest));
 
         // 5. the topic not reached onto the next pages: at the marker, and above "Tasks"
         let carried = &topics[1];
@@ -1900,7 +1965,6 @@ mod against_outline {
             collection: format!("IT {name} {run}"),
             calendar: "plenum-house".into(),
             prepare_days: 3,
-            remind_minutes: 30,
             duration_minutes: 120,
             close_after_hours: 12,
             organizers: HashSet::new(),
@@ -1909,9 +1973,9 @@ mod against_outline {
             manage_room: true,
             access: crate::config::Access::House,
             publication: crate::config::Publication::Full,
-            messages: crate::config::Messages::All,
             room_settings: true,
             page_after_days: None,
+            decision_summary: false,
         };
         let kitchen = Plenum {
             group: Some(group.clone()),

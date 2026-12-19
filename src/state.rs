@@ -131,20 +131,20 @@ pub struct Filing {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ahead: bool,
     /// The changes of the messages a write could not apply (the wiki had changed those
-    /// lines), until the thread has heard them.
+    /// lines), until the admins have heard of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
     /// A change of the messages is not on the page: Outline did not take the write. Tried
-    /// again at every check of the section, and said in the thread reply meanwhile.
+    /// again at every check of the section; `!minutes` on the message says so meanwhile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unwritten: bool,
     /// The messages were withdrawn and the section stayed on the page as its own text, since
-    /// people had changed it there (the thread says so).
+    /// people had changed it there (`!minutes` on the message says so).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left: bool,
     /// The withdrawn messages (their events) of which lines stayed on the page while other
     /// messages keep the section: the lines people had changed or added in their part, moved
-    /// under the withdrawn notice (their thread says so).
+    /// under the withdrawn notice (`!minutes` on such a message says so).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_of: Vec<String>,
     /// A block for the decision list that is being appended (its heading and decisions):
@@ -181,7 +181,7 @@ pub struct Filing {
     /// or deleted): the bot writes it no more.
     #[serde(default)]
     pub adopted: bool,
-    /// An edit came after that: the thread hears it once.
+    /// An edit came after that: the admins hear of it once.
     #[serde(default)]
     pub adopted_due: bool,
     #[serde(default)]
@@ -537,6 +537,13 @@ pub struct Meeting {
     /// The document's path in Outline (`/doc/…`).
     #[serde(default)]
     pub url: Option<String>,
+    /// The message that the meeting starts: the one message the bot sends into the room by
+    /// itself. Done also when it was left out (no page in time, or the start was missed).
+    #[serde(default)]
+    pub started: Step,
+    /// The message with the page's link and the reminder before the start, as earlier
+    /// versions sent them (kept for their state: a reminder that went out stands for the
+    /// start's message, and a version before this one reads its own fields).
     #[serde(default)]
     pub announce: Step,
     #[serde(default)]
@@ -631,6 +638,56 @@ pub struct Followed {
     pub followed_at: Option<DateTime<Utc>>,
 }
 
+/// The bot's result box on a meeting's page, as the bot knows it (`result_box.rs`). The page
+/// is people's: the box is the bot's only while it reads as the bot wrote it.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct OwnBox {
+    /// The box the bot wrote and then saw on the page (`merge::stamp`, the same after
+    /// Outline's round trip); None: none of the bot's is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<u64>,
+    /// A write the bot has not seen on the page yet. Kept before the write goes out: an
+    /// answer that is lost, or a restart, leaves no box behind the bot does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing: Option<BoxWrite>,
+    /// Writes in a row that were not on the page afterwards.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    /// What the minutes give that the box does not show yet (the stamp of that box, None:
+    /// no box), and since when they do: a change is written once it has settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<(Option<u64>, DateTime<Utc>)>,
+    /// The bot leaves the page's box alone from now on, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<BoxLeft>,
+}
+
+/// A write of the result box under way ([`OwnBox::writing`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxWrite {
+    /// The box that reads so (`merge::stamp`) goes onto the page.
+    Put(u64),
+    /// The box comes off the page: the minutes have no decision any more.
+    Remove,
+}
+
+/// Why the bot leaves a page's result box alone ([`OwnBox::left`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxLeft {
+    /// People changed the bot's box.
+    Changed,
+    /// People took the bot's box off the page.
+    Removed,
+    /// The page has a result box the bot never wrote.
+    Theirs,
+    /// The page has more than one.
+    Several,
+    /// The bot's writes did not stay on the page.
+    Lost,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Close {
     /// Someone said `!minutes done`: close at the next tick, whatever the time.
@@ -644,16 +701,22 @@ pub struct Close {
     /// The topics not reached were read into `open_topics`.
     #[serde(default)]
     pub topics_read: bool,
-    /// The result box is in the page (seen there at a tick after it was written), or given up.
+    /// The close is past its result box: the box is on the page (seen there at a tick after
+    /// it was written), or there is none to write, or the bot leaves the page's alone.
     #[serde(default)]
     pub result_box: bool,
+    /// Not counted any more ([`OwnBox::attempts`]); kept as a version before wrote it.
     #[serde(default)]
     pub box_attempts: u32,
-    /// The result box as the bot wrote it (`merge::stamp`): while the page's box still reads
-    /// so, it is written anew when what it shows changes after the close (late chat minutes,
-    /// their section changed in the wiki); a box people changed is theirs.
+    /// The result box a version before 2026-12-19 wrote (`merge::stamp`): decisions, topics
+    /// and tasks in one. While the page's box still reads so it is that version's, and is
+    /// replaced by the decisions' box when the page's minutes change (`result_box.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_written: Option<u64>,
+    /// The result box of this version (the decisions, `[pages.plenum.<key>]
+    /// decision_summary`). None: the meeting was closed by a version before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions_box: Option<OwnBox>,
     /// Not read any more: the bot makes no PDFs (removed on 2026-12-03). What an image from
     /// before recorded about a meeting's PDF (attached, linked on the page, posted in the
     /// room, given up) is kept and written back as it was read. An image from before, back

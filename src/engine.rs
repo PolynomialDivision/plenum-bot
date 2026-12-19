@@ -40,7 +40,7 @@
 //! chat); their tests are under `engine/tests/`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -66,17 +66,19 @@ mod members;
 mod settings;
 #[cfg(test)]
 mod takeover_tests;
+
 pub use chat_flow::{ChatMessage, Origin};
+use close::BoxCheck;
 
 use crate::{
     calendar::Occurrence,
     commands::{Command, When},
-    config::{self, Access, Messages, Plenum, Publication},
+    config::{self, Access, Plenum, Publication},
     former,
     membership::{self, Confirm, Gate, Member, Presence, Rule},
     page, plenum_settings, protocol,
     schedule::{self, MeetingKey},
-    state::{Carried, CarriedTopic, LinkMessage, Meeting, State, Top},
+    state::{Carried, CarriedTopic, Meeting, State, Top},
     stay,
 };
 
@@ -151,44 +153,19 @@ pub trait Wiki {
 /// The chat (Matrix in production).
 #[allow(async_fn_in_trait)]
 pub trait Chat {
-    /// Send Markdown with this transaction ID (a resend with the same ID is dropped). Every
-    /// message into a plenum's room says what it is ([`Notice`]): [`sends`] decides.
-    async fn send(&self, room: &RoomId, markdown: &str, notice: Notice, txn: &str) -> Result<()>;
-    /// [`Self::send`], pinging `users` (Matrix mentions); the message's event ID.
-    async fn send_mentioning(
+    /// The one message the bot sends into a plenum's room by itself: that a meeting starts
+    /// ([`protocol::StartNotice`]). With this transaction ID (a resend with the same ID is
+    /// dropped); the message's event ID.
+    ///
+    /// The port has no other way into a room: no message, edit, reaction, reply or pin. What
+    /// a command is answered with is the command's result (main.rs sends it as the answer),
+    /// and what only the admins or one person should hear goes to their own chats below.
+    async fn announce_start(
         &self,
         room: &RoomId,
-        markdown: &str,
-        users: &[OwnedUserId],
-        notice: Notice,
+        notice: &protocol::StartNotice,
         txn: &str,
     ) -> Result<String>;
-    /// [`Self::send`], giving back the message's event ID (to edit it later).
-    async fn post(
-        &self,
-        room: &RoomId,
-        markdown: &str,
-        notice: Notice,
-        txn: &str,
-    ) -> Result<String>;
-    /// Replace the text of the bot's own message `event` (`txn` as for [`Self::send`]).
-    async fn edit(&self, room: &RoomId, event: &str, markdown: &str, txn: &str) -> Result<()>;
-    /// A reaction `key` to `event`.
-    async fn react(&self, room: &RoomId, event: &str, key: &str, txn: &str) -> Result<String>;
-    /// The bot's reaction `reaction` (its event) taken back.
-    async fn unreact(&self, room: &RoomId, reaction: &str, txn: &str) -> Result<()>;
-    /// A reply in the thread `thread`, quoting `event`, pinging nobody; the reply's event ID.
-    async fn reply(
-        &self,
-        room: &RoomId,
-        thread: &str,
-        event: &str,
-        markdown: &str,
-        txn: &str,
-    ) -> Result<String>;
-    /// One `m.room.pinned_events` from the list as the server has it: `pin` added last,
-    /// `unpin` taken out, everything else kept; false when the bot may not.
-    async fn set_pins(&self, room: &RoomId, pin: Option<&str>, unpin: &[String]) -> Result<bool>;
     /// Who is in the room, joined or invited.
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>>;
     async fn invite(&self, room: &RoomId, user: &UserId) -> Result<()>;
@@ -219,6 +196,23 @@ impl std::fmt::Display for AskAgain {
 
 impl std::error::Error for AskAgain {}
 
+/// One message of the answer to a command (main.rs sends it where the command came from).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Markdown the engine made (what people wrote is made safe in it).
+    Markdown(String),
+    /// Text shown exactly as it is, line by line: the chat template, which is copied.
+    Verbatim(String),
+}
+
+impl Answer {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Markdown(text) | Self::Verbatim(text) => text,
+        }
+    }
+}
+
 /// Where a command comes from: what the overview may show there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
@@ -228,35 +222,8 @@ pub enum Scope {
     AdminDm,
 }
 
-/// What a message into a plenum's room is (docs/PLENUM-PAGES.md §5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice {
-    /// The link to a meeting's new page (the one message of `messages quiet`).
-    Link,
-    /// The meeting moved or is back after a cancellation: a new message with the link.
-    Moved,
-    Reminder,
-    Cancelled,
-    /// The summary or the closed note after the meeting.
-    Summary,
-    /// A setting changed from somewhere else (an admin's direct chat).
-    Setting,
-    /// No chat minutes came for a meeting yet (docs/CHAT-MINUTES.md).
-    MinutesMissing,
-    /// The fill-in template for chat minutes, after the reminder.
-    Template,
-}
-
-/// Whether the bot posts `notice` by itself in a plenum with these `messages`.
-pub fn sends(messages: Messages, notice: Notice) -> bool {
-    messages == Messages::All || notice == Notice::Link
-}
-
 /// What a cancelled meeting's page has after its title.
 const CANCELLED: &str = " (cancelled)";
-
-/// Attempts at the result box before the close goes on without it.
-const BOX_ATTEMPTS: u32 = 3;
 
 /// How often the area of a plenum (collection access, documents, filing) is checked.
 const AREA_EVERY: Duration = Duration::hours(1);
@@ -330,10 +297,6 @@ pub struct Engine<W, C> {
     members_round: Mutex<()>,
     /// Where people open the calendars (Nextcloud's calendar app), for the links.
     pub calendar_url: Option<String>,
-    /// The account of each person by the name the wiki shows for them (and by their login),
-    /// from the last read of the directory: their chosen one, else the house account; None
-    /// for a name two people share.
-    accounts_by_name: std::sync::Mutex<HashMap<String, Option<OwnedUserId>>>,
     /// `[minutes]`: minutes from the chat (`chat_flow.rs`).
     pub minutes: config::MinutesConfig,
     /// `[topics] pin_reaction`: 📌 on a message in a plenum's room makes it a topic, as `!top`
@@ -390,7 +353,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             snapshot: std::sync::Mutex::new(None),
             members_round: Mutex::new(()),
             calendar_url: None,
-            accounts_by_name: std::sync::Mutex::new(HashMap::new()),
             minutes: config::MinutesConfig::default(),
             pin_topics: true,
             state: Mutex::new(state),
@@ -531,14 +493,14 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         now: DateTime<Utc>,
         scope: Scope,
     ) -> String {
-        self.answer(room, sender, cmd, Origin::default(), now, scope)
-            .await
-            .join("\n\n")
+        let answers = (self.answer(room, sender, cmd, Origin::default(), now, scope)).await;
+        let texts: Vec<&str> = answers.iter().map(Answer::text).collect();
+        texts.join("\n\n")
     }
 
     /// A command and the messages it is about (`origin`: the one it answers, or its own
-    /// when it carries minutes); the answers for the room, in order (none when the thread says
-    /// it all).
+    /// when it carries minutes); the answers for the room, in order. They are all a command
+    /// brings into a room: the engine itself sends nothing there for it.
     pub async fn answer(
         &self,
         room: &RoomId,
@@ -547,27 +509,28 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         origin: Origin,
         now: DateTime<Utc>,
         scope: Scope,
-    ) -> Vec<String> {
+    ) -> Vec<Answer> {
         const ORGANIZERS_ONLY: &str = "⛔ Only the organizers may do that here.";
+        let say = |text: String| vec![Answer::Markdown(text)];
         // the rooms' held removals: an admin in their direct chat with the bot only
         match (&cmd, scope) {
             (Command::Members | Command::ConfirmRemovals { .. }, Scope::Room) => {
-                return vec![
+                return say(
                     "⛔ `!members` works in an admin's direct chat with me only.".to_owned(),
-                ]
+                )
             }
-            (Command::Members, Scope::AdminDm) => return vec![self.members_overview(now).await],
+            (Command::Members, Scope::AdminDm) => return say(self.members_overview(now).await),
             (Command::ConfirmRemovals { room, digest }, Scope::AdminDm) => {
-                return vec![self.confirm_removals(room, digest, now).await]
+                return say(self.confirm_removals(room, digest, now).await)
             }
             (Command::Migrate { .. }, Scope::Room) => {
-                return vec![
+                return say(
                     "⛔ `!minutes migrate` works in an admin's direct chat with me only."
                         .to_owned(),
-                ]
+                )
             }
             (Command::Migrate { apply }, Scope::AdminDm) => {
-                return vec![self.migrate(*apply, now).await]
+                return say(self.migrate(*apply, now).await)
             }
             _ => {}
         }
@@ -591,13 +554,17 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 self.take_command(&mut st, room, sender, key.as_deref(), when, origin, now)
                     .await
             }
-            Command::ChatTemplate(key) => match self.pick(room, key.as_deref()) {
-                Ok(p) => {
-                    let p = self.effective(&st, p);
-                    self.template_command(&mut st, &p, now).await
-                }
-                Err(e) => e,
-            },
+            Command::ChatTemplate(key) => {
+                let answers = match self.pick(room, key.as_deref()) {
+                    Ok(p) => {
+                        let p = self.effective(&st, p);
+                        self.template_command(&mut st, &p, now).await
+                    }
+                    Err(e) => say(e),
+                };
+                self.save_or_log(&st).await;
+                return answers;
+            }
             Command::Undo(key) => {
                 self.undo_command(&mut st, room, sender, key.as_deref(), origin.replied, now)
                     .await
@@ -625,7 +592,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             Command::Set { key, name, value } => {
                 match self.pick_for_settings(room, key.as_deref(), scope) {
                     Ok(p) => {
-                        self.change_setting(&mut st, p, sender, room, &name, Some(&value), now)
+                        self.change_setting(&mut st, p, sender, &name, Some(&value), now)
                             .await
                     }
                     Err(e) => e,
@@ -634,7 +601,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             Command::Reset { key, name } => {
                 match self.pick_for_settings(room, key.as_deref(), scope) {
                     Ok(p) => {
-                        self.change_setting(&mut st, p, sender, room, &name, None, now)
+                        self.change_setting(&mut st, p, sender, &name, None, now)
                             .await
                     }
                     Err(e) => e,
@@ -647,7 +614,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         };
         self.save_or_log(&st).await;
         drop(st);
-        [answer].into_iter().filter(|a| !a.is_empty()).collect()
+        if answer.is_empty() {
+            return Vec::new();
+        }
+        say(answer)
     }
 }
 
@@ -668,15 +638,18 @@ pub fn help(pin: bool) -> String {
      `!top <topic>`: a topic onto the next page (the next lines: what it is about); or reply \
      to a message with `!top`\n\
      {pin}\
-     `!plenum settings`: what the bot posts here and when (`!plenum set <name> <value>`, \
+     `!plenum settings`: when a meeting's page opens (`!plenum set <name> <value>`, \
      `!plenum reset <name>`)\n\
-     `!minutes done`: close the page now (result, decisions)\n\
-     `!minutes confidential`, `!minutes link`, `!minutes full`: nothing from the page in the \
-     chat, only the link, or the summary, for the meeting that is on or comes next; for \
-     another add its day: `!minutes confidential 14.11.`\n\n\
+     `!minutes done`: close the page now (its decisions go into the list in the wiki)\n\
+     `!minutes confidential`, `!minutes link`, `!minutes full`: no link to the page in the \
+     chat, the link, or the link and the page's topics in `!minutes template`, for the \
+     meeting that is on or comes next; for another add its day: `!minutes confidential \
+     14.11.`\n\n\
+     By myself I write one message here: that a plenum starts, with the link to its page. \
+     Everything else is in the wiki, or the answer to a command.\n\n\
      Minutes in the chat (when the bot takes them): a message whose first line starts with \
      \"Minutes\" or \"Protokoll\" is filed in the wiki below the meeting's page, and followed \
-     when it is edited or deleted. Lines that start with \"Decision:\", \"Task:\", \
+     when it is edited or deleted (silently: look at the page). Lines that start with \"Decision:\", \"Task:\", \
      \"Postponed:\" or \"Done:\" (also Beschluss, Aufgabe, Vertagt, Erledigt) are tracked.\n\
      `!minutes` as a reply: that message is the minutes (`!minutes 14.11.`: of that day's \
      meeting); `!minutes`, a line break and the minutes: the same in one message\n\

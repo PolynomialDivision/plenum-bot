@@ -40,7 +40,11 @@ pub fn chat_templates() -> Vec<String> {
 
 /// The example minutes' former texts (`protocol::example_doc_text`).
 pub fn examples(plenum: &Plenum) -> Vec<String> {
-    vec![example_2026_10_23(plenum), example_2026_11_08(plenum)]
+    vec![
+        example_2026_10_23(plenum),
+        example_2026_11_08(plenum),
+        example_2026_12_19(plenum),
+    ]
 }
 
 /// 9a98fef to d7075bd
@@ -266,6 +270,80 @@ Decision: we buy the compost bin from the house cash box.
 _After the meeting the two lines starting with “Decision:” go into the list of decisions. Ben's \
 and Cara's tasks are still open, so they come along to the next minutes; Dan's is ticked off \
 and done._
+",
+        name = plenum.name,
+        protocols = plenum.protocols_title(),
+    )
+}
+
+/// b320999 to de30752 (deployed until 2026-12-19): the result box with topics and tasks.
+fn example_2026_12_19(plenum: &Plenum) -> String {
+    format!(
+        "_An example of finished minutes, to copy from. The real ones are under “{protocols}”; \
+         the bot makes them from the template before each meeting._
+
+**{name}** · Sunday, 1 November 2026, 19:00
+
+:::success
+**Result of the plenum** (filled in by the bot when the minutes were closed)
+
+- ✅ Bins in the yard: we ask the landlord for a second yellow bin.
+- ✅ Compost bin: we buy the compost bin from the house cash box.
+- ⏭️ On the next page: Bike cellar (not reached)
+- 📌 Tasks: Ben: write to the landlord about the second bin by Friday; Cara: buy the compost bin by next Sunday
+:::
+
+## Topics
+
+### Bins in the yard
+
+**Background**
+
+The yellow bin is often full by Thursday. A second one would fit next to the door. Goal: a decision.
+
+- Dan: or we flatten the boxes better?
+
+**Outcome**
+
+A second one is needed all the same.
+
+✅ Approved: we ask the landlord for a second yellow bin.
+
+➡️ ToDo: Ben: write to the landlord about the second bin by Friday
+
+### Compost bin
+
+**Background**
+
+Cara found one for 40 €. Proposal: we buy it from the house cash box.
+
+**Outcome**
+
+Everyone agrees, Dan would rather have a bigger one next year.
+
+Decision: we buy the compost bin from the house cash box.
+
+- [ ] Cara: buy the compost bin by next Sunday
+
+### Bike cellar
+
+**From:** Anna (from the chat)
+
+**Background**
+
+It is too full; old bikes could go. Goal: a discussion.
+
+**Outcome**
+
+## Tasks
+
+- [x] Dan: put up the new cleaning rota
+
+_The result box at the top is what the bot wrote when the minutes were closed. The lines \
+starting with ✅ or with “Decision:” went into the list of decisions (other words work too: \
+“Approved:”, “Beschluss:”). “Bike cellar” has nothing below “Outcome”: it came onto the next \
+page by itself. Ben's task (a line with ➡️) and Cara's (a checklist item) are still open, so \
+they come along too; Dan's is ticked off and done._
 ",
         name = plenum.name,
         protocols = plenum.protocols_title(),

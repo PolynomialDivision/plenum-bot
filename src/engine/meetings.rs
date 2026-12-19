@@ -1,13 +1,18 @@
 //! A meeting from the calendar to its page: the calendar followed (moves, cancellations),
-//! each meeting's steps at the tick (prepare, announce, remind), the topics carried on,
-//! and the meeting commands (`!top`, `!minutes`, the overview, who sees the minutes).
+//! each meeting's steps at the tick (its page, the message that it starts, its close), the
+//! topics carried on, and the meeting commands (`!top`, `!minutes`, the overview, who sees
+//! the minutes).
 
 use super::*;
 
+/// How long after its start a meeting's start is still told ([`Engine::tell_start`]).
+const START_WINDOW: Duration = Duration::minutes(10);
+
 impl<W: Wiki, C: Chat> Engine<W, C> {
-    /// The calendar as last read: an occurrence a meeting is known by keeps it, a moved one is renamed and
-    /// announced again, one gone from the calendar before it began is cancelled, one that
-    /// comes back is not any more.
+    /// The calendar as last read: an occurrence a meeting is known by keeps it, a moved one is
+    /// renamed, one gone from the calendar before it began is cancelled, one that comes back
+    /// is not any more. The room hears of none of it: the calendar and the page's title say
+    /// it, and the meeting's start is told when it starts.
     pub(super) async fn follow_calendar(&self, st: &mut State, p: &Plenum, now: DateTime<Utc>) {
         let tz = self.tz;
         let ps = st.plenums.entry(p.key.clone()).or_default();
@@ -56,25 +61,14 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 info!(plenum = %p.key, meeting = %occ.id, "Back in the calendar");
                 m.cancelled = false;
                 m.skipped = false;
-                // The room was told it is cancelled: it hears that it is on again.
-                if m.cancel_notice.done && to_come {
-                    m.announce = Default::default();
-                    m.remind = Default::default();
-                    m.announce_again = true;
-                }
-                m.cancel_notice = Default::default();
             }
             if let Some(old) = m.start {
                 if old != occ.start && m.created && !m.close.done {
                     info!(plenum = %p.key, meeting = %occ.id, from = %old, to = %occ.start, "Moved in the calendar");
-                    // Still to come: announced again (at once if the room knew the old date,
-                    // saying from when) and reminded of again.
+                    // Still to come: its start is told when it starts then, also when the
+                    // start it had was told already.
                     if to_come {
-                        if m.announce.done {
-                            m.moved_from = Some(m.moved_from.unwrap_or(old));
-                            m.announce_again = true;
-                        }
-                        m.announce = Default::default();
+                        m.started = Default::default();
                         m.remind = Default::default();
                     }
                 }
@@ -118,79 +112,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 warn!(plenum = %p.key, "Telling the admins about a lost setting: {e:#}");
             }
         }
-        self.tell_cancellations(st, p).await;
         self.retitle(st, p).await;
-    }
-
-    /// A cancelled meeting the room was told about hears that it is cancelled, once.
-    async fn tell_cancellations(&self, st: &mut State, p: &Plenum) {
-        let due: Vec<String> = st.plenums[&p.key]
-            .meetings
-            .iter()
-            .filter(|(_, m)| {
-                m.cancelled
-                    && m.created
-                    && m.announce.done
-                    && !m.cancel_notice.done
-                    && !m.close.done
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in due {
-            if let Err(e) = self.tell_cancellation(st, p, &id).await {
-                warn!(plenum = %p.key, meeting = %id, "Telling the cancellation (again at the next tick): {e:#}");
-            }
-        }
-    }
-
-    async fn tell_cancellation(&self, st: &mut State, p: &Plenum, id: &str) -> Result<()> {
-        let m = meeting(st, p, id);
-        let txn = m.cancel_notice.txn();
-        let start = m.start.context("a meeting without a start")?;
-        let link = self.link_of(m);
-        let shared = publication(p, m);
-        self.save(st).await?;
-        if sends(p.messages, Notice::Cancelled) {
-            self.chat
-                .send(
-                    &p.room,
-                    &protocol::cancellation(p, start, &link, shared),
-                    Notice::Cancelled,
-                    &txn,
-                )
-                .await?;
-        } else {
-            // quiet: the link message says it, no new message
-            let text = protocol::cancelled_link(p, start, &link, shared);
-            self.edit_link(st, p, id, &text).await?;
-        }
-        meeting(st, p, id).cancel_notice.done = true;
-        self.save(st).await
-    }
-
-    /// The meeting's link message changed to `text` (an edit, each with its own transaction;
-    /// nothing without a link message, e.g. one an older image posted).
-    async fn edit_link(&self, st: &mut State, p: &Plenum, id: &str, text: &str) -> Result<()> {
-        let m = meeting(st, p, id);
-        let Some(link) = m.link.as_mut() else {
-            return Ok(());
-        };
-        if link.text == text {
-            return Ok(());
-        }
-        link.edits += 1;
-        let (event, txn) = (
-            link.event.clone(),
-            format!("plenum-edit-{}-{}", link.event, link.edits),
-        );
-        // the count first: a retry after a crash sends another edit (the same text), never
-        // an edit the server drops as a resend
-        self.save(st).await?;
-        self.chat.edit(&p.room, &event, text, &txn).await?;
-        if let Some(link) = meeting(st, p, id).link.as_mut() {
-            link.text = text.to_owned();
-        }
-        self.save(st).await
     }
 
     /// Every open protocol's title follows its meeting's date (a move); a rename that fails is
@@ -567,8 +489,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
     }
 
-    /// The room's steps before the close (announcement, reminder, template): one that fails
-    /// is logged and reported, and holds up nothing (tried again at the next tick).
+    /// The room's step (the message that the meeting starts): when it fails it is logged and
+    /// reported, and holds up nothing (tried again at the next tick).
     fn room_step(&self, p: &Plenum, key: &str, what: &str, r: Result<()>, report: &mut TickReport) {
         if let Err(e) = r {
             let e = e.context(ROOM);
@@ -630,12 +552,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 .and_then(|ps| ps.meetings.get_mut(key))
                 .expect("due");
             if !opens {
-                // The room knew another date (or that it was cancelled): told now, not only
-                // when it is due.
-                if m.created && m.announce_again && !m.announce.done {
-                    let r = self.announce(st, p, key).await;
-                    self.room_step(p, key, "The announcement", r, report);
-                }
                 return Ok(());
             }
             if !m.created && now >= end {
@@ -645,22 +561,12 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 return Ok(());
             }
         }
-        self.prepare(st, p, key).await?;
-        let r = self.announce(st, p, key).await;
-        self.room_step(p, key, "The announcement", r, report);
-        if p.remind_minutes > 0 {
-            let remind_at = start - Duration::minutes(i64::from(p.remind_minutes));
-            if now >= remind_at && now < end {
-                let r = self.remind(st, p, key, now >= start).await;
-                self.room_step(p, key, "The reminder", r, report);
-            }
-        }
-        // the fill-in template for chat minutes, by itself right after the reminder
-        let template_at = start - Duration::minutes(i64::from(p.remind_minutes));
-        if self.minutes.from_chat && self.minutes.template && now >= template_at && now < end {
-            let r = self.post_template(st, p, key).await;
-            self.room_step(p, key, "The chat template", r, report);
-        }
+        // the page first: the start's message links it. A page that is there needs no wiki
+        // for the message (its address is kept), so an outage at the start holds up nothing.
+        let prepared = self.prepare(st, p, key).await;
+        let r = self.tell_start(st, p, key, start, end, now).await;
+        self.room_step(p, key, "The start's message", r, report);
+        prepared?;
         let requested = st.plenums[&p.key].meetings[key].close.requested;
         let close_at = end + Duration::hours(i64::from(p.close_after_hours));
         // chat minutes close the meeting once it is over and they have been quiet for an hour,
@@ -678,7 +584,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                     .waits_for_minutes(st, p, key, end, close_at, now)
                     .await?
             {
-                return self.nudge(st, p, key, end, now).await.context(ROOM);
+                // (silently: the room is not asked for them)
+                return Ok(());
             }
             self.close(st, p, key, now).await?;
         }
@@ -851,71 +758,50 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .unwrap_or_default()
     }
 
-    /// The link message when the page is open; after a move or a return: a new one (`all`) or
-    /// the old one edited (`quiet`).
-    async fn announce(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
+    /// The message that the meeting starts, once: the one message the bot sends into the room
+    /// by itself (PLENUM-PAGES.md §5). At the start, and for [`START_WINDOW`] after it (a
+    /// restart, a page or a homeserver that came late); later it is left out for good, since
+    /// "it started" long after is no news. With the page's link, so not without the page
+    /// (also left out when there is none in time); a confidential meeting's has no link.
+    ///
+    /// Sent with a transaction saved before it: a try again after a crash or a lost answer
+    /// is the same message to the homeserver, which shows it once.
+    async fn tell_start(
+        &self,
+        st: &mut State,
+        p: &Plenum,
+        key: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         let m = meeting(st, p, key);
-        if m.announce.done {
+        if m.started.done || now < start {
             return Ok(());
         }
-        let link = self.link_of(m);
-        let start = m.start.context("a meeting without a start")?;
-        let shared = publication(p, m);
-        let again = m.announce_again;
-        let text = protocol::announcement(p, start, &link, m.moved_from, shared);
-        let has_link = meeting(st, p, key).link.is_some();
-        if again && !sends(p.messages, Notice::Moved) && has_link {
-            self.edit_link(st, p, key, &text).await?;
-        } else {
-            // quiet, but the link message is an older image's (not to be edited): the link anew
-            let notice = if again && sends(p.messages, Notice::Moved) {
-                Notice::Moved
-            } else {
-                Notice::Link
-            };
-            let txn = meeting(st, p, key).announce.txn();
-            self.save(st).await?;
-            let event = self.chat.post(&p.room, &text, notice, &txn).await?;
-            meeting(st, p, key).link = Some(LinkMessage {
-                event,
-                text,
-                edits: 0,
-            });
-        }
-        let m = meeting(st, p, key);
-        m.announce.done = true;
-        m.announce_again = false;
-        m.moved_from = None;
-        self.save(st).await?;
-        Ok(())
-    }
-
-    async fn remind(&self, st: &mut State, p: &Plenum, key: &str, started: bool) -> Result<()> {
-        let m = meeting(st, p, key);
-        if m.remind.done {
-            return Ok(());
-        }
-        if !sends(p.messages, Notice::Reminder) {
-            // left out counts as done: a switch to `all` later sends nothing stale
-            m.remind.done = true;
+        // told by the reminder of a version before this one (its text was this message's)
+        if m.remind.done && m.remind.txn.is_some() {
+            m.started.done = true;
             return self.save(st).await;
         }
-        let txn = m.remind.txn();
-        let link = self.link_of(m);
-        let start = m.start.context("a meeting without a start")?;
-        let shared = publication(p, m);
+        if now >= (start + START_WINDOW).min(end) {
+            warn!(plenum = %p.key, meeting = %key, page = m.created, "The meeting's start was not announced: the bot got to it too late");
+            m.started.done = true;
+            return self.save(st).await;
+        }
+        if !m.created {
+            return Ok(()); // no page yet: again at the next tick, while it is not too late
+        }
+        let page = (publication(p, m) != Publication::Confidential).then(|| self.link_of(m));
+        let key_of_start = m.start.context("a meeting without a start")?;
+        let after = now - start >= Duration::minutes(1);
+        let notice = protocol::StartNotice::new(p, key_of_start, after, page);
+        let txn = m.started.txn();
         self.save(st).await?;
-        self.chat
-            .send(
-                &p.room,
-                &protocol::reminder(p, start, &link, started, shared),
-                Notice::Reminder,
-                &txn,
-            )
-            .await?;
-        meeting(st, p, key).remind.done = true;
-        self.save(st).await?;
-        Ok(())
+        self.chat.announce_start(&p.room, &notice, &txn).await?;
+        info!(plenum = %p.key, meeting = %key, "The meeting's start announced");
+        meeting(st, p, key).started.done = true;
+        self.save(st).await
     }
 
     /// The next meeting that is not closed yet, from now on (one that runs counts).
@@ -1192,19 +1078,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 end.with_timezone(&self.tz).format("%H:%M")
             );
         }
-        let start = meeting(st, p, &key).start;
-        meeting(st, p, &key).close.requested = true;
-        let shared = publication(p, meeting(st, p, &key));
-        let here = match (
-            sends(self.effective(st, p).messages, Notice::Summary),
-            shared,
-        ) {
-            (true, Publication::Full) => ", a summary here",
-            (true, Publication::Link) => ", the link here",
-            _ => "",
+        let m = meeting(st, p, &key);
+        m.close.requested = true;
+        let start = m.start;
+        let page = match publication(p, m) {
+            Publication::Confidential => String::new(),
+            _ => format!(" {}", self.link_of(m)),
         };
         format!(
-            "👍 The page of {} is closed in a moment: its result at the top, the decisions into the list{here}.",
+            "👍 The page of {} is closed in a moment: its decisions go into the plenum's list \
+             in the wiki. Nothing more is posted here.{page}",
             start.map(schedule::describe_meeting).unwrap_or_default()
         )
     }
@@ -1335,7 +1218,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let (old, old_by) = (m.publication, m.publication_by.clone());
         m.publication = Some(mode);
         m.publication_by = Some(user.to_string());
-        let posted = m.announce.done || m.remind.done;
+        let posted = m.announce.done || m.remind.done || m.started.txn.is_some();
         if let Err(e) = self.save(st).await {
             error!("{e:#}");
             let m = meeting(st, p, &id);
@@ -1358,12 +1241,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             protocol::publication_text(mode)
         );
         if posted && mode == Publication::Confidential {
-            answer.push_str(" The link to them is in the chat already (the announcement).");
-        }
-        if !sends(self.effective(st, p).messages, Notice::Summary) {
-            answer.push_str(
-                " (This plenum is quiet: only the link to each new page comes here anyway.)",
-            );
+            answer.push_str(" The link to them is in the chat already (an earlier message).");
         }
         answer
     }

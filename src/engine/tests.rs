@@ -11,6 +11,8 @@ mod members;
 mod pages;
 mod pins;
 mod publication;
+mod quiet;
+mod result_box;
 mod settings;
 
 fn plenum(key: &str, name: &str, room: &str) -> Plenum {
@@ -21,7 +23,6 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         collection: "Plena".into(),
         calendar: format!("plenum-{key}"),
         prepare_days: 3,
-        remind_minutes: 30,
         duration_minutes: 120,
         close_after_hours: 12,
         organizers: HashSet::new(),
@@ -30,9 +31,10 @@ fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         manage_room: true,
         access: Access::House,
         publication: Publication::Full,
-        messages: crate::config::Messages::All,
         room_settings: true,
         page_after_days: None,
+        // as the house has it for its plenum; off is tested where it matters
+        decision_summary: true,
     }
 }
 

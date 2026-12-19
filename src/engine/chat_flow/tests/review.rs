@@ -18,7 +18,8 @@ async fn late_chat_minutes_reach_the_decision_list_of_a_page_closed_with_a_decis
     *e.wiki.lose_append.lock().unwrap() = true;
     let now = at(2026, 11, 16, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     for minute in 1..4 {
         e.tick(at(2026, 11, 16, 12, minute)).await;
     }
@@ -29,7 +30,8 @@ async fn late_chat_minutes_reach_the_decision_list_of_a_page_closed_with_a_decis
 }
 
 /// One of two messages withdrawn after a person added a line in its part; the write that
-/// takes the part out lands, but its answer is lost: the thread still says what stayed.
+/// takes the part out lands, but its answer is lost: what stayed is still known (and said
+/// to who asks about the message).
 #[tokio::test]
 async fn a_part_withdrawn_whose_write_lost_its_answer_still_says_what_stayed() {
     for lose in [false, true] {
@@ -38,12 +40,17 @@ async fn a_part_withdrawn_whose_write_lost_its_answer_still_says_what_stayed() {
         pages_made(e).await;
         let now = at(2026, 11, 16, 10, 0);
         e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-            .await;
+            .await
+            .unwrap();
         let part2 = "Protokoll Teil 2\nAufgabe: Ben fragt den Hausmeister";
-        e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
+        e.message(&room(), msg("$m2", "Ben", part2, now), now)
+            .await
+            .unwrap();
         edit_copy(e, |t| t.push_str("\n\nCara: die Farbe ist im Keller."));
         *e.wiki.lose_answer.lock().unwrap() = lose;
-        e.redacted(&room(), "$m2", at(2026, 11, 16, 11, 0)).await;
+        e.redacted(&room(), "$m2", at(2026, 11, 16, 11, 0))
+            .await
+            .unwrap();
         for minute in 1..4 {
             e.tick(at(2026, 11, 16, 11, minute)).await;
         }
@@ -53,11 +60,9 @@ async fn a_part_withdrawn_whose_write_lost_its_answer_still_says_what_stayed() {
         assert_eq!(page.matches(minutes::WITHDRAWN_LINE).count(), 1, "{page}");
         let f = filing_of(e, NOV15);
         assert!(f.left_of.contains(&"$m2".to_owned()), "{lose}: {f:?}");
-        let replies = e.chat.replies.lock().unwrap().clone();
-        let last = (0..replies.len())
-            .filter_map(|n| e.chat.shown(&format!("$re-{n}")))
-            .find(|t| t.starts_with("↩️"))
-            .expect("the withdrawn message's reply");
+        let last = receipt(e, NOV15, 1);
+        assert!(last.starts_with("↩️"), "{lose}: {last}");
         assert!(last.contains("are kept there"), "{lose}: {last}");
+        assert!(quiet(e) && admin_notes(e).is_empty(), "{lose}");
     }
 }

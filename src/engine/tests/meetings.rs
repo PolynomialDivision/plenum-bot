@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn a_meeting_from_preparation_to_summary() {
+async fn a_meeting_from_preparation_to_its_close() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
 
@@ -16,7 +16,7 @@ async fn a_meeting_from_preparation_to_summary() {
     e.tick(at(2026, 10, 28, 18, 59)).await; // 4 days before: nothing yet
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_none());
 
-    e.tick(at(2026, 10, 29, 19, 0)).await; // 3 days before: prepared and announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // 3 days before: prepared, silently
     let doc = e
         .wiki
         .by_title("House plenum 2026-11-01")
@@ -30,18 +30,14 @@ async fn a_meeting_from_preparation_to_summary() {
     );
     assert!(e.wiki.by_title("House plenum: Template").is_some());
     assert!(e.wiki.by_title("House plenum: Decisions").is_some());
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 1);
     assert!(
-        texts[0].contains("https://wiki.test/doc/house-plenum-2026-11-01"),
-        "{}",
-        texts[0]
+        e.chat.texts().is_empty(),
+        "a new page is no news in the room"
     );
-    assert_eq!(e.chat.kinds(), [Notice::Link]);
 
     // Ticks change nothing more; a second item goes straight into the document.
     e.tick(at(2026, 10, 29, 19, 1)).await;
-    assert_eq!(e.chat.texts().len(), 1);
+    assert!(e.chat.texts().is_empty());
     let a = e
         .command(
             &room(),
@@ -64,8 +60,13 @@ async fn a_meeting_from_preparation_to_summary() {
     let titles: Vec<String> = page::topics(&doc.text).iter().map(|t| t.title()).collect();
     assert_eq!(titles, ["Müll", "Kaffee"]);
 
-    e.tick(at(2026, 11, 1, 18, 30)).await; // the reminder
-    assert!(e.chat.texts()[1].contains("starts at 19:00"));
+    e.tick(at(2026, 11, 1, 18, 30)).await; // no reminder
+    assert!(e.chat.texts().is_empty());
+    e.tick(at(2026, 11, 1, 19, 0)).await; // it starts: the one message
+    assert_eq!(
+        e.chat.texts(),
+        ["⏰ House plenum starts at 19:00. https://wiki.test/doc/house-plenum-2026-11-01"]
+    );
 
     // During the meeting: a result for Müll, Kaffee not reached, a task.
     {
@@ -82,29 +83,25 @@ async fn a_meeting_from_preparation_to_summary() {
         d.text.push_str("\n- [ ] Ben: Tonne kaufen\n");
     }
     e.tick(at(2026, 11, 1, 21, 0)).await; // just ended: not closed yet
-    assert_eq!(e.chat.texts().len(), 2);
     e.tick(at(2026, 11, 2, 9, 0)).await; // 12 h after the end: the result box goes in
-    assert_eq!(e.chat.texts().len(), 2);
     let doc = e.wiki.by_title("House plenum 2026-11-01").unwrap();
-    assert!(doc.text.contains("✅ Müll: Kompost kommt."), "{}", doc.text);
     assert!(
-        doc.text
-            .contains("- ⏭️ On the next page: Kaffee (not reached)"),
+        doc.text.contains(
+            ":::success\n**Result of the plenum**\n\n**Müll**\n\n- ✅ Kompost kommt.\n:::"
+        ),
         "{}",
         doc.text
     );
+    assert!(!doc.text.contains("Kaffee (not reached)") && !doc.text.contains("Tonne kaufen\n:::"));
     assert!(!doc.text.contains(page::RESULT_MARKER));
-    e.tick(at(2026, 11, 2, 9, 1)).await; // seen there: closed
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(texts[2].contains("- Kompost kommt."), "{}", texts[2]);
-    assert!(texts[2].contains("- Ben: Tonne kaufen"));
+    e.tick(at(2026, 11, 2, 9, 1)).await; // seen there: closed, and the room hears nothing
+    assert_eq!(e.chat.texts().len(), 1);
     let decisions = e.wiki.by_title("House plenum: Decisions").unwrap();
     assert!(decisions.text.contains("### [House plenum 2026-11-01](https://wiki.test/doc/house-plenum-2026-11-01)\n\n* Kompost kommt."), "{}", decisions.text);
 
     // Done is done.
     e.tick(at(2026, 11, 2, 10, 0)).await;
-    assert_eq!(e.chat.texts().len(), 3);
+    assert_eq!(e.chat.texts().len(), 1);
     assert_eq!(
         decisions.text,
         e.wiki.by_title("House plenum: Decisions").unwrap().text
@@ -138,13 +135,14 @@ async fn a_failed_step_is_repeated_and_the_done_ones_are_not() {
     e.tick(at(2026, 10, 29, 19, 0)).await;
     assert!(e.wiki.docs.lock().unwrap().is_empty());
     *e.wiki.fail.lock().unwrap() = false;
-    *e.chat.fail.lock().unwrap() = true; // created, but the announcement fails
     e.tick(at(2026, 10, 29, 19, 1)).await;
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
+    *e.chat.fail.lock().unwrap() = true; // the start's message fails
+    e.tick(at(2026, 11, 1, 19, 0)).await;
     assert!(e.chat.texts().is_empty());
     *e.chat.fail.lock().unwrap() = false;
-    e.tick(at(2026, 10, 29, 19, 2)).await;
-    e.tick(at(2026, 10, 29, 19, 3)).await;
+    e.tick(at(2026, 11, 1, 19, 1)).await;
+    e.tick(at(2026, 11, 1, 19, 2)).await;
     assert_eq!(e.chat.texts().len(), 1);
     let protocols = e
         .wiki
@@ -227,7 +225,16 @@ async fn the_bot_closes_early_on_request_and_skips_what_it_missed() {
     assert!(a.contains("is closed in a moment"), "{a}");
     e.tick(at(2026, 11, 1, 20, 1)).await;
     e.tick(at(2026, 11, 1, 20, 2)).await;
-    assert!(e.chat.texts().last().unwrap().contains("are closed:"));
+    assert!(
+        e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"]
+            .close
+            .done
+    );
+    assert!(
+        e.chat.texts().is_empty(),
+        "the answer said it: {:?}",
+        e.chat.texts()
+    );
 
     // The December meeting passes while the bot is down: skipped, not prepared late.
     e.tick(at(2026, 12, 7, 12, 0)).await;
@@ -267,13 +274,15 @@ async fn the_calendar_cancels_adds_and_brings_back_dates() {
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_none());
     e.tick(at(2026, 11, 1, 20, 0)).await;
     assert!(e.wiki.by_title("House plenum 2026-11-04").is_some());
-    assert_eq!(e.chat.texts().len(), 1, "announced once");
+    e.tick(at(2026, 11, 4, 20, 0)).await;
+    let texts = e.chat.texts();
+    assert_eq!(texts.len(), 1, "the extra date starts: {texts:?}");
+    assert!(texts[0].contains("starts at 20:00"), "{texts:?}");
 
-    // announced, then cancelled: said once, the protocol stays
-    e.tick(at(2026, 12, 3, 19, 0)).await; // 6.12. announced (and the 4.11. closing)
+    // its page made, then cancelled: not said in the room, the protocol stays
+    e.tick(at(2026, 12, 3, 19, 0)).await; // 6.12.'s page (and the 4.11. closing)
     e.tick(at(2026, 12, 3, 19, 1)).await;
     let before = e.chat.texts().len();
-    assert!(e.chat.texts().iter().any(|t| t.contains("6 December 2026")));
     calendar(
         e,
         "house",
@@ -283,20 +292,14 @@ async fn the_calendar_cancels_adds_and_brings_back_dates() {
     .await;
     e.tick(at(2026, 12, 4, 9, 0)).await;
     e.tick(at(2026, 12, 4, 9, 1)).await;
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), before + 1, "{texts:?}");
-    let last = texts.last().unwrap();
-    assert!(
-        last.contains("cancelled") && last.contains("6 December 2026"),
-        "{last}"
-    );
+    assert_eq!(e.chat.texts().len(), before, "{:?}", e.chat.texts());
     // the page stays, its title says it
     assert!(e
         .wiki
         .by_title("House plenum 2026-12-06 (cancelled)")
         .is_some());
-    e.tick(at(2026, 12, 6, 18, 30)).await; // no reminder for it
-    assert_eq!(e.chat.texts().len(), before + 1);
+    e.tick(at(2026, 12, 6, 19, 0)).await; // and it does not start
+    assert_eq!(e.chat.texts().len(), before);
 
     // the old commands point to the calendar
     let a = e
@@ -309,7 +312,7 @@ async fn the_calendar_cancels_adds_and_brings_back_dates() {
 async fn a_cancelled_meeting_that_comes_back_goes_on() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // 1.11. announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // 1.11.'s page
     let gone = e.state.lock().await.plenums["house"].occurrences.clone();
     calendar(
         e,
@@ -319,21 +322,20 @@ async fn a_cancelled_meeting_that_comes_back_goes_on() {
     )
     .await;
     e.tick(at(2026, 10, 30, 9, 0)).await;
-    assert!(e.chat.texts().last().unwrap().contains("cancelled"));
+    assert!(e
+        .wiki
+        .by_title("House plenum 2026-11-01 (cancelled)")
+        .is_some());
     // undone in the calendar: the meeting goes on with its protocol
     e.apply_calendar("house", gone, at(2026, 10, 30, 10, 0))
         .await;
-    // the room was told it is cancelled: it hears at once that it is on again
     e.tick(at(2026, 10, 30, 10, 0)).await;
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(
-        texts[2].starts_with("📝 **House plenum** on Sunday, 1 November"),
-        "{}",
-        texts[2]
-    );
-    e.tick(at(2026, 11, 1, 18, 30)).await;
-    assert!(e.chat.texts().last().unwrap().contains("starts at 19:00"));
+    assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
+    // neither was said in the room; its start is
+    assert!(e.chat.texts().is_empty(), "{:?}", e.chat.texts());
+    e.tick(at(2026, 11, 1, 19, 0)).await;
+    assert_eq!(e.chat.texts().len(), 1);
+    assert!(e.chat.texts()[0].contains("starts at 19:00"));
 }
 
 #[tokio::test]
@@ -349,7 +351,6 @@ async fn the_calendar_unread_changes_nothing() {
         ps.occurrences.clear();
     }
     e.tick(at(2026, 10, 30, 9, 0)).await;
-    assert_eq!(e.chat.texts().len(), 1);
     assert!(!e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"].cancelled);
 }
 
@@ -395,9 +396,12 @@ async fn a_chat_item_changes_nothing_else_and_decides_nothing() {
     assert!(a.contains("is closed in a moment"), "{a}");
     e.tick(at(2026, 11, 1, 21, 6)).await;
     e.tick(at(2026, 11, 1, 21, 7)).await;
-    let summary = e.chat.texts().last().unwrap().clone();
-    assert!(summary.contains("No decisions"), "{summary}");
-    assert!(!summary.contains("Kasse"), "{summary}");
+    let st = e.state.lock().await;
+    let ps = &st.plenums["house"];
+    assert!(ps.meetings["house-series#2026-11-01"].close.done);
+    assert!(ps.decisions.is_empty(), "{:?}", ps.decisions);
+    let list = e.wiki.by_title("House plenum: Decisions").unwrap().text;
+    assert!(!list.contains("Kasse"), "{list}");
 }
 
 #[tokio::test]
@@ -552,70 +556,63 @@ async fn a_failed_save_stops_the_step() {
         "nothing is sent that is not on disk"
     );
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_none());
+    // the page is there, and the disk fails when the meeting starts: no message whose
+    // transaction is not on disk (after a restart it would go out a second time)
+    let mut t = setup(vec![plenum("house", "House plenum", "!house:x")]);
+    t.engine.tick(at(2026, 10, 29, 19, 0)).await;
+    let blocked = t._dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join("x")).unwrap();
+    let good = std::mem::replace(&mut t.engine.state_path, blocked);
+    let report = t.engine.tick(at(2026, 11, 1, 19, 0)).await;
+    assert!(t.engine.chat.texts().is_empty());
+    assert!(!report.failed.is_empty(), "{report:?}");
+    // the disk is back within the first minutes: told once
+    t.engine.state_path = good;
+    t.engine.tick(at(2026, 11, 1, 19, 1)).await;
+    t.engine.tick(at(2026, 11, 1, 19, 2)).await;
+    assert_eq!(t.engine.chat.texts().len(), 1);
 }
 
 #[tokio::test]
-async fn a_move_is_not_lost_when_the_wiki_or_the_room_fails_meanwhile() {
+async fn a_move_is_not_lost_when_the_wiki_fails_meanwhile() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // its page
     let move_to = |l: &mut Vec<Occurrence>| {
         for o in l.iter_mut().filter(|o| o.id == "house-series#2026-11-01") {
             *o = occ(&o.id, "2026-11-08 18:00");
         }
     };
     calendar(e, "house", move_to, at(2026, 10, 30, 9, 0)).await;
-    // Outline and the room are down at the tick that sees the move
+    // Outline is down at the tick that sees the move
     *e.wiki.fail.lock().unwrap() = true;
-    *e.chat.fail.lock().unwrap() = true;
     e.tick(at(2026, 10, 30, 9, 0)).await;
-    assert_eq!(e.chat.texts().len(), 1);
-    // back: renamed and told, from the date the room knew
+    assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
+    // back: renamed (the room hears of neither; the start is told at the new time)
     *e.wiki.fail.lock().unwrap() = false;
-    *e.chat.fail.lock().unwrap() = false;
     e.tick(at(2026, 10, 30, 9, 1)).await;
     assert!(e.wiki.by_title("House plenum 2026-11-08").is_some());
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(
-        texts[1].contains("moved from Sunday, 1 November 2026"),
-        "{}",
-        texts[1]
+    assert!(e.chat.texts().is_empty(), "{:?}", e.chat.texts());
+    e.tick(at(2026, 11, 8, 18, 0)).await;
+    assert_eq!(
+        e.chat.texts(),
+        ["⏰ House plenum starts at 18:00. https://wiki.test/doc/house-plenum-2026-11-01"]
     );
-}
-
-#[tokio::test]
-async fn a_cancellation_is_told_once_the_room_answers_again() {
-    let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
-    let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // announced
-    calendar(
-        e,
-        "house",
-        |l| l.retain(|o| o.id != "house-series#2026-11-01"),
-        at(2026, 10, 30, 9, 0),
-    )
-    .await;
-    *e.chat.fail.lock().unwrap() = true;
-    e.tick(at(2026, 10, 30, 9, 0)).await;
-    *e.chat.fail.lock().unwrap() = false;
-    e.tick(at(2026, 10, 30, 9, 1)).await;
-    e.tick(at(2026, 10, 30, 9, 2)).await;
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(texts[1].contains("cancelled"), "{}", texts[1]);
 }
 
 #[tokio::test]
 async fn a_calendar_made_anew_cancels_nothing_until_it_has_events() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // its page
     e.calendar_remade("house").await;
     e.apply_calendar("house", vec![], at(2026, 10, 30, 9, 0))
         .await;
     e.tick(at(2026, 10, 30, 9, 0)).await;
-    assert_eq!(e.chat.texts().len(), 1, "nothing cancelled");
+    assert!(
+        !e.state.lock().await.plenums["house"].meetings["house-series#2026-11-01"].cancelled,
+        "nothing cancelled"
+    );
     assert_eq!(e.state.lock().await.plenums["house"].occurrences.len(), 9);
     // once it has events again, they count (and the guard is gone)
     e.apply_calendar(
@@ -629,11 +626,13 @@ async fn a_calendar_made_anew_cancels_nothing_until_it_has_events() {
     assert_eq!(st.plenums["house"].occurrences.len(), 1);
 }
 
+/// A meeting that comes back into the calendar after its start is not told as starting: the
+/// start it had is past.
 #[tokio::test]
-async fn a_meeting_back_after_its_start_is_not_announced_again() {
+async fn a_meeting_back_after_its_start_is_not_announced() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // announced
+    e.tick(at(2026, 10, 29, 19, 0)).await; // its page
     let all = e.state.lock().await.plenums["house"].occurrences.clone();
     calendar(
         e,
@@ -642,15 +641,13 @@ async fn a_meeting_back_after_its_start_is_not_announced_again() {
         at(2026, 10, 30, 9, 0),
     )
     .await;
-    e.tick(at(2026, 10, 30, 9, 0)).await; // cancelled, said
+    e.tick(at(2026, 10, 30, 9, 0)).await; // cancelled
+    e.tick(at(2026, 11, 1, 19, 0)).await; // its time: nothing
     e.apply_calendar("house", all, at(2026, 11, 1, 19, 30))
         .await;
     e.tick(at(2026, 11, 1, 19, 30)).await;
-    let texts = e.chat.texts();
-    assert!(
-        !texts.iter().skip(2).any(|t| t.starts_with("📋")),
-        "no announcement after the start: {texts:?}"
-    );
+    e.tick(at(2026, 11, 1, 19, 31)).await;
+    assert!(e.chat.texts().is_empty(), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -680,23 +677,20 @@ async fn organizers_close_early_and_others_may_not() {
 }
 
 #[tokio::test]
-async fn a_reminder_after_the_start_says_so() {
+async fn a_start_told_a_few_minutes_late_says_so() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 11, 1, 19, 30)).await; // the bot comes back during the meeting
+    e.tick(at(2026, 11, 1, 19, 5)).await; // the bot comes back as the meeting begins
     let texts = e.chat.texts();
-    assert!(
-        texts.last().unwrap().contains("started at 19:00"),
-        "{texts:?}"
-    );
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("started at 19:00"), "{texts:?}");
 }
 
 #[tokio::test]
 async fn a_meeting_moved_in_the_calendar_keeps_its_protocol() {
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
-    e.tick(at(2026, 10, 29, 19, 0)).await; // 1.11. prepared and announced
-    assert_eq!(e.chat.texts().len(), 1);
+    e.tick(at(2026, 10, 29, 19, 0)).await; // 1.11. prepared
     let doc = e.wiki.by_title("House plenum 2026-11-01").unwrap();
     // the same occurrence a week later at 18:00 (RECURRENCE-ID: the ID stays)
     let move_to = |l: &mut Vec<Occurrence>| {
@@ -709,20 +703,12 @@ async fn a_meeting_moved_in_the_calendar_keeps_its_protocol() {
     assert!(e.wiki.by_title("House plenum 2026-11-01").is_none());
     let moved = e.wiki.by_title("House plenum 2026-11-08").expect("renamed");
     assert_eq!(moved.id, doc.id, "the same protocol");
-    // the room knew the old date: told at once (not only prepare_days before), saying
-    // from when; nothing at the old time, nothing again when it is due
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(
-        texts[1].contains("8 November 2026 at 18:00")
-            && texts[1].contains("moved from Sunday, 1 November 2026"),
-        "{}",
-        texts[1]
-    );
-    e.tick(at(2026, 11, 1, 18, 30)).await;
+    // the move is in the calendar and in the page's title, not in the room; nothing at
+    // the old time
+    e.tick(at(2026, 11, 1, 19, 0)).await;
     e.tick(at(2026, 11, 5, 18, 0)).await;
-    assert_eq!(e.chat.texts().len(), 2);
-    // moved once more: from the date the room was told last
+    assert!(e.chat.texts().is_empty(), "{:?}", e.chat.texts());
+    // moved once more
     calendar(
         e,
         "house",
@@ -735,16 +721,12 @@ async fn a_meeting_moved_in_the_calendar_keeps_its_protocol() {
     )
     .await;
     e.tick(at(2026, 11, 5, 18, 1)).await;
-    let texts = e.chat.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(
-        texts[2].contains("at 18:30")
-            && texts[2].contains("moved from Sunday, 8 November 2026 at 18:00"),
-        "{}",
-        texts[2]
-    );
     e.tick(at(2026, 11, 8, 18, 0)).await;
-    assert!(e.chat.texts()[3].contains("starts at 18:30"));
+    assert!(e.chat.texts().is_empty(), "not at the time it had before");
+    e.tick(at(2026, 11, 8, 18, 30)).await;
+    let texts = e.chat.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("starts at 18:30"), "{texts:?}");
     let a = e
         .command(&room(), &anna(), cmd("!plenum"), at(2026, 11, 8, 17, 31))
         .await;

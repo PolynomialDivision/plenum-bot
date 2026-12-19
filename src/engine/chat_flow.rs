@@ -23,9 +23,6 @@ fn messages_read(f: &Filing) -> Read {
         .fold(Read::default(), |all, r| all.union(&r))
 }
 
-/// The reaction to a message that was filed.
-pub const FILED: &str = "📥";
-
 /// Messages taken per plenum and day at most (a bridge or a loop cannot flood the wiki).
 const TAKES_A_DAY: usize = 10;
 
@@ -41,9 +38,6 @@ enum Migration {
     Moved(String),
     Conflict(String),
 }
-
-/// How the automatic template message starts once it is shortened.
-const TEMPLATE_SHORT: &str = "📋 Template for";
 
 const OFF: &str = "Minutes from the chat are not switched on for this bot (`[minutes] from_chat`): write them on the meeting's page in the wiki.";
 
@@ -128,15 +122,44 @@ fn when_day(when: When, today: NaiveDate) -> Option<NaiveDate> {
 
 use chrono::Datelike;
 
+/// Why minutes were not taken.
+#[derive(Debug)]
+pub(super) enum NotTaken {
+    /// They are none of a meeting, there twice, or too many: what to say about it.
+    Refused(String),
+    /// The state could not be saved: nothing is taken, and it is to be tried again.
+    NotSaved,
+}
+
+impl From<String> for NotTaken {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl NotTaken {
+    /// The answer to a command that asked for it.
+    fn answer(self) -> String {
+        match self {
+            Self::Refused(why) => why,
+            Self::NotSaved => "⚠️ That could not be saved just now. Please try again.".to_owned(),
+        }
+    }
+}
+
 impl<W: Wiki, C: Chat> Engine<W, C> {
     /// A message in a plenum's room that is no command (main.rs): taken when it is minutes
     /// (CHAT-MINUTES.md §3). Not for the bot's own messages, `[members] keep` or a replay (main.rs).
-    pub async fn message(&self, room: &RoomId, m: ChatMessage, now: DateTime<Utc>) {
+    ///
+    /// Nothing is said in the room about it: minutes that are not taken are logged and the
+    /// admins hear of them in their own chats. An error is the state that could not be saved:
+    /// the message is to be delivered again.
+    pub async fn message(&self, room: &RoomId, m: ChatMessage, now: DateTime<Utc>) -> Result<()> {
         if !self.minutes.from_chat || !minutes::is_minutes(&m.body) {
-            return;
+            return Ok(());
         }
         if self.keep.contains(&m.sender) || self.me.as_ref() == Some(&m.sender) {
-            return;
+            return Ok(());
         }
         let mut st = self.state.lock().await;
         let here = self.plenums_in(room);
@@ -146,39 +169,51 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             .collect();
         let base = match named.as_slice() {
             [one] => (**one).clone(),
-            _ if here.is_empty() => return,
+            _ if here.is_empty() => return Ok(()),
             _ => {
-                // several plenums and the first line names none: asked once
-                let text = format!(
-                    "📥 Minutes for which plenum? Answer the message with `!minutes <key>`. {}",
+                // several plenums and the first line names none
+                let why = format!(
+                    "The room has several plenums and the first line names none: answer the \
+                     message with `!minutes <key>`. {}",
                     self.keys_hint(room)
                 );
-                let txn = format!("plenum-which-{}", m.event);
-                if let Err(e) = self
-                    .chat
-                    .reply(room, &m.thread, &m.event, &text, &txn)
-                    .await
-                {
-                    warn!("Asking which plenum minutes are for: {e:#}");
-                }
-                return;
+                self.not_taken(room, None, &m, &why).await;
+                return Ok(());
             }
         };
         let p = self.effective(&st, &base);
         if self.find_taken(&st, &p, &m.event).is_some() {
-            return; // delivered twice
+            return Ok(()); // delivered twice
         }
-        let event = m.event.clone();
-        let thread = m.thread.clone();
-        match self.take(&mut st, &p, m, None, None, now).await {
-            Ok(_) => {}
-            Err(why) => {
-                info!(plenum = %p.key, %event, "Minutes not taken");
-                let txn = format!("plenum-refused-{event}");
-                if let Err(e) = self.chat.reply(room, &thread, &event, &why, &txn).await {
-                    warn!("Saying why minutes are not taken: {e:#}");
-                }
+        match self.take(&mut st, &p, m.clone(), None, None, now).await {
+            Ok(_) => Ok(()),
+            Err(NotTaken::NotSaved) => {
+                anyhow::bail!(
+                    "the state was not saved: minutes {} are not taken yet",
+                    m.event
+                )
             }
+            Err(NotTaken::Refused(why)) => {
+                self.not_taken(room, Some(&p), &m, &why).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Minutes in a room that were not taken by themselves: logged, and the admins hear of it
+    /// once (the room does not: the bot says nothing there that nobody asked for). Whoever
+    /// wrote them can still file them with `!minutes` as an answer to the message.
+    async fn not_taken(&self, room: &RoomId, p: Option<&Plenum>, m: &ChatMessage, why: &str) {
+        let name = p.map_or("a plenum's room", |p| p.name.as_str());
+        warn!(%room, event = %m.event, "A message that looks like minutes was not taken: {why}");
+        let link = minutes::matrix_link(room.as_str(), &m.event, m.sender.as_str());
+        let text = format!(
+            "📥 **{name}**: a message that looks like minutes was not filed ({link}).\n\n{why}\n\n\
+             Nothing was said in the room. Answering the message there with `!minutes` files it."
+        );
+        let key = format!("plenum-refused-{}", m.event);
+        if let Err(e) = self.chat.tell_admins(&text, &key).await {
+            warn!("Telling the admins about minutes that were not taken: {e:#}");
         }
     }
 
@@ -195,13 +230,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         sent_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) {
-        (self.edited_in_thread(room, target, None, sender, sender_name, body, sent_at, now)).await
+        (self.edited_in_thread(room, target, None, sender, sender_name, body, sent_at, now))
+            .await
+            .expect("saved")
     }
 
     /// An edit of message `target` (main.rs; its new text, not the fallback). A taken
     /// message follows it when it is its sender's and newer than the version kept; one not
-    /// taken that becomes minutes is taken, under the original's ID, and answered in the
-    /// original's thread (`thread`; None: the message's own).
+    /// taken that becomes minutes is taken, under the original's ID (`thread`: the
+    /// original's; None: the message's own). An error as for [`Self::message`].
     #[allow(clippy::too_many_arguments)]
     pub async fn edited_in_thread(
         &self,
@@ -213,9 +250,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         body: &str,
         sent_at: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) {
+    ) -> Result<()> {
         if !self.minutes.from_chat {
-            return;
+            return Ok(());
         }
         let keys: Vec<&str> = self
             .plenums_in(room)
@@ -233,15 +270,18 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             let t = &mut f.messages[i];
             if t.sender != sender.as_str() {
                 info!(plenum = %p.key, event = %target, "An edit by another account: left alone");
-                return;
+                return Ok(());
             }
             if sent_at <= t.text_at {
-                return; // an older version than the one kept
+                return Ok(()); // an older version than the one kept
             }
+            // (kept in memory either way: the edit delivered again is then no news, and the
+            // next save writes it)
+            let before = (t.text_at, t.text.clone());
             t.text_at = sent_at;
             if t.text == text {
                 self.save_or_log(&st).await;
-                return;
+                return Ok(());
             }
             t.text = text;
             f.pending = true;
@@ -250,14 +290,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 f.adopted_due = true;
             }
             if let Err(e) = self.save(&st).await {
-                error!("{e:#}");
-                return;
+                // not saved, not followed: the edit comes again
+                let t = &mut filing(&mut st, &p, &key).messages[i];
+                (t.text_at, t.text) = before;
+                return Err(e.context("an edit of chat minutes"));
             }
             info!(plenum = %p.key, filing = %key, "Chat minutes edited");
             if let Err(e) = self.file(&mut st, &p, &key, now).await {
                 warn!(plenum = %p.key, filing = %key, "Filing chat minutes (again at the next tick): {e:#}");
             }
-            return;
+            return Ok(());
         }
         drop(st);
         let m = ChatMessage {
@@ -268,7 +310,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             body: text,
             sent_at,
         };
-        self.message(room, m, now).await;
+        self.message(room, m, now).await
     }
 
     /// Whether message `target` in `room` is taken as minutes (its sender kept with it).
@@ -280,8 +322,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         })
     }
 
-    /// A message deleted in the room: withdrawn when it was minutes.
-    pub async fn redacted(&self, room: &RoomId, target: &str, now: DateTime<Utc>) {
+    /// A message deleted in the room: withdrawn when it was minutes. An error as for
+    /// [`Self::message`].
+    pub async fn redacted(&self, room: &RoomId, target: &str, now: DateTime<Utc>) -> Result<()> {
         let mut st = self.state.lock().await;
         for base in self.plenums_in(room) {
             let p = self.effective(&st, base);
@@ -290,21 +333,22 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             };
             let f = filing(&mut st, &p, &key);
             if f.messages[i].withdrawn.is_some() {
-                return;
+                return Ok(());
             }
             f.messages[i].withdrawn = Some(Withdrawn::Deleted);
             f.pending = true;
             f.changed_at = Some(now);
             if let Err(e) = self.save(&st).await {
-                error!("{e:#}");
-                return;
+                filing(&mut st, &p, &key).messages[i].withdrawn = None;
+                return Err(e.context("a deletion of chat minutes"));
             }
             info!(plenum = %p.key, filing = %key, "Chat minutes deleted in the room: withdrawn");
             if let Err(e) = self.file(&mut st, &p, &key, now).await {
                 warn!(plenum = %p.key, filing = %key, "Filing chat minutes (again at the next tick): {e:#}");
             }
-            return;
+            return Ok(());
         }
+        Ok(())
     }
 
     /// `(filing, index)` of the message `event` among the plenum's filings.
@@ -391,19 +435,19 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         by: Option<&Sender>,
         when: Option<When>,
         now: DateTime<Utc>,
-    ) -> Result<String, String> {
+    ) -> Result<String, NotTaken> {
         let (key, day) = self.place(st, p, &m.body, m.sent_at, when, now)?;
         if let Some(why) = self.over_the_limit(st, p, now) {
-            return Err(why);
+            return Err(why.into());
         }
         let pm = st.minutes.plenums.entry(p.key.clone()).or_default();
         let print = former::fingerprint(&m.body);
         if let Some(f) = pm.filings.get(&key) {
             if f.active().any(|t| former::fingerprint(&t.text) == print) {
-                return Err(
+                return Err(NotTaken::Refused(
                     "📥 This text is filed already (an earlier message has it): nothing new."
                         .to_owned(),
-                );
+                ));
             }
         }
         let f = pm
@@ -428,7 +472,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         f.pending = true;
         f.changed_at = Some(now);
         // minutes that are the page's own text (or a document of their own from before) do
-        // not take this message: its thread hears it
+        // not take this message: the admins hear of it
         if (f.adopted || f.away || f.has_own_copy()) && !f.adopted_told.done {
             f.adopted_due = true;
         }
@@ -441,7 +485,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             if let Some(f) = pm.filings.get_mut(&key) {
                 f.messages.retain(|t| t.event != m.event);
             }
-            return Err("⚠️ That could not be saved just now. Please try again.".to_owned());
+            return Err(NotTaken::NotSaved);
         }
         info!(plenum = %p.key, filing = %key, event = %m.event, "Minutes from the chat taken");
         if let Err(e) = self.file(st, p, &key, now).await {
@@ -506,59 +550,12 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 first.get_or_insert(e);
             }
         }
-        self.sync_pin(st, p).await;
         first.map_or(Ok(()), Err)
     }
 
-    /// The plenum's latest minutes in the room, from either door: the newest filing's latest
-    /// message, or the bot's minutes message of a later meeting.
-    fn latest_minutes(&self, st: &State, p: &Plenum) -> Option<String> {
-        let pm = st.minutes.plenums.get(&p.key)?;
-        let chat = (pm.filings.values())
-            .filter(|f| f.has_active())
-            .max_by_key(|f| f.day)
-            .and_then(|f| {
-                let t = f.active().max_by_key(|t| t.posted_at)?;
-                Some((f.day, t.event.clone()))
-            });
-        let wiki = pm.wiki_message.as_ref().map(|w| (w.day, w.event.clone()));
-        match (chat, wiki) {
-            (Some(c), Some(w)) => Some(if w.0 > c.0 { w.1 } else { c.1 }),
-            (c, w) => c.or(w).map(|(_, e)| e),
-        }
-    }
-
-    /// The latest minutes pinned in the room (CHAT-MINUTES.md §6), the bot's previous pin taken out; never
-    /// anyone else's. Only when that changes; a room that does not let the bot is logged once.
-    pub(super) async fn sync_pin(&self, st: &mut State, p: &Plenum) {
-        if !self.minutes.from_chat || !self.minutes.pin {
-            return;
-        }
-        let wanted = self.latest_minutes(st, p);
-        let pm = st.minutes.plenums.entry(p.key.clone()).or_default();
-        if wanted == pm.pinned || (wanted.is_some() && wanted == pm.pin_refused) {
-            return;
-        }
-        let unpin: Vec<String> = pm.pinned.iter().cloned().collect();
-        match self.chat.set_pins(&p.room, wanted.as_deref(), &unpin).await {
-            Ok(true) => {
-                info!(plenum = %p.key, "The latest minutes are pinned in the room");
-                pm.pinned = wanted;
-                pm.pin_refused = None;
-            }
-            Ok(false) => {
-                warn!(plenum = %p.key, "The room does not let the bot pin (it needs the power level for m.room.pinned_events): the minutes stay unpinned");
-                pm.pin_refused = wanted;
-            }
-            Err(e) => {
-                warn!(plenum = %p.key, "Pinning the latest minutes (again at the next tick): {e:#}");
-                return;
-            }
-        }
-        self.save_or_log(st).await;
-    }
-
-    /// The filing's copy written, its messages answered, what they say read and applied.
+    /// The filing's copy written, what its messages say read and applied. Nothing of it is
+    /// said in the room; what did not go as the writer may expect is reported
+    /// ([`Self::report_filing`]).
     async fn file(&self, st: &mut State, p: &Plenum, key: &str, now: DateTime<Utc>) -> Result<()> {
         // read first: a close while the wiki or the room fails has what they say
         // (a section changed in the wiki is read instead: `sync_section`; one that is the
@@ -567,22 +564,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         if !f.adopted && !(f.ahead && f.created) {
             f.read = messages_read(f);
         }
-        // 📥 at once: a wiki that is down holds up no sign of life (tried again below)
-        if let Err(e) = self.react(st, p, key).await {
-            warn!(plenum = %p.key, filing = %key, "Reacting to chat minutes (again at the next tick): {e:#}");
-        }
         self.sync_section(st, p, key, now).await?;
-        self.answer_messages(st, p, key).await?;
+        self.report_filing(st, p, key).await?;
         // a meeting closed already, or none: applied now (else its close does it)
         let open = (st.plenums.get(&p.key))
             .and_then(|ps| ps.meetings.get(key))
             .is_some_and(|m| !m.close.done && !m.cancelled && !m.skipped);
         if !open {
             self.apply(st, p, key, now).await?;
-            self.refresh_box(st, p, key).await?;
-        }
-        if filing(st, p, key).has_active() {
-            self.shorten_template(st, p, key, true).await?;
+            self.box_follows(st, p, key, now).await?;
         }
         filing(st, p, key).pending = false;
         self.save(st).await
@@ -622,101 +612,25 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         ))
     }
 
-    /// The template by itself after the reminder, once per meeting (`messages all` only; left
-    /// out counts as done).
-    pub(super) async fn post_template(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
-        let m = meeting(st, p, key);
-        if m.template.done {
-            return Ok(());
-        }
-        if !sends(p.messages, Notice::Template) {
-            m.template.done = true;
-            return self.save(st).await;
-        }
-        let txn = m.template.txn();
-        self.save(st).await?;
-        let text = self.template_for(st, p, key).await?;
-        let event = self
-            .chat
-            .post(&p.room, &text, Notice::Template, &txn)
-            .await?;
-        let m = meeting(st, p, key);
-        m.template_message = Some(LinkMessage {
-            event,
-            text,
-            edits: 0,
-        });
-        m.template.done = true;
-        info!(plenum = %p.key, meeting = %key, "Chat template posted");
-        self.save(st).await
-    }
-
-    /// The meeting's automatic template message edited down to one line, once: when its
-    /// minutes are filed, or when it closes without any (never deleted: a deletion leaves a
-    /// placeholder, and an edit pings nobody).
-    pub(super) async fn shorten_template(
-        &self,
-        st: &mut State,
-        p: &Plenum,
-        key: &str,
-        filed: bool,
-    ) -> Result<()> {
-        let Some(m) = st
-            .plenums
-            .get_mut(&p.key)
-            .and_then(|ps| ps.meetings.get_mut(key))
-        else {
-            return Ok(());
-        };
-        let when = m.start.map(schedule::describe_meeting).unwrap_or_default();
-        let Some(sent) = m.template_message.as_mut() else {
-            return Ok(());
-        };
-        let text = if filed {
-            format!(
-                "{TEMPLATE_SHORT} {} on {when}. The minutes are filed.",
-                p.name
-            )
-        } else {
-            format!(
-                "{TEMPLATE_SHORT} {} on {when}. The meeting is closed. `!minutes template` \
-                 gives it again.",
-                p.name
-            )
-        };
-        // once: shortened already (either way), it stays as it is
-        if sent.edits > 0 && sent.text.starts_with(TEMPLATE_SHORT) {
-            return Ok(());
-        }
-        // the same transaction for a try that failed: the homeserver drops a second one
-        sent.edits = 1;
-        let (event, txn) = (sent.event.clone(), format!("plenum-edit-{}-1", sent.event));
-        self.save(st).await?;
-        self.chat.edit(&p.room, &event, &text, &txn).await?;
-        if let Some(sent) = meeting(st, p, key).template_message.as_mut() {
-            sent.text = text;
-        }
-        self.save(st).await
-    }
-
     /// `!minutes template`: one line, then the template by itself (a message nothing is
     /// before or after, so a phone copies exactly it). For the meeting that is on, else the
-    /// next. Answers, not edited later.
+    /// next. The only way a template comes into a room: as the answer to who asked for it.
     pub(super) async fn template_command(
         &self,
         st: &mut State,
         p: &Plenum,
         now: DateTime<Utc>,
-    ) -> String {
+    ) -> Vec<Answer> {
+        let say = |text: String| vec![Answer::Markdown(text)];
         if !self.minutes.from_chat {
-            return OFF.to_owned();
+            return say(OFF.to_owned());
         }
         let key = match self.current_meeting(st, p, now) {
             Some(k) => Some(k),
             None => self.next_meeting(st, p, now).map(|(k, _)| k),
         };
         let Some(key) = key else {
-            return format!("{} has no meeting in the calendar.", p.name);
+            return say(format!("{} has no meeting in the calendar.", p.name));
         };
         if !st.plenums[&p.key].meetings.contains_key(&key) {
             // a date of the calendar not prepared yet: its start from the calendar
@@ -737,8 +651,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             Ok(t) => t,
             Err(e) => {
                 warn!(plenum = %p.key, "The chat template: {e:#}");
-                return "⚠️ The wiki does not answer just now. Please try again in a moment."
-                    .to_owned();
+                return say(
+                    "⚠️ The wiki does not answer just now. Please try again in a moment."
+                        .to_owned(),
+                );
             }
         };
         let when = (st.plenums[&p.key].meetings[&key].start)
@@ -750,22 +666,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             p.name,
             protocol::MARKERS_HELP
         );
-        let id = uuid::Uuid::new_v4();
-        let sent = async {
-            (self.chat)
-                .send(&p.room, &line, Notice::Template, &format!("plenum-tl-{id}"))
-                .await?;
-            (self.chat)
-                .post(&p.room, &text, Notice::Template, &format!("plenum-tt-{id}"))
-                .await
-        };
-        match sent.await {
-            Ok(_) => String::new(),
-            Err(e) => {
-                warn!(plenum = %p.key, "Posting the chat template: {e:#}");
-                "⚠️ The template could not be posted just now. Please try again.".to_owned()
-            }
-        }
+        vec![Answer::Markdown(line), Answer::Verbatim(text)]
     }
 
     /// The meeting's chat minutes, once copied (or adopted): a filing with a message left.
@@ -929,38 +830,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         Ok(true)
     }
 
-    /// Once, `nudge_days` after the end of a meeting that waits for its minutes: the room
-    /// hears that none came (`messages all` only; left out counts as done).
-    pub(super) async fn nudge(
-        &self,
-        st: &mut State,
-        p: &Plenum,
-        key: &str,
-        end: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let days = self.minutes.nudge_days;
-        let m = meeting(st, p, key);
-        if days == 0 || m.close.nudge.done || now < end + Duration::days(i64::from(days)) {
-            return Ok(());
-        }
-        if !sends(p.messages, Notice::MinutesMissing) {
-            m.close.nudge.done = true;
-            return self.save(st).await;
-        }
-        let txn = m.close.nudge.txn();
-        let start = m.start.context("a meeting without a start")?;
-        let link = (publication(p, m) != Publication::Confidential).then(|| self.link_of(m));
-        self.save(st).await?;
-        let text = minutes::nudge(&p.name, start, link.as_deref());
-        self.chat
-            .send(&p.room, &text, Notice::MinutesMissing, &txn)
-            .await?;
-        meeting(st, p, key).close.nudge.done = true;
-        info!(plenum = %p.key, meeting = %key, "No minutes yet: the room was reminded");
-        self.save(st).await
-    }
-
     /// The plenum's lists follow minutes that say something else now than when they were last
     /// applied (`old`, `new`): decisions replace theirs, tasks join or leave the open ones,
     /// done lines (and `resolved`: tasks that are not open in the minutes any more) close
@@ -1036,7 +905,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// close"): the plenum's lists follow what they say now. Decisions replace theirs (a block
     /// in the decision list when they changed, "updated" after the first), tasks join or leave
     /// the open ones and done lines close them, new postponed topics wait for the next page; a
-    /// closed page's result box is written anew (`refresh_box`).
+    /// closed page's result box follows (`box_follows`).
     async fn apply(&self, st: &mut State, p: &Plenum, key: &str, now: DateTime<Utc>) -> Result<()> {
         let f = filing(st, p, key).clone();
         let new = if f.has_active() {
@@ -1388,7 +1257,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             if !applied {
                 // read a moment ago: someone is changing it right now (read anew at the next
                 // tick), or Outline does not find the text it gave; after a few tries the
-                // change waits for the next check of the section, and the thread says so
+                // change waits for the next check of the section (`unwritten`)
                 let fm = filing(st, p, key);
                 fm.writing = None;
                 fm.misses += 1;
@@ -1812,7 +1681,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
 
     /// The section is the page's own text from now on (dissolved by people): the bot writes it
     /// no more and follows it no more. `due`: a change
-    /// of a message did not reach it, so the thread hears it (once).
+    /// of a message did not reach it, so the admins hear of it (once).
     async fn release(&self, st: &mut State, p: &Plenum, key: &str, due: bool) -> Result<()> {
         let fm = filing(st, p, key);
         fm.adopted = true;
@@ -1825,7 +1694,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// The page is archived or deleted in the wiki: nothing can be written. The filing waits
     /// (its messages still count for the plenum's lists) and the page is looked for at every
     /// check; restored, the section follows its messages again. `due`: a change of a message
-    /// did not reach it, so the thread hears it (once).
+    /// did not reach it, so the admins hear of it (once).
     async fn away(
         &self,
         st: &mut State,
@@ -1903,7 +1772,17 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         self.save_or_log(st).await;
     }
 
-    /// The thread reply to message `i` of a filing as it is now.
+    /// [`Self::receipt_text`] for the filing's message `event`.
+    fn receipt_of(&self, st: &State, p: &Plenum, key: &str, event: &str) -> String {
+        let messages = &st.minutes.plenums[&p.key].filings[key].messages;
+        match messages.iter().rposition(|t| t.event == event) {
+            Some(i) => self.receipt_text(st, p, key, i),
+            None => String::new(),
+        }
+    }
+
+    /// What became of message `i` of a filing, as it is now: the answer to the command that
+    /// filed, moved or withdrew it.
     fn receipt_text(&self, st: &State, p: &Plenum, key: &str, i: usize) -> String {
         let f = &st.minutes.plenums[&p.key].filings[key];
         let t = &f.messages[i];
@@ -1931,88 +1810,26 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         })
     }
 
-    /// Each message's reaction and thread reply (CHAT-MINUTES.md §6), once; a reply whose text changed is
-    /// edited (pings nobody). A copy that became the wiki's is said once.
-    /// The 📥 on each message filed and not marked yet (once).
-    async fn react(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
-        let n = filing(st, p, key).messages.len();
-        for i in 0..n {
-            let t = filing(st, p, key).messages[i].clone();
-            if t.withdrawn.is_none() && !t.reaction.done {
-                let txn = filing(st, p, key).messages[i].reaction.txn();
-                self.save(st).await?;
-                let reaction = self.chat.react(&p.room, &t.event, FILED, &txn).await?;
-                let tm = &mut filing(st, p, key).messages[i];
-                tm.reaction.done = true;
-                tm.reaction_event = Some(reaction);
-                self.save(st).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn answer_messages(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
-        self.react(st, p, key).await?;
-        let n = filing(st, p, key).messages.len();
-        for i in 0..n {
-            let t = filing(st, p, key).messages[i].clone();
-            // `undo`: the message is no minutes, so the mark on it goes (a deleted message has
-            // none any more, a moved one keeps its own)
-            if let (Some(Withdrawn::Undone), Some(reaction)) = (t.withdrawn, &t.reaction_event) {
-                let txn = format!("plenum-unreact-{reaction}");
-                self.chat.unreact(&p.room, reaction, &txn).await?;
-                let tm = &mut filing(st, p, key).messages[i];
-                tm.reaction_event = None;
-                // taken again later, it is marked anew
-                tm.reaction = Default::default();
-                self.save(st).await?;
-            }
-            let text = self.receipt_text(st, p, key, i);
-            match t.receipt_message {
-                // never answered (or moved on, with its reply): nothing to say
-                None if t.withdrawn.is_some() => {}
-                None => {
-                    let txn = filing(st, p, key).messages[i].receipt.txn();
-                    self.save(st).await?;
-                    let event = (self.chat)
-                        .reply(&p.room, &t.thread, &t.event, &text, &txn)
-                        .await?;
-                    let tm = &mut filing(st, p, key).messages[i];
-                    tm.receipt_message = Some(LinkMessage {
-                        event,
-                        text,
-                        edits: 0,
-                    });
-                    tm.receipt.done = true;
-                    self.save(st).await?;
-                }
-                Some(mut sent) if sent.text != text => {
-                    sent.edits += 1;
-                    let txn = format!("plenum-edit-{}-{}", sent.event, sent.edits);
-                    filing(st, p, key).messages[i].receipt_message = Some(sent.clone());
-                    self.save(st).await?;
-                    self.chat.edit(&p.room, &sent.event, &text, &txn).await?;
-                    sent.text = text;
-                    filing(st, p, key).messages[i].receipt_message = Some(sent);
-                    self.save(st).await?;
-                }
-                Some(_) => {}
-            }
-        }
-        // changes of a message that did not go in: said once, with the lines
+    /// What became of a filing that its writers may not expect, for the admins (their own
+    /// chats) and the log, each once: lines changed in the message and on the page that did
+    /// not go into the page, and minutes whose page no longer takes the message's edits. The
+    /// room hears nothing of it: the page is where the minutes are.
+    async fn report_filing(&self, st: &mut State, p: &Plenum, key: &str) -> Result<()> {
         let f = filing(st, p, key).clone();
+        let link = f.url.as_deref().map(|u| self.wiki.link(u));
+        let place = match &link {
+            Some(link) => format!("**{}**, minutes of {}: {link}", p.name, f.day),
+            None => format!("**{}**, minutes of {}", p.name, f.day),
+        };
+        // changes of a message that did not go in: said once, with the lines
         if !f.skipped.is_empty() {
             if let Some(last) = f.active().max_by_key(|t| t.text_at) {
-                let m = st.plenums.get(&p.key).and_then(|ps| ps.meetings.get(key));
-                let shared = m.map_or(p.publication, |m| publication(p, m));
-                let link = (shared != Publication::Confidential)
-                    .then(|| f.url.as_deref().map(|u| self.wiki.link(u)))
-                    .flatten();
                 let text = minutes::not_carried(&f.skipped, link.as_deref());
-                // the same lines are the same transaction: sent once whatever fails after
-                let txn = format!("plenum-skipped-{}-{:x}", last.event, minutes::exact(&text));
-                (self.chat)
-                    .reply(&p.room, &last.thread, &last.event, &text, &txn)
+                warn!(plenum = %p.key, filing = %key, lines = f.skipped.len(), "Lines edited in the chat message were also changed on the page: the page's version stays");
+                // the same lines are the same notice: sent once whatever fails after
+                let id = format!("plenum-skipped-{}-{:x}", last.event, minutes::exact(&text));
+                self.chat
+                    .tell_admins(&format!("{place}\n\n{text}"), &id)
                     .await?;
             }
             filing(st, p, key).skipped.clear();
@@ -2020,18 +1837,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
         let f = filing(st, p, key);
         if (f.adopted || f.away || f.has_own_copy()) && f.adopted_due && !f.adopted_told.done {
-            let Some(last) = f.active().max_by_key(|t| t.text_at).cloned() else {
-                return Ok(());
-            };
             let text = match (f.adopted, f.away) {
                 (true, _) => ADOPTED,
                 (false, true) => AWAY,
                 (false, false) => LEGACY,
             };
-            let txn = f.adopted_told.txn();
+            let id = f.adopted_told.txn();
             self.save(st).await?;
-            (self.chat)
-                .reply(&p.room, &last.thread, &last.event, text, &txn)
+            warn!(plenum = %p.key, filing = %key, "An edit of chat minutes does not reach the wiki: {text}");
+            self.chat
+                .tell_admins(&format!("{place}\n\n{text}"), &id)
                 .await?;
             filing(st, p, key).adopted_told.done = true;
             self.save(st).await?;
@@ -2063,7 +1878,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// `!minutes` as a reply (with a day: for the meeting of that day), or `!minutes` and a
-    /// line break. The answer is empty when the reaction and the thread reply say it all.
+    /// line break. The answer says where the minutes are filed and what was read from the
+    /// message ([`Self::receipt_text`]): asked for, so said in the room.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn take_command(
         &self,
@@ -2100,7 +1916,12 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 return self.move_minutes(st, &p, sender, &old, i, when, now).await;
             }
             if t.withdrawn.is_none() && t.text == m.body {
-                return "📥 That message is filed already (see its thread).".to_owned();
+                // asked again: what became of it, as things are now (nothing else says it
+                // in the room)
+                return format!(
+                    "📥 That message is filed already.\n\n{}",
+                    self.receipt_text(st, &p, &old, i)
+                );
             }
             if t.withdrawn.is_none() {
                 // it reads otherwise now (an edit the bot never saw): followed like an edit
@@ -2136,15 +1957,16 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             if let Err(e) = self.file(st, &p, &old, now).await {
                 warn!(plenum = %p.key, filing = %old, "Filing chat minutes (again at the next tick): {e:#}");
             }
-            return String::new();
+            return self.receipt_text(st, &p, &old, i);
         }
+        let event = m.event.clone();
         match self.take(st, &p, m, by, when, now).await {
             Ok(key) if st.minutes.plenums[&p.key].filings[&key].pending => {
                 "📥 Noted. The wiki does not answer just now: the minutes are filed as soon as it does."
                     .to_owned()
             }
-            Ok(_) => String::new(),
-            Err(why) => why,
+            Ok(key) => self.receipt_of(st, &p, &key, &event),
+            Err(why) => why.answer(),
         }
     }
 
@@ -2174,15 +1996,13 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             Ok(place) => place,
             Err(why) => return why,
         };
+        let event = t.event.clone();
         if key == old {
             return "📥 They are filed there already.".to_owned();
         }
         {
             let tm = &mut filing(st, p, old).messages[i];
             tm.withdrawn = Some(Withdrawn::Moved);
-            // the thread reply goes along (edited there), the old filing says nothing
-            tm.receipt_message = None;
-            tm.receipt.done = true;
         }
         filing(st, p, old).pending = true;
         filing(st, p, old).changed_at = Some(now);
@@ -2208,7 +2028,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 warn!(plenum = %p.key, filing = %k, "Filing chat minutes (again at the next tick): {e:#}");
             }
         }
-        String::new()
+        self.receipt_of(st, p, &key, &event)
     }
 
     /// `!minutes undo`: the message it answers (else the sender's latest minutes) is no

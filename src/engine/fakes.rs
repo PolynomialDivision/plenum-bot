@@ -14,6 +14,10 @@ pub struct FakeWiki {
     pub fail: StdMutex<bool>,
     /// changes of a document's text (replace, patch, append)
     pub writes: StdMutex<u32>,
+    /// documents.info calls (ids), in order
+    pub reads: StdMutex<Vec<String>>,
+    /// Every text written comes back in the wiki's own spelling ([`respelled`]).
+    pub respell: StdMutex<bool>,
     /// (pin, collection, document); `no_pins`: the key has no pins.*
     pub pins: StdMutex<Vec<(String, String, String)>>,
     pub pin_calls: StdMutex<u32>,
@@ -41,7 +45,41 @@ pub struct FakeWiki {
     pub block_after_append: StdMutex<Option<std::path::PathBuf>>,
 }
 
+/// A text as Outline gives it back: its own list marks, and an empty line before a list
+/// inside a list (checklists keep their mark).
+pub fn respelled(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_was_item = false;
+    for line in text.split_inclusive('\n') {
+        let inner = line.trim_start_matches(' ');
+        let indent = line.len() - inner.len();
+        match inner.strip_prefix("- ") {
+            Some(rest) if !rest.starts_with('[') => {
+                if indent > 0 && last_was_item {
+                    out.push('\n');
+                }
+                out.push_str(&line[..indent]);
+                out.push_str("* ");
+                out.push_str(rest);
+                last_was_item = true;
+            }
+            _ => {
+                out.push_str(line);
+                last_was_item = false;
+            }
+        }
+    }
+    out
+}
+
 impl FakeWiki {
+    /// After a write to `d`: the text as the wiki keeps it.
+    fn kept(&self, d: &mut Doc) {
+        if *self.respell.lock().unwrap() {
+            d.text = respelled(&d.text);
+        }
+    }
+
     pub fn by_title(&self, title: &str) -> Option<Doc> {
         self.docs
             .lock()
@@ -166,6 +204,7 @@ impl Wiki for FakeWiki {
             .find(|(d, _)| d.id == id)
             .context("no doc")?;
         d.text = text.to_owned();
+        self.kept(d);
         *self.writes.lock().unwrap() += 1;
         d.untouched = false;
         if std::mem::take(&mut *self.lose_answer.lock().unwrap()) {
@@ -222,6 +261,7 @@ impl Wiki for FakeWiki {
     }
     async fn doc(&self, id: &str) -> Result<Option<Doc>> {
         self.check()?;
+        self.reads.lock().unwrap().push(id.to_owned());
         if std::mem::take(&mut *self.fail_next_read.lock().unwrap()) {
             anyhow::bail!("operation timed out");
         }
@@ -250,6 +290,7 @@ impl Wiki for FakeWiki {
             return Ok(false);
         }
         d.text = d.text.replacen(find, text, 1);
+        self.kept(d);
         *self.writes.lock().unwrap() += 1;
         d.untouched = false;
         if std::mem::take(&mut *self.lose_answer.lock().unwrap()) {
@@ -271,6 +312,7 @@ impl Wiki for FakeWiki {
             anyhow::bail!("Outline 403 authorization_error");
         }
         d.text.push_str(text);
+        self.kept(d);
         *self.writes.lock().unwrap() += 1;
         d.untouched = false;
         if std::mem::take(&mut *self.lose_append.lock().unwrap()) {
@@ -310,14 +352,14 @@ impl Wiki for FakeWiki {
     }
 }
 
-/// A thread reply: (room, thread, event, text, txn).
-pub type Reply = (String, String, String, String, String);
-
 #[derive(Default)]
 pub struct FakeChat {
-    pub sent: StdMutex<Vec<(String, String, String)>>, // (room, text, txn)
-    /// (txn, accounts) of every message that pinged someone
-    pub pinged: StdMutex<Vec<(String, Vec<String>)>>,
+    /// Everything that went into a room: (room, plain text, txn). Only the start of a
+    /// meeting can ([`Chat::announce_start`]); a resend of a txn is dropped, as by a
+    /// homeserver.
+    pub sent: StdMutex<Vec<(String, String, String)>>,
+    /// The same messages as they were given.
+    pub starts: StdMutex<Vec<crate::protocol::StartNotice>>,
     pub fail: StdMutex<bool>,
     /// (room, member) of every room
     pub members: StdMutex<Vec<(String, Member)>>,
@@ -335,55 +377,9 @@ pub struct FakeChat {
     pub dms: StdMutex<Vec<(String, String, String)>>,
     /// (alias, room)
     pub aliases: StdMutex<Vec<(String, String)>>,
-    /// What each message into a room was (by transaction ID).
-    pub notices: StdMutex<Vec<(String, Notice)>>,
-    /// (room, event, text, txn) of each edit (a resend of a txn is dropped).
-    pub edits: StdMutex<Vec<(String, String, String, String)>>,
-    /// (room, event, key, txn) of each reaction; their IDs are `$rx-<n>`.
-    pub reactions: StdMutex<Vec<(String, String, String, String)>>,
-    /// The reactions taken back (their IDs).
-    pub unreacted: StdMutex<Vec<String>>,
-    /// (room, thread, event, text, txn) of each thread reply; their IDs are `$re-<n>`.
-    pub replies: StdMutex<Vec<Reply>>,
-    /// The room's pinned events, whether the bot may pin, and its calls.
-    pub room_pins: StdMutex<Vec<(String, String)>>,
-    pub no_room_pins: StdMutex<bool>,
-    pub pin_events: StdMutex<u32>,
 }
 
 impl FakeChat {
-    /// The kinds of message that went into rooms, in order.
-    pub fn kinds(&self) -> Vec<Notice> {
-        self.notices
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, n)| *n)
-            .collect()
-    }
-
-    /// The text an event shows now (its last edit).
-    pub fn shown(&self, event: &str) -> Option<String> {
-        let edits = self.edits.lock().unwrap();
-        if let Some((_, _, t, _)) = edits.iter().rev().find(|(_, e, _, _)| e == event) {
-            return Some(t.clone());
-        }
-        if let Some(n) = event.strip_prefix("$re-") {
-            let n: usize = n.parse().ok()?;
-            return self.replies.lock().unwrap().get(n).map(|r| r.3.clone());
-        }
-        let n: usize = event.strip_prefix("$ev-")?.parse().ok()?;
-        self.sent.lock().unwrap().get(n).map(|(_, t, _)| t.clone())
-    }
-
-    /// The events pinned in `room`, in order.
-    pub fn pinned_in(&self, room: &str) -> Vec<String> {
-        (self.room_pins.lock().unwrap().iter())
-            .filter(|(r, _)| r == room)
-            .map(|(_, e)| e.clone())
-            .collect()
-    }
-
     pub fn texts(&self) -> Vec<String> {
         self.sent
             .lock()
@@ -395,14 +391,10 @@ impl FakeChat {
 }
 
 impl Chat for FakeChat {
-    async fn send(&self, room: &RoomId, markdown: &str, notice: Notice, txn: &str) -> Result<()> {
-        self.post(room, markdown, notice, txn).await.map(|_| ())
-    }
-    async fn post(
+    async fn announce_start(
         &self,
         room: &RoomId,
-        markdown: &str,
-        notice: Notice,
+        notice: &crate::protocol::StartNotice,
         txn: &str,
     ) -> Result<String> {
         if *self.fail.lock().unwrap() {
@@ -413,110 +405,12 @@ impl Chat for FakeChat {
         let i = match sent.iter().position(|(_, _, t)| t == txn) {
             Some(i) => i,
             None => {
-                sent.push((room.to_string(), markdown.to_owned(), txn.to_owned()));
-                self.notices.lock().unwrap().push((txn.to_owned(), notice));
+                sent.push((room.to_string(), notice.plain(), txn.to_owned()));
+                self.starts.lock().unwrap().push(notice.clone());
                 sent.len() - 1
             }
         };
         Ok(format!("$ev-{i}"))
-    }
-    async fn edit(&self, room: &RoomId, event: &str, markdown: &str, txn: &str) -> Result<()> {
-        if *self.fail.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        let mut edits = self.edits.lock().unwrap();
-        if !edits.iter().any(|(_, _, _, t)| t == txn) {
-            edits.push((
-                room.to_string(),
-                event.to_owned(),
-                markdown.to_owned(),
-                txn.to_owned(),
-            ));
-        }
-        Ok(())
-    }
-    async fn send_mentioning(
-        &self,
-        room: &RoomId,
-        markdown: &str,
-        users: &[OwnedUserId],
-        notice: Notice,
-        txn: &str,
-    ) -> Result<String> {
-        let event = self.post(room, markdown, notice, txn).await?;
-        if !users.is_empty() {
-            self.pinged.lock().unwrap().push((
-                txn.to_owned(),
-                users.iter().map(|u| u.to_string()).collect(),
-            ));
-        }
-        Ok(event)
-    }
-    async fn react(&self, room: &RoomId, event: &str, key: &str, txn: &str) -> Result<String> {
-        if *self.fail.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        let mut r = self.reactions.lock().unwrap();
-        let i = match r.iter().position(|(_, _, _, t)| t == txn) {
-            Some(i) => i,
-            None => {
-                r.push((room.to_string(), event.into(), key.into(), txn.into()));
-                r.len() - 1
-            }
-        };
-        Ok(format!("$rx-{i}"))
-    }
-    async fn unreact(&self, _room: &RoomId, reaction: &str, _txn: &str) -> Result<()> {
-        if *self.fail.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        let mut u = self.unreacted.lock().unwrap();
-        if !u.iter().any(|r| r == reaction) {
-            u.push(reaction.to_owned());
-        }
-        Ok(())
-    }
-    async fn reply(
-        &self,
-        room: &RoomId,
-        thread: &str,
-        event: &str,
-        markdown: &str,
-        txn: &str,
-    ) -> Result<String> {
-        if *self.fail.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        let mut r = self.replies.lock().unwrap();
-        let i = match r.iter().position(|x| x.4 == txn) {
-            Some(i) => i,
-            None => {
-                r.push((
-                    room.to_string(),
-                    thread.into(),
-                    event.into(),
-                    markdown.into(),
-                    txn.into(),
-                ));
-                r.len() - 1
-            }
-        };
-        Ok(format!("$re-{i}"))
-    }
-    async fn set_pins(&self, room: &RoomId, pin: Option<&str>, unpin: &[String]) -> Result<bool> {
-        if *self.fail.lock().unwrap() {
-            anyhow::bail!("matrix down");
-        }
-        *self.pin_events.lock().unwrap() += 1;
-        if *self.no_room_pins.lock().unwrap() {
-            return Ok(false);
-        }
-        let mut pins = self.room_pins.lock().unwrap();
-        pins.retain(|(r, e)| r != room.as_str() || !(unpin.contains(e) || Some(e.as_str()) == pin));
-        if let Some(e) = pin {
-            pins.push((room.to_string(), e.to_owned()));
-        }
-        Ok(true)
     }
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>> {
         Ok(self

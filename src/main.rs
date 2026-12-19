@@ -36,6 +36,7 @@ mod plenum_settings;
 mod private_chat_tests;
 mod protocol;
 mod record;
+mod result_box;
 mod schedule;
 mod state;
 mod stay;
@@ -58,7 +59,6 @@ use mxbot_common::{
         Redaction, Rooms, Said,
     },
     format::{Message, Text},
-    live::{Edited, Given, Live, View},
     matrix_sdk::{
         room::RoomMember,
         ruma::{
@@ -75,8 +75,6 @@ use mxbot_common::{
         },
         Client, Room, RoomMemberships, RoomState,
     },
-    outbox::memory::MemoryStore,
-    pins::{self, PinOutcome, Pins},
     private,
     send::{self, SendKey},
     supervise::{supervise_ticking, Alive},
@@ -86,7 +84,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     commands::Command,
-    engine::{Chat, ChatMessage, Engine, Notice, Origin, Scope, Sender},
+    engine::{Chat, ChatMessage, Engine, Origin, Scope, Sender},
     linking::LinkDesk,
     membership::Member,
     outline::Outline,
@@ -94,42 +92,27 @@ use crate::{
 };
 
 /// A message from Markdown (raw HTML in it, from a protocol, is shown as text); nobody is
-/// pinged but `users`. The Markdown is the engine's: it makes the values it puts in safe
+/// pinged. The Markdown is the engine's: it makes the values it puts in safe
 /// (`minutes::literal`) where they come from people.
-fn message(markdown: &str, users: &[OwnedUserId]) -> Message {
-    mention_all(
-        Message::markdown(Text::new().trusted_markup(markdown)),
-        users,
-    )
+fn message(markdown: &str) -> Message {
+    Message::markdown(Text::new().trusted_markup(markdown))
 }
 
-fn mention_all(message: Message, users: &[OwnedUserId]) -> Message {
-    users
-        .iter()
-        .fold(message, |message, user| message.mention(user))
-}
-
-/// [`message`], but the chat template as plain text: it keeps its lines when it is shown, and a
-/// line followed by a lone `-` stays a line (as Markdown it would be a heading); its body, which
-/// a phone copies, is the same either way.
-fn message_for(markdown: &str, users: &[OwnedUserId], notice: Notice) -> Message {
-    if notice == Notice::Template {
-        mention_all(Message::plain(markdown), users)
-    } else {
-        message(markdown, users)
+/// An answer to a command as a message. The chat template is plain text: it keeps its lines
+/// when it is shown, and a line followed by a lone `-` stays a line (as Markdown it would be
+/// a heading); its body, which a phone copies, is the same either way.
+fn answer_message(answer: &engine::Answer) -> Message {
+    match answer {
+        engine::Answer::Markdown(markdown) => message(markdown),
+        engine::Answer::Verbatim(text) => Message::plain(text.as_str()),
     }
 }
 
-/// The edit of the bot's message `event` to `markdown` as live sends it for [`Chat::edit`]
-/// (`View::new(message(markdown, &[]))`): nobody is pinged by it. For the test that pins it.
-#[cfg(test)]
-fn edit_message(markdown: &str, event: OwnedEventId) -> Message {
-    message(markdown, &[]).edit(&event, mxbot_common::format::Notify::Nobody)
-}
-
-/// A reply in the thread `thread`, quoting `event`, pinging nobody.
-fn reply_message(markdown: &str, thread: OwnedEventId, event: OwnedEventId) -> Message {
-    message(markdown, &[]).thread_reply(&thread, &event)
+/// The message that a meeting starts ([`Chat::announce_start`]): its HTML is the bot's own
+/// (the name and the address escaped in it), the plain body reads without it. It notifies
+/// nobody by name (`m.mentions` empty); who follows the room sees it as any message.
+fn start_message(notice: &protocol::StartNotice) -> Message {
+    Message::html(notice.plain(), notice.html()).quiet()
 }
 
 /// Matrix behind [`Chat`].
@@ -138,8 +121,6 @@ struct MatrixChat {
     /// The bot's admins (configured and from `admin_groups`): whose direct chats get the admin
     /// notices.
     admins: Admins,
-    /// Who edits the bot's messages ([`Chat::edit`]).
-    edits: Live<Given, MemoryStore>,
     /// The private chats with people: the bot keeps none, it finds them among their direct
     /// chats ([`Chat::message_person`], [`LinkChat`]).
     chats: private::Chats<private::NoBook>,
@@ -149,7 +130,6 @@ impl MatrixChat {
     /// `privacy`: the bot's one verdict on private chats ([`mxbot_common::Bot::privacy`]).
     fn new(client: Client, admins: Admins, privacy: private::Verdicts) -> Self {
         Self {
-            edits: Live::given("message edits", client.clone()),
             chats: private::Chats::new(client.clone(), privacy, private::NoBook)
                 .finding_direct_chats(),
             client,
@@ -181,7 +161,7 @@ impl MatrixChat {
     async fn send_keyed(&self, room: &Room, markdown: &str, key: &str) -> Result<()> {
         // the ID as before: txn_for("{key}:{room}")
         let txn = mxbot_common::send::txn_for(&format!("{key}:{}", room.room_id()));
-        send::post(room, &message(markdown, &[]), &SendKey::stored(txn)).await?;
+        send::post(room, &message(markdown), &SendKey::stored(txn)).await?;
         Ok(())
     }
 }
@@ -195,104 +175,18 @@ fn is_admin(m: &RoomMember) -> bool {
     }
 }
 
-// The engine decides what is sent (`engine::sends`); the notice only says what a message is.
+// The engine's only way into a plenum's room. Everything else this file sends into one is
+// the answer to a command or to 📌 on a message (`on_command`, `on_pin`).
 impl Chat for MatrixChat {
-    async fn send(&self, room: &RoomId, markdown: &str, notice: Notice, txn: &str) -> Result<()> {
-        self.send_mentioning(room, markdown, &[], notice, txn)
-            .await
-            .map(|_| ())
-    }
-
-    async fn send_mentioning(
+    async fn announce_start(
         &self,
         room: &RoomId,
-        markdown: &str,
-        users: &[OwnedUserId],
-        notice: Notice,
+        notice: &protocol::StartNotice,
         txn: &str,
     ) -> Result<String> {
         let room = self.room(room)?;
-        let content = message_for(markdown, users, notice);
-        let event = send::post(&room, &content, &SendKey::stored(txn)).await?;
+        let event = send::post(&room, &start_message(notice), &SendKey::stored(txn)).await?;
         Ok(event.to_string())
-    }
-
-    async fn post(
-        &self,
-        room: &RoomId,
-        markdown: &str,
-        notice: Notice,
-        txn: &str,
-    ) -> Result<String> {
-        let room = self.room(room)?;
-        let content = message_for(markdown, &[], notice);
-        let event = send::post(&room, &content, &SendKey::stored(txn)).await?;
-        Ok(event.to_string())
-    }
-
-    async fn edit(&self, room: &RoomId, event: &str, markdown: &str, txn: &str) -> Result<()> {
-        let room = self.room(room)?;
-        let event = OwnedEventId::try_from(event)?;
-        // through live: in order, and not to the text the message shows already; pinging nobody
-        // (an edit's default), with the engine's transaction (one per edit it counts)
-        let view = View::new(message(markdown, &[])).edit_key(SendKey::stored(txn));
-        let at = vec![(room.room_id().to_owned(), event.clone(), view)];
-        match self.edits.edit_to(event.as_str(), at).await?.as_slice() {
-            [(_, Edited::Out)] => Ok(()),
-            other => anyhow::bail!("the edit of {event} did not go out: {other:?}"),
-        }
-    }
-
-    async fn react(&self, room: &RoomId, event: &str, key: &str, txn: &str) -> Result<String> {
-        let room = self.room(room)?;
-        let event = OwnedEventId::try_from(event)?;
-        let sent = mxbot_common::reaction::react(&room, &event, key, &SendKey::stored(txn)).await?;
-        Ok(sent.to_string())
-    }
-
-    async fn unreact(&self, room: &RoomId, reaction: &str, txn: &str) -> Result<()> {
-        let room = self.room(room)?;
-        let reaction = OwnedEventId::try_from(reaction)?;
-        mxbot_common::reaction::unreact(&room, &reaction, &SendKey::stored(txn)).await?;
-        Ok(())
-    }
-
-    async fn reply(
-        &self,
-        room: &RoomId,
-        thread: &str,
-        event: &str,
-        markdown: &str,
-        txn: &str,
-    ) -> Result<String> {
-        let room = self.room(room)?;
-        let content = reply_message(
-            markdown,
-            OwnedEventId::try_from(thread)?,
-            OwnedEventId::try_from(event)?,
-        );
-        let sent = send::post(&room, &content, &SendKey::stored(txn)).await?;
-        Ok(sent.to_string())
-    }
-
-    // As cleaning-bot's `pin_weekly_plan`: one state event from the list the server has now
-    // (the SDK's pin_event/unpin_event each start from a cached list).
-    async fn set_pins(&self, room: &RoomId, pin: Option<&str>, unpin: &[String]) -> Result<bool> {
-        let room = self.room(room)?;
-        let pin = pin.map(OwnedEventId::try_from).transpose()?;
-        // `unpin` are the bot's own pins it knows of; IDs that are no event ID are none of them
-        let unpin: Vec<OwnedEventId> = unpin
-            .iter()
-            .filter_map(|e| OwnedEventId::try_from(e.as_str()).ok())
-            .collect();
-        let mut change = Pins::new().unpin(unpin.iter().map(|e| &**e));
-        if let Some(pin) = &pin {
-            change = change.pin(pin);
-        }
-        Ok(match pins::apply(&room, &change).await? {
-            PinOutcome::Unchanged | PinOutcome::Changed(_) => true,
-            PinOutcome::Forbidden => false,
-        })
     }
 
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>> {
@@ -327,7 +221,7 @@ impl Chat for MatrixChat {
         send::tell_admins(
             &self.client,
             &self.admins.current(),
-            &message(markdown, &[]),
+            &message(markdown),
             &key,
         )
         .await?;
@@ -393,6 +287,15 @@ async fn main() -> Result<()> {
     if config.pdf.is_some() {
         // (the table is taken for an image from before: config.rs)
         warn!("[pdf] in the config is no longer used: this version makes no PDFs");
+    }
+    let retired = config.retired();
+    if !retired.is_empty() {
+        // (still taken, for an image from before: config.rs)
+        info!(
+            "Set in the config and no longer used (the bot's one message in a room is that a \
+             meeting starts): {}",
+            retired.join(", ")
+        );
     }
     let keep = config
         .members
@@ -870,9 +773,9 @@ async fn on_pin(me: &UserId, engine: &PlenumEngine, event: &Event, reaction: Rea
     };
     info!(room = %room.room_id(), "A message with 📌 is a topic");
     let content = if topic.thread == reaction.target {
-        message(&answer, &[]).reply_to(&reaction.target)
+        message(&answer).reply_to(&reaction.target)
     } else {
-        message(&answer, &[]).thread_reply(&topic.thread, &reaction.target)
+        message(&answer).thread_reply(&topic.thread, &reaction.target)
     };
     let key = SendKey::new("plenum:pin", &event.event_id);
     if let Err(e) = send::post(room, &content, &key).await {
@@ -1121,11 +1024,13 @@ fn inbound(
             move |event: Event, redaction: Redaction| {
                 let engine = Arc::clone(&engine);
                 async move {
-                    if let (true, Some(target)) = (engine.minutes.from_chat, redaction.target) {
-                        engine
-                            .redacted(event.room.room_id(), target.as_str(), chrono::Utc::now())
-                            .await;
-                    }
+                    let (true, Some(target)) = (engine.minutes.from_chat, redaction.target) else {
+                        return Outcome::Done;
+                    };
+                    let withdrawn = engine
+                        .redacted(event.room.room_id(), target.as_str(), chrono::Utc::now())
+                        .await;
+                    kept("A deletion of minutes", &event, withdrawn)
                 }
             }
         })
@@ -1183,15 +1088,31 @@ fn thread_of(event: &Event, said: &Said) -> String {
     said.thread_root().unwrap_or(&event.event_id).to_string()
 }
 
+/// How long until an event whose change could not be saved is handed over again.
+const SAVE_AGAIN: Duration = Duration::from_secs(60);
+
+/// What the engine made of an event that changes minutes: one it could not save comes again
+/// (the dispatch keeps it across a restart), so minutes are not lost to a full disk or a
+/// crash between the delivery and the save.
+fn kept(what: &str, event: &Event, result: Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Done,
+        Err(e) => {
+            error!(event = %event.event_id, "{what}: {e:#} (handed over again)");
+            Outcome::RetryIn(SAVE_AGAIN)
+        }
+    }
+}
+
 /// A message in a plenum's room that is no command: taken when it is minutes. No text but
 /// `m.text`, no `!…` the bot does not know (an admin's from their chat comes here too).
-async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
+async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) -> Outcome {
     if !said.is_text() || said.body.trim_start().starts_with('!') {
-        return;
+        return Outcome::Done;
     }
     let body = minutes_text(said.msgtype(), &said.body);
     if !minutes_from(engine, &event.sender) || !minutes::is_minutes(&body) {
-        return;
+        return Outcome::Done;
     }
     let now = chrono::Utc::now();
     let m = ChatMessage {
@@ -1202,7 +1123,8 @@ async fn on_said(engine: &PlenumEngine, event: &Event, said: Said) {
         body,
         sent_at: sent_at(event, now),
     };
-    engine.message(event.room.room_id(), m, now).await;
+    let taken = engine.message(event.room.room_id(), m, now).await;
+    kept("Minutes from the chat", event, taken)
 }
 
 /// An edit in a plenum's room (its new text, from `m.new_content`): taken minutes follow it,
@@ -1238,7 +1160,7 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
         }
     };
     let name = name_of(room, &event.sender).await;
-    engine
+    let followed = engine
         .edited_in_thread(
             room.room_id(),
             edit.target.as_str(),
@@ -1250,7 +1172,7 @@ async fn on_edit(engine: &PlenumEngine, event: &Event, edit: Edit) -> Outcome {
             now,
         )
         .await;
-    Outcome::Done
+    kept("An edit of minutes", event, followed)
 }
 
 /// A command of the bot's (`said`: the message, its text without a reply's fallback), from a
@@ -1293,7 +1215,7 @@ async fn on_command(
         };
         if let Some(answer) = answer {
             info!(user = %event.sender, room = %room.room_id(), direct, "!link answered");
-            let answer = message(&answer, &[]);
+            let answer = message(&answer);
             if let Err(e) = send::post(room, &answer, &SendKey::fresh()).await {
                 error!("Answering in {} failed: {e}", room.room_id());
             }
@@ -1362,7 +1284,7 @@ async fn answer_command(
                     match replied_minutes(room, &target, &bot.user_id, &keys).await {
                         Ok(m) => origin.replied = m,
                         Err(why) => {
-                            let content = message(&why, &[]);
+                            let content = message(&why);
                             let key = SendKey::fresh();
                             if let Err(e) = send::post(room, &content, &key).await {
                                 error!("Answering in {} failed: {e}", room.room_id());
@@ -1388,7 +1310,7 @@ async fn answer_command(
         .answer(room.room_id(), &sender, command, origin, now, scope)
         .await
     {
-        let content = message(&answer, &[]);
+        let content = answer_message(&answer);
         if let Err(e) = send::post(room, &content, &SendKey::fresh()).await {
             error!("Answering in {} failed: {e}", room.room_id());
         }
@@ -1484,10 +1406,10 @@ mod tests {
     #[test]
     fn the_chat_template_is_sent_as_plain_text() {
         let template = "Minutes House plenum\nDecisions:\n-\n\nTasks:\n-";
-        let json = message_for(template, &[], Notice::Template).to_json(None);
+        let json = answer_message(&engine::Answer::Verbatim(template.into())).to_json(None);
         assert!(json.get("formatted_body").is_none(), "{json}");
         assert_eq!(json["body"], template);
-        let json = message_for("**x**", &[], Notice::Link).to_json(None);
+        let json = answer_message(&engine::Answer::Markdown("**x**".into())).to_json(None);
         assert!(json.get("formatted_body").is_some(), "{json}");
     }
 
@@ -1664,69 +1586,69 @@ mod tests {
         message.to_json(None)
     }
 
-    const NOTICES: [Notice; 8] = [
-        Notice::Link,
-        Notice::Moved,
-        Notice::Reminder,
-        Notice::Cancelled,
-        Notice::Summary,
-        Notice::Setting,
-        Notice::MinutesMissing,
-        Notice::Template,
-    ];
-
+    /// The message that a meeting starts, as the homeserver gets it: formatted text whose
+    /// title is the link to the page, a plain body that reads without it, nobody mentioned.
     #[test]
-    fn what_each_kind_of_message_sends() {
+    fn what_the_start_of_a_meeting_sends() {
         use serde_json::json;
-        let anna: OwnedUserId = "@anna:example.org".try_into().unwrap();
-        let md = "📅 **House plenum** on Thu\n[Page](https://wiki.example/doc/x)";
-        let html = json!({"msgtype": "m.text", "body": md, "format": "org.matrix.custom.html",
-                          "formatted_body": "<p>📅 <strong>House plenum</strong> on Thu\n<a href=\"https://wiki.example/doc/x\">Page</a></p>",
-                          "m.mentions": {"user_ids": ["@anna:example.org"]}});
-        for notice in NOTICES {
-            let json = sent(message_for(md, std::slice::from_ref(&anna), notice));
-            if notice == Notice::Template {
-                assert_eq!(
-                    json,
-                    json!({"msgtype": "m.text", "body": md,
-                           "m.mentions": {"user_ids": ["@anna:example.org"]}}),
-                    "{notice:?}"
-                );
-            } else {
-                assert_eq!(json, html, "{notice:?}");
-            }
-        }
-        let mut nobody = html.clone();
-        nobody["m.mentions"] = json!({});
-        assert_eq!(sent(message(md, &[])), nobody);
+        let notice = |name: &str, late: bool, page: Option<&str>| protocol::StartNotice {
+            name: name.into(),
+            time: "19:00".into(),
+            late,
+            page: page.map(str::to_owned),
+        };
+        assert_eq!(
+            sent(start_message(&notice(
+                "House plenum",
+                false,
+                Some("https://wiki.example/doc/house-plenum-2026-11-01-Ab12")
+            ))),
+            json!({
+                "msgtype": "m.text",
+                "body": "⏰ House plenum starts at 19:00. https://wiki.example/doc/house-plenum-2026-11-01-Ab12",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "⏰ <strong><a href=\"https://wiki.example/doc/house-plenum-2026-11-01-Ab12\">House plenum</a></strong> starts at 19:00.",
+                "m.mentions": {},
+            })
+        );
+        // without a page (a confidential meeting): no link in either body
+        assert_eq!(
+            sent(start_message(&notice("House plenum", true, None))),
+            json!({
+                "msgtype": "m.text",
+                "body": "⏰ House plenum started at 19:00.",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "⏰ <strong>House plenum</strong> started at 19:00.",
+                "m.mentions": {},
+            })
+        );
+        // a name and an address are text and an attribute: neither can add markup, and a
+        // name that looks like an account pings nobody
+        let odd = sent(start_message(&notice(
+            "<b>Plenum</b> & @anna:example.org \"x\"",
+            false,
+            Some("https://wiki.example/doc/a?b=1&c=\"><script>"),
+        )));
+        assert_eq!(
+            odd["formatted_body"],
+            "⏰ <strong><a href=\"https://wiki.example/doc/a?b=1&amp;c=&quot;&gt;&lt;script&gt;\">&lt;b&gt;Plenum&lt;/b&gt; &amp; @anna:example.org &quot;x&quot;</a></strong> starts at 19:00."
+        );
+        assert_eq!(odd["m.mentions"], json!({}));
     }
 
     #[test]
-    fn what_an_edit_and_a_reply_send() {
+    fn what_an_answer_to_a_command_sends() {
         use serde_json::json;
-        let md = "**Topics** · 2";
-        let body = json!({"msgtype": "m.text", "body": md, "format": "org.matrix.custom.html",
-                          "formatted_body": "<p><strong>Topics</strong> · 2</p>", "m.mentions": {}});
-        let mut edit = json!({"msgtype": "m.text", "body": "* **Topics** · 2",
-                              "format": "org.matrix.custom.html",
-                              "formatted_body": "* <p><strong>Topics</strong> · 2</p>",
-                              "m.mentions": {}});
-        edit["m.new_content"] = body.clone();
-        edit["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$link:example.org"});
+        let md = "📅 **House plenum** on Thu\n[Page](https://wiki.example/doc/x)";
         assert_eq!(
-            sent(edit_message(md, "$link:example.org".try_into().unwrap())),
-            edit
+            sent(answer_message(&engine::Answer::Markdown(md.into()))),
+            json!({"msgtype": "m.text", "body": md, "format": "org.matrix.custom.html",
+                   "formatted_body": "<p>📅 <strong>House plenum</strong> on Thu\n<a href=\"https://wiki.example/doc/x\">Page</a></p>",
+                   "m.mentions": {}})
         );
-        let mut reply = body;
-        reply["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root:example.org",
-                                       "m.in_reply_to": {"event_id": "$top:example.org"}});
         assert_eq!(
-            sent(reply_message(
-                md,
-                "$root:example.org".try_into().unwrap(),
-                "$top:example.org".try_into().unwrap()
-            )),
-            reply
+            sent(answer_message(&engine::Answer::Verbatim(md.into()))),
+            json!({"msgtype": "m.text", "body": md, "m.mentions": {}})
         );
     }
 
@@ -1734,7 +1656,7 @@ mod tests {
     fn a_value_the_engine_made_safe_is_shown_as_text_and_mentions_nobody() {
         // a title, a line from the minutes or a topic, as the engine puts it in its Markdown
         let eve = "@eve:example.org **now** [click](https://evil.example)";
-        let json = message(&format!("📌 {}", crate::minutes::literal(eve)), &[]).to_json(None);
+        let json = message(&format!("📌 {}", crate::minutes::literal(eve))).to_json(None);
         assert_eq!(json["body"], format!("📌 {}", crate::minutes::literal(eve)));
         let html = json["formatted_body"].as_str().unwrap();
         assert_eq!(

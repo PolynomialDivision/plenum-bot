@@ -14,7 +14,6 @@ pub fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         collection: "Plena".into(),
         calendar: format!("plenum-{key}"),
         prepare_days: 3,
-        remind_minutes: 30,
         duration_minutes: 120,
         close_after_hours: 12,
         organizers: HashSet::new(),
@@ -23,9 +22,10 @@ pub fn plenum(key: &str, name: &str, room: &str) -> Plenum {
         manage_room: true,
         access: Access::House,
         publication: Publication::Full,
-        messages: Messages::All,
         room_settings: true,
         page_after_days: None,
+        // as the house has it for its plenum; off is tested where it matters
+        decision_summary: true,
     }
 }
 
@@ -141,17 +141,36 @@ pub fn doc_by_id(e: &Engine<FakeWiki, FakeChat>, id: &str) -> Option<Doc> {
         .map(|(d, _)| d.clone())
 }
 
-pub fn replies(e: &Engine<FakeWiki, FakeChat>) -> Vec<String> {
-    (e.chat.replies.lock().unwrap().iter())
-        .map(|r| r.3.clone())
+/// Whether the bot has put nothing into any room: no message of its own. (There is no way
+/// for it to react, reply, edit or pin: [`Chat`] has none.)
+pub fn quiet(e: &Engine<FakeWiki, FakeChat>) -> bool {
+    e.chat.sent.lock().unwrap().is_empty()
+}
+
+/// What the admins were told in their own chats, in order.
+pub fn admin_notes(e: &Engine<FakeWiki, FakeChat>) -> Vec<String> {
+    (e.chat.admin_notes.lock().unwrap().iter())
+        .map(|(_, text)| text.clone())
         .collect()
 }
 
-pub fn reactions(e: &Engine<FakeWiki, FakeChat>) -> usize {
-    e.chat.reactions.lock().unwrap().len()
+/// The receipt of message `i` of the house plenum's filing `key` as things are now
+/// (`receipt_text`): what a `!minutes` command answers with when it files the message. No
+/// thread carries it any more and nothing sends it by itself, so the tests read here what
+/// the bot knows about a message.
+pub fn receipt(e: &Engine<FakeWiki, FakeChat>, key: &str, i: usize) -> String {
+    let st = e.state.try_lock().unwrap();
+    let p = e.effective(&st, &e.plenums[0]);
+    e.receipt_text(&st, &p, key, i)
 }
 
 /// A restart: a new engine from the files, the same wiki and chat.
+/// The answers of a command as one text, the way `Engine::command` joins them.
+fn said(answers: &[Answer]) -> String {
+    let texts: Vec<&str> = answers.iter().map(Answer::text).collect();
+    texts.join("\n\n")
+}
+
 pub async fn restart(t: &mut T) {
     let path = t.dir.path().join("state.json");
     let state = State::load(&path).await.unwrap();
@@ -185,19 +204,19 @@ async fn take_reply(
         this: None,
         replied: Some(replied),
     };
-    e.answer(&room(), who, cmd, origin, now, Scope::Room)
-        .await
-        .join("\n\n")
+    let answers = e.answer(&room(), who, cmd, origin, now, Scope::Room).await;
+    said(&answers)
 }
 
 #[tokio::test]
-async fn a_minutes_message_makes_one_section_one_reaction_and_one_reply() {
+async fn a_minutes_message_makes_one_section_and_nothing_in_the_room() {
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 12);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let c = copies(e);
     assert_eq!(c.len(), 1, "{c:?}");
     // a section of the meeting's page: no second document
@@ -222,21 +241,21 @@ async fn a_minutes_message_makes_one_section_one_reaction_and_one_reply() {
     let notice = c[0].text.lines().nth(1).unwrap();
     assert!(!notice.contains("Anna"), "nobody's name: {notice}");
     assert!(c[0].text.contains("Beschluss: Räder ohne Schild"));
-    assert_eq!(reactions(e), 1);
-    let r = replies(e);
-    assert_eq!(r.len(), 1);
-    assert!(r[0].starts_with("📥 Filed as the minutes of House plenum, Sunday, 15 November 2026 at 19:00: https://wiki.test/doc/"), "{}", r[0]);
-    assert!(r[0].contains("Decisions (1)") && r[0].contains("Postponed (1): Werkzeugregal"));
-    let (_, thread, event, _, _) = e.chat.replies.lock().unwrap()[0].clone();
-    assert_eq!((thread.as_str(), event.as_str()), ("$m1", "$m1"));
-    // nothing new in the timeline
-    assert_eq!(e.chat.texts().len(), 1, "the link message only");
+    // silently: no mark on the message, no answer, nothing for the admins either
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
+    // what `!minutes` would answer about it says where it is and what was read
+    let r = receipt(e, NOV15, 0);
+    assert!(r.starts_with("📥 Filed as the minutes of House plenum, Sunday, 15 November 2026 at 19:00: https://wiki.test/doc/"), "{r}");
+    assert!(r.contains("Decisions (1)") && r.contains("Postponed (1): Werkzeugregal"));
 
     // delivered again: nothing more
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.tick(at(2026, 11, 16, 10, 13)).await;
-    assert_eq!((copies(e).len(), reactions(e), replies(e).len()), (1, 1, 1));
+    assert_eq!(copies(e).len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
     let st = e.state.lock().await;
     let f = &st.minutes.plenums["house"].filings["house#2026-11-15"];
     assert_eq!(f.read.decisions.len(), 1);
@@ -252,21 +271,19 @@ async fn a_restart_between_saving_and_writing_makes_one_section() {
     *t.engine.wiki.fail.lock().unwrap() = true;
     t.engine
         .message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert!(copies(&t.engine).is_empty());
-    assert_eq!(
-        reactions(&t.engine),
-        1,
-        "📥 at once, the reply after the copy"
-    );
-    assert!(replies(&t.engine).is_empty());
+    assert!(filing_of(&t.engine, NOV15).pending, "kept for the wiki");
     restart(&mut t).await;
     let e = &t.engine;
     e.tick(at(2026, 11, 16, 10, 1)).await; // still down
     *e.wiki.fail.lock().unwrap() = false;
     e.tick(at(2026, 11, 16, 10, 2)).await;
     e.tick(at(2026, 11, 16, 10, 3)).await;
-    assert_eq!((copies(e).len(), reactions(e), replies(e).len()), (1, 1, 1));
+    assert_eq!(copies(e).len(), 1);
+    assert!(!filing_of(e, NOV15).pending);
+    assert!(quiet(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -278,18 +295,18 @@ async fn a_crash_between_the_write_and_saving_it_writes_nothing_twice() {
     *t.engine.wiki.lose_answer.lock().unwrap() = true;
     t.engine
         .message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(copies(&t.engine).len(), 1, "it landed");
     assert!(
         !filing_of(&t.engine, NOV15).created,
         "and the bot does not know"
     );
-    assert!(replies(&t.engine).is_empty());
     let page = t.engine.wiki.by_title("House plenum 2026-11-15").unwrap();
     restart(&mut t).await;
     let e = &t.engine;
     e.tick(at(2026, 11, 16, 10, 1)).await;
-    // found again as its own: one section, not written again, answered once
+    // found again as its own: one section, not written again
     assert_eq!(copies(e).len(), 1);
     assert_eq!(
         e.wiki.by_title("House plenum 2026-11-15").unwrap().text,
@@ -297,7 +314,6 @@ async fn a_crash_between_the_write_and_saving_it_writes_nothing_twice() {
     );
     let f = filing_of(e, NOV15);
     assert!(f.created && !f.adopted && !f.ahead && !f.pending, "{f:?}");
-    assert_eq!((reactions(e), replies(e).len()), (1, 1));
     // and an edit after that goes in as ever
     let anna = person("Anna").id;
     let body = SAMPLE.replace("bis 30.11.", "bis 15.12.");
@@ -305,7 +321,7 @@ async fn a_crash_between_the_write_and_saving_it_writes_nothing_twice() {
     e.edited(&room(), "$m1", &anna, "Anna", &body, later, later)
         .await;
     assert!(copies(e)[0].text.contains("bis 15.12."));
-    assert_eq!(replies(e).len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
 
     // the same for minutes of a day without a meeting: their page is made with the section
     // in it, the answer is lost, the bot restarts
@@ -316,7 +332,8 @@ async fn a_crash_between_the_write_and_saving_it_writes_nothing_twice() {
     let text = "Protokoll Hausplenum 3.11.\nBeschluss: x\ny\nz";
     t.engine
         .message(&room(), msg("$m2", "Anna", text, now), now)
-        .await;
+        .await
+        .unwrap();
     restart(&mut t).await;
     let e = &t.engine;
     e.tick(at(2026, 11, 16, 10, 1)).await;
@@ -333,37 +350,68 @@ async fn a_crash_between_the_write_and_saving_it_writes_nothing_twice() {
     assert!(f.created && !f.adopted && !f.ahead, "{f:?}");
 }
 
+/// While the wiki is down the room hears nothing either (no sign of life is posted): the
+/// minutes are kept and filed when the wiki answers. A room that fails holds up nothing:
+/// filing needs no room.
 #[tokio::test]
-async fn the_reaction_comes_at_once_and_the_reply_with_the_section() {
+async fn a_wiki_that_is_down_or_a_room_that_fails_changes_nothing_in_the_room() {
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
     *e.wiki.fail.lock().unwrap() = true;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.tick(at(2026, 11, 16, 10, 1)).await;
-    assert_eq!((reactions(e), replies(e).len()), (1, 0), "a sign of life");
+    assert!(copies(e).is_empty() && filing_of(e, NOV15).pending);
+    assert!(quiet(e), "{:?}", e.chat.texts());
     *e.wiki.fail.lock().unwrap() = false;
     e.tick(at(2026, 11, 16, 10, 2)).await;
     e.tick(at(2026, 11, 16, 10, 3)).await;
-    assert_eq!((copies(e).len(), reactions(e), replies(e).len()), (1, 1, 1));
-}
+    assert_eq!(copies(e).len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
 
-#[tokio::test]
-async fn the_room_failing_is_retried_and_answers_once() {
+    // the room (the homeserver) failing: the section is written all the same, at once
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
-    let now = at(2026, 11, 16, 10, 0);
     *e.chat.fail.lock().unwrap() = true;
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    assert_eq!(copies(e).len(), 1, "the copy first");
+        .await
+        .unwrap();
+    assert_eq!(copies(e).len(), 1);
+    assert!(!filing_of(e, NOV15).pending, "nothing left to do");
     *e.chat.fail.lock().unwrap() = false;
     e.tick(at(2026, 11, 16, 10, 1)).await;
-    e.tick(at(2026, 11, 16, 10, 2)).await;
-    assert_eq!((copies(e).len(), reactions(e), replies(e).len()), (1, 1, 1));
+    assert!(quiet(e) && admin_notes(e).is_empty());
+}
+
+/// Minutes whose state cannot be written are not taken: the delivery is an error (so the
+/// message is delivered again), a command says so, and nothing is in the wiki or said
+/// anywhere. Delivered again with the disk back, they are filed.
+#[tokio::test]
+async fn minutes_that_cannot_be_saved_are_an_error_and_are_taken_when_delivered_again() {
+    let mut t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
+    pages_made(&t.engine).await;
+    // the state file cannot be written (its place is a directory)
+    let blocked = t.dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join("x")).unwrap();
+    let good = std::mem::replace(&mut t.engine.state_path, blocked);
+    let now = at(2026, 11, 16, 10, 0);
+    let m1 = msg("$m1", "Anna", SAMPLE, now);
+    let e = &t.engine;
+    assert!(e.message(&room(), m1.clone(), now).await.is_err());
+    assert!(copies(e).is_empty());
+    let a = take_reply(e, &person("Anna"), "!minutes", m1.clone(), now).await;
+    assert_eq!(a, "⚠️ That could not be saved just now. Please try again.");
+    assert!(copies(e).is_empty() && quiet(e) && admin_notes(e).is_empty());
+    t.engine.state_path = good;
+    let e = &t.engine;
+    e.message(&room(), m1, now).await.unwrap();
+    assert_eq!(copies(e).len(), 1);
+    assert_eq!(filing_of(e, NOV15).messages.len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 #[tokio::test]
@@ -373,13 +421,25 @@ async fn a_repost_is_refused_and_a_second_message_joins_the_section() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.message(&room(), msg("$m2", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(copies(e).len(), 1);
-    let r = replies(e);
-    assert_eq!(r.len(), 2);
-    assert!(r[1].contains("filed already"), "{}", r[1]);
+    // refused without a word in the room: the admins hear why, once, with the message
+    assert!(quiet(e));
+    let notes = admin_notes(e);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("filed already") && notes[0].contains("$m2"),
+        "{}",
+        notes[0]
+    );
+    e.message(&room(), msg("$m2", "Anna", SAMPLE, now), now)
+        .await
+        .unwrap();
+    assert_eq!(admin_notes(e).len(), 1, "delivered again: not told again");
     // part two, taken by Ben's !minutes as a reply
     let part2 = msg(
         "$m3",
@@ -395,7 +455,16 @@ async fn a_repost_is_refused_and_a_second_message_joins_the_section() {
         at(2026, 11, 16, 11, 0),
     )
     .await;
-    assert_eq!(a, "", "the thread says it");
+    // asked for, so answered: where it is filed and what was read from it
+    assert!(
+        a.starts_with("📥 Filed as the minutes of House plenum"),
+        "{a}"
+    );
+    assert!(a.contains("Tasks (1): Cara schreibt die Liste"), "{a}");
+    assert!(
+        quiet(e),
+        "the answer is the command's, the engine sends nothing"
+    );
     let c = copies(e);
     assert_eq!(c.len(), 1);
     assert!(
@@ -418,13 +487,17 @@ async fn a_day_in_the_message_that_was_not_used_is_said() {
     let now = at(2026, 11, 16, 10, 0);
     // more than 60 days back: filed with the latest meeting
     let old = SAMPLE.replace("15.11.", "3.9.");
-    e.message(&room(), msg("$m1", "Anna", &old, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", &old, now), now)
+        .await
+        .unwrap();
     // a usable day
     let other = SAMPLE.replace("Hausplenum 15.11.", "Hausplenum 1.11.");
     e.message(&room(), msg("$m2", "Ben", &other, now), now)
-        .await;
-    let r = replies(e);
-    assert_eq!(r.len(), 2, "{r:?}");
+        .await
+        .unwrap();
+    // (what `!minutes` answers about each; the room hears nothing by itself)
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    let r = [receipt(e, NOV15, 0), receipt(e, "day:2026-11-01", 0)];
     assert!(r[0].contains("15 November 2026"), "{}", r[0]);
     assert!(
         r[0].contains("The day in the message (3.9.) was not used. Meant another meeting? Answer with `!minutes <day>`."),
@@ -432,27 +505,47 @@ async fn a_day_in_the_message_that_was_not_used_is_said() {
         r[0]
     );
     assert!(!r[1].contains("was not used"), "{}", r[1]);
+    // and the command's answer says it to who files such minutes with it
+    let late = msg(
+        "$m3",
+        "Cara",
+        &old.replace("Anna besorgt", "Cara besorgt"),
+        now,
+    );
+    let a = take_reply(e, &person("Cara"), "!minutes", late, now).await;
+    assert!(
+        a.contains("The day in the message (3.9.) was not used."),
+        "{a}"
+    );
 }
 
 #[tokio::test]
-async fn the_replies_say_when_a_meeting_has_several_minutes_messages() {
+async fn the_answer_says_when_a_meeting_has_several_minutes_messages() {
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    assert!(!replies(e)[0].contains("minutes messages"));
-    let part2 = "Protokoll Teil 2\nAufgabe: Ben fragt\nx\ny";
-    e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
+        .await
+        .unwrap();
+    assert!(!receipt(e, NOV15, 0).contains("minutes messages"));
+    // the second one filed with `!minutes`: its answer says there are two now
+    let part2 = msg(
+        "$m2",
+        "Ben",
+        "Protokoll Teil 2\nAufgabe: Ben fragt\nx\ny",
+        now,
+    );
+    let a = take_reply(e, &person("Ben"), "!minutes", part2, now).await;
     let line = "This meeting has 2 minutes messages; all of them are on the page. To replace an earlier one, delete it or answer it with `!minutes undo`.";
-    for reply in ["$re-0", "$re-1"] {
-        let shown = e.chat.shown(reply).unwrap();
-        assert!(shown.ends_with(line), "{reply}: {shown}");
-    }
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0)).await;
-    let shown = e.chat.shown("$re-1").unwrap();
-    assert!(!shown.contains("minutes messages"), "{shown}");
+    assert!(a.ends_with(line), "{a}");
+    assert!(receipt(e, NOV15, 0).ends_with(line));
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0))
+        .await
+        .unwrap();
+    let now_says = receipt(e, NOV15, 1);
+    assert!(!now_says.contains("minutes messages"), "{now_says}");
+    assert!(quiet(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -462,16 +555,16 @@ async fn minutes_without_a_meeting_are_filed_by_their_day() {
     pages_made(e).await;
     let now = at(2026, 11, 22, 18, 0);
     let body = "Minutes 20.11.\nA spontaneous meeting\nin the garden\nabout the party";
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     let c = copies(e);
     assert_eq!(c[0].title, "House plenum 2026-11-20");
     let minutes = e.wiki.by_title("House plenum: Minutes").unwrap();
     assert_eq!(c[0].parent_id.as_deref(), Some(minutes.id.as_str()));
-    assert!(
-        replies(e)[0].contains("by their day, Friday 20 November 2026"),
-        "{}",
-        replies(e)[0]
-    );
+    let r = receipt(e, "day:2026-11-20", 0);
+    assert!(r.contains("by their day, Friday 20 November 2026"), "{r}");
+    assert!(quiet(e) && admin_notes(e).is_empty());
     assert!(e.state.lock().await.minutes.plenums["house"]
         .filings
         .contains_key("day:2026-11-20"));
@@ -486,7 +579,7 @@ async fn undo_is_for_the_sender_the_taker_the_organizers_and_the_admins() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     let m1 = msg("$m1", "Anna", SAMPLE, now);
-    e.message(&room(), m1.clone(), now).await;
+    e.message(&room(), m1.clone(), now).await.unwrap();
     let later = at(2026, 11, 16, 10, 5);
     assert!(
         take_reply(e, &person("Ben"), "!minutes undo", m1.clone(), later)
@@ -502,9 +595,10 @@ async fn undo_is_for_the_sender_the_taker_the_organizers_and_the_admins() {
         assert!(a.starts_with("↩️"), "{who}: {a}");
         assert!(copies(e).is_empty(), "the section off the page");
         // taken again with !minutes as a reply
-        assert_eq!(
-            take_reply(e, &person("Ben"), "!minutes", m1.clone(), later).await,
-            ""
+        let a = take_reply(e, &person("Ben"), "!minutes", m1.clone(), later).await;
+        assert!(
+            a.starts_with("📥 Filed as the minutes of House plenum"),
+            "{a}"
         );
         assert_eq!(copies(e).len(), 1);
     }
@@ -520,14 +614,13 @@ async fn undo_is_for_the_sender_the_taker_the_organizers_and_the_admins() {
             Scope::Room,
         )
         .await;
-    assert!(a[0].starts_with("↩️"), "{a:?}");
+    assert!(a[0].text().starts_with("↩️"), "{a:?}");
     // taken off the meeting's page each time, which stays
     assert!(e.wiki.deleted.lock().unwrap().is_empty());
     assert!(e.wiki.by_title("House plenum 2026-11-15").is_some());
-    // each undo took the bot's mark off the message, each take put a new one on
-    assert_eq!(e.chat.unreacted.lock().unwrap().len(), 4);
-    assert_eq!(reactions(e), 4);
-    assert!(e.chat.shown("$re-0").unwrap().starts_with("↩️ Withdrawn"));
+    // all of it was said in the answers: the engine put nothing into the room by itself
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    assert!(receipt(e, NOV15, 0).starts_with("↩️ Withdrawn"));
 }
 
 #[tokio::test]
@@ -538,7 +631,8 @@ async fn switched_off_nothing_is_taken_and_the_commands_say_so() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let a = take_reply(
         e,
         &person("Ben"),
@@ -557,7 +651,7 @@ async fn switched_off_nothing_is_taken_and_the_commands_say_so() {
     )
     .await;
     assert!(a.contains("not switched on"), "{a}");
-    assert!(copies(e).is_empty() && replies(e).is_empty() && reactions(e) == 0);
+    assert!(copies(e).is_empty() && quiet(e) && admin_notes(e).is_empty());
     // !minutes alone is the overview, as before
     let cmd = crate::commands::parse_for("!minutes", &[]).unwrap();
     let a = e
@@ -570,7 +664,7 @@ async fn switched_off_nothing_is_taken_and_the_commands_say_so() {
             Scope::Room,
         )
         .await;
-    assert!(a[0].starts_with("📋 **House plenum**"), "{a:?}");
+    assert!(a[0].text().starts_with("📋 **House plenum**"), "{a:?}");
 }
 
 #[tokio::test]
@@ -593,7 +687,12 @@ async fn minutes_and_a_line_break_after_the_command() {
     let a = e
         .answer(&room(), &person("Anna"), cmd, origin, now, Scope::Room)
         .await;
-    assert!(a.is_empty(), "{a:?}");
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert!(
+        a[0].text()
+            .starts_with("📥 Filed as the minutes of House plenum"),
+        "{a:?}"
+    );
     assert_eq!(copies(e).len(), 1);
     assert!(copies(e)[0].text.contains("Beschluss: Räder ohne Schild"));
     assert!(!copies(e)[0].text.contains("!minutes"));
@@ -609,12 +708,22 @@ async fn several_plenums_in_a_room_go_by_the_first_line() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert!(copies(e).is_empty());
-    assert!(replies(e)[0].contains("which plenum"), "{:?}", replies(e));
+    // nobody is asked in the room: the admins hear that it was not filed, and how to file it
+    assert!(quiet(e));
+    let notes = admin_notes(e);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("several plenums") && notes[0].contains("`!minutes <key>`"),
+        "{}",
+        notes[0]
+    );
     let garden = SAMPLE.replace("Hausplenum", "Garden group");
     e.message(&room(), msg("$m2", "Anna", &garden, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(copies(e)[0].title, "Garden group 2026-11-15");
     let a = take_reply(
         e,
@@ -624,8 +733,12 @@ async fn several_plenums_in_a_room_go_by_the_first_line() {
         now,
     )
     .await;
-    assert_eq!(a, "");
+    assert!(
+        a.starts_with("📥 Filed as the minutes of House plenum"),
+        "{a}"
+    );
     assert_eq!(copies(e).len(), 2);
+    assert!(quiet(e) && admin_notes(e).len() == 1);
 }
 
 #[tokio::test]
@@ -637,10 +750,12 @@ async fn the_bot_and_keep_accounts_are_never_taken_by_themselves() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Plenum-bot", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.message(&room(), msg("$m2", "Calendar", SAMPLE, now), now)
-        .await;
-    assert!(copies(e).is_empty() && replies(e).is_empty());
+        .await
+        .unwrap();
+    assert!(copies(e).is_empty() && quiet(e) && admin_notes(e).is_empty());
     // someone may still file a keep account's message
     let a = take_reply(
         e,
@@ -650,7 +765,7 @@ async fn the_bot_and_keep_accounts_are_never_taken_by_themselves() {
         now,
     )
     .await;
-    assert_eq!(a, "");
+    assert!(a.starts_with("📥 Filed as"), "{a}");
     assert_eq!(copies(e).len(), 1);
 }
 
@@ -675,7 +790,8 @@ async fn an_edit_is_followed_and_only_the_senders_newer_ones() {
     pages_made(e).await;
     let posted = at(2026, 11, 16, 10, 12);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, posted), posted)
-        .await;
+        .await
+        .unwrap();
     let anna = person("Anna").id;
     let fixed = SAMPLE.replace("Werkzeugregal", "Werkzeugregal und Leiter");
     let edited = at(2026, 11, 16, 10, 40);
@@ -693,15 +809,9 @@ async fn an_edit_is_followed_and_only_the_senders_newer_ones() {
         "{}",
         c[0].text
     );
-    // the reply edited, nothing new
-    assert_eq!(replies(e).len(), 1);
-    assert_eq!(e.chat.edits.lock().unwrap().len(), 1);
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("Postponed (1): Werkzeugregal und Leiter"));
-    assert!(e.chat.pinged.lock().unwrap().is_empty());
+    // followed silently; what was read from the message is what it says now
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    assert!(receipt(e, NOV15, 0).contains("Postponed (1): Werkzeugregal und Leiter"));
     let writes = *e.wiki.writes.lock().unwrap();
 
     // another account's edit, and an older one: nothing
@@ -728,7 +838,7 @@ async fn an_edit_is_followed_and_only_the_senders_newer_ones() {
     .await;
     assert!(copies(e)[0].text.contains("und Leiter"));
     assert_eq!(*e.wiki.writes.lock().unwrap(), writes);
-    assert_eq!(e.chat.edits.lock().unwrap().len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
     // an edit that drops the keyword keeps it taken
     let later = at(2026, 11, 16, 12, 0);
     e.edited(
@@ -751,7 +861,8 @@ async fn minutes_as_a_reply_to_a_filed_message_follows_an_edit_the_bot_missed() 
     pages_made(e).await;
     let posted = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, posted), posted)
-        .await;
+        .await
+        .unwrap();
     // the message reads otherwise now (an edit the bot never saw)
     let now_reads = SAMPLE.replace("Werkzeugregal", "Werkzeugregal und Leiter");
     let later = at(2026, 11, 16, 11, 0);
@@ -767,12 +878,8 @@ async fn minutes_as_a_reply_to_a_filed_message_follows_an_edit_the_bot_missed() 
     let c = copies(e);
     assert_eq!(c.len(), 1);
     assert!(c[0].text.contains("und Leiter"), "{}", c[0].text);
-    assert_eq!(replies(e).len(), 1, "the reply edited, not a second one");
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("Postponed (1): Werkzeugregal und Leiter"));
+    assert!(quiet(e), "the answer says it, nothing else");
+    assert!(receipt(e, NOV15, 0).contains("Postponed (1): Werkzeugregal und Leiter"));
     {
         let st = e.state.lock().await;
         let f = &st.minutes.plenums["house"].filings[NOV15];
@@ -798,7 +905,8 @@ async fn an_edit_that_makes_minutes_takes_the_message() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", "Hausplenum gestern", now), now)
-        .await;
+        .await
+        .unwrap();
     assert!(copies(e).is_empty());
     let later = at(2026, 11, 16, 10, 5);
     e.edited(
@@ -813,10 +921,11 @@ async fn an_edit_that_makes_minutes_takes_the_message() {
     .await;
     assert_eq!(copies(e).len(), 1);
     assert_eq!(
-        e.chat.reactions.lock().unwrap()[0].1,
+        filing_of(e, NOV15).messages[0].event,
         "$m1",
         "the original's ID"
     );
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 fn filing_of(e: &Engine<FakeWiki, FakeChat>, key: &str) -> Filing {
@@ -830,7 +939,8 @@ async fn a_section_changed_in_the_wiki_keeps_its_lines_and_takes_the_messages_ed
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // Ben works on the section in the wiki: a line changed, one added
     edit_copy(e, |t| {
         *t = t.replacen("zu voll", "viel zu voll", 1);
@@ -862,16 +972,15 @@ async fn a_section_changed_in_the_wiki_keeps_its_lines_and_takes_the_messages_ed
         "{}",
         c[0].text
     );
-    // nobody is told twice and nothing is given up: the reply says the page is ahead (an
-    // edit, which pings nobody), and so does the section's notice
+    // nothing is given up and nobody is told in the room: the section's notice says the
+    // page is ahead, and so would the answer to `!minutes`
     let f = filing_of(e, NOV15);
     assert!(f.ahead && !f.adopted);
-    let r = replies(e);
-    assert_eq!(r.len(), 1, "{r:?}");
-    let shown = e.chat.shown("$re-0").unwrap();
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    let says = receipt(e, NOV15, 0);
     assert!(
-        shown.contains("Changed in the wiki since: the page is the current text"),
-        "{shown}"
+        says.contains("Changed in the wiki since: the page is the current text"),
+        "{says}"
     );
     assert!(
         c[0].text
@@ -893,7 +1002,8 @@ async fn an_edit_of_a_line_changed_in_the_wiki_is_not_applied_and_said_once() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_copy(e, |t| *t = t.replacen("im Januar", "im März (Ben)", 1));
     // Anna changes that very line, and another one
     let anna = person("Anna").id;
@@ -915,19 +1025,25 @@ async fn an_edit_of_a_line_changed_in_the_wiki_is_not_applied_and_said_once() {
         "the other change goes in: {}",
         c[0].text
     );
-    // said once, with the line, as a reply of its own (it needs someone to act)
-    let r = replies(e);
-    assert_eq!(r.len(), 2, "{r:?}");
-    assert!(r[1].starts_with("⚠️ Not carried into the wiki"), "{}", r[1]);
+    // said once, with the line, to the admins (it needs someone to act): not in the room
+    assert!(quiet(e));
+    let r = admin_notes(e);
+    assert_eq!(r.len(), 1, "{r:?}");
     assert!(
-        r[1].contains("> Beschluss: Räder ohne Schild kommen im Februar in die Werkstatt."),
+        r[0].starts_with("**House plenum**, minutes of 2026-11-15: https://wiki.test/doc/"),
         "{}",
-        r[1]
+        r[0]
+    );
+    assert!(r[0].contains("⚠️ Not carried into the wiki"), "{}", r[0]);
+    assert!(
+        r[0].contains("> Beschluss: Räder ohne Schild kommen im Februar in die Werkstatt."),
+        "{}",
+        r[0]
     );
     assert!(
-        !r[1].contains("15.12"),
+        !r[0].contains("15.12"),
         "only the lines not carried: {}",
-        r[1]
+        r[0]
     );
     // the same edit again (delivered twice), ticks, a restart's retry: nothing more
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
@@ -936,7 +1052,7 @@ async fn an_edit_of_a_line_changed_in_the_wiki_is_not_applied_and_said_once() {
     for min in 6..40 {
         e.tick(at(2026, 11, 16, 10, min)).await;
     }
-    assert_eq!(replies(e).len(), 2);
+    assert_eq!(admin_notes(e).len(), 1);
     assert_eq!(
         e.wiki.by_title("House plenum 2026-11-15").unwrap().text,
         page,
@@ -959,7 +1075,8 @@ async fn an_edit_of_a_line_changed_in_the_wiki_is_not_applied_and_said_once() {
         "{}",
         c[0].text
     );
-    assert_eq!(replies(e).len(), 2, "{:?}", replies(e));
+    assert_eq!(admin_notes(e).len(), 1, "{:?}", admin_notes(e));
+    assert!(quiet(e));
 }
 
 #[tokio::test]
@@ -997,13 +1114,10 @@ async fn a_change_in_the_wiki_is_noticed_without_an_event_and_reaches_the_lists(
         d.contains("im März") && d.contains("(updated 16 Nov 2026"),
         "{d}"
     );
-    // the thread says where the current text is (an edit of the reply: no new message)
-    assert_eq!(replies(e).len(), 1);
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("Changed in the wiki since"));
+    // the room hears nothing of it; who asks about the message is told where the current
+    // text is
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    assert!(receipt(e, NOV15, 0).contains("Changed in the wiki since"));
     // and the section's notice no longer lets the message pass for current; the line itself
     // was not touched
     let c = copies(e);
@@ -1032,7 +1146,7 @@ async fn a_change_in_the_wiki_is_noticed_without_an_event_and_reaches_the_lists(
         }
     }
     assert_eq!(*e.wiki.writes.lock().unwrap(), writes);
-    assert_eq!(replies(e).len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 #[tokio::test]
@@ -1042,7 +1156,8 @@ async fn a_save_in_the_wiki_between_the_bots_read_and_its_write_is_not_overwritt
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // Ben saves while the bot is between reading the page and writing the edit
     *e.wiki.race.lock().unwrap() = Some(("zu voll".to_owned(), "viel zu voll (Ben)".to_owned()));
     let anna = person("Anna").id;
@@ -1083,7 +1198,8 @@ async fn nothing_is_written_and_nothing_said_while_nothing_changes() {
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
     // the same message again (a sync that repeats), the same edit, hours of ticks
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let anna = person("Anna").id;
     e.edited(&room(), "$m1", &anna, "Anna", SAMPLE, now, now)
         .await;
@@ -1111,8 +1227,7 @@ async fn nothing_is_written_and_nothing_said_while_nothing_changes() {
         e.wiki.by_title("House plenum 2026-11-15").unwrap().text,
         page
     );
-    assert_eq!(replies(e).len(), 1);
-    assert_eq!(reactions(e), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
     let f = filing_of(e, NOV15);
     assert!(!f.ahead && !f.adopted && !f.pending);
 }
@@ -1125,7 +1240,8 @@ async fn a_write_whose_answer_was_lost_is_still_the_bots() {
         pages_made(e).await;
         let now = at(2026, 11, 16, 10, 0);
         e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-            .await;
+            .await
+            .unwrap();
         // the write lands, its answer (or the read after it) does not
         if read_back {
             *e.wiki.lose_read_back.lock().unwrap() = true;
@@ -1152,7 +1268,7 @@ async fn a_write_whose_answer_was_lost_is_still_the_bots() {
         let st = e.state.lock().await;
         assert!(!st.minutes.plenums["house"].filings[NOV15].adopted);
         drop(st);
-        assert!(!replies(e).iter().any(|r| r == ADOPTED), "{:?}", replies(e));
+        assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
     }
 }
 
@@ -1163,7 +1279,8 @@ async fn a_section_deleted_in_the_wiki_is_not_made_again() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // someone deletes the section from the page
     edit_page(e, "House plenum 2026-11-15", |t| {
         let r = page::chat_section(t).unwrap();
@@ -1193,7 +1310,8 @@ async fn a_page_archived_in_the_wiki_is_left_alone_and_followed_again_when_it_is
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let id = copies(e)[0].id.clone();
     {
         let mut docs = e.wiki.docs.lock().unwrap();
@@ -1212,20 +1330,27 @@ async fn a_page_archived_in_the_wiki_is_left_alone_and_followed_again_when_it_is
     assert!(doc_by_id(e, &id).unwrap().text.contains("im Januar"));
     let f = filing_of(e, NOV15);
     assert!(f.away && !f.adopted && !f.pending, "{f:?}");
-    assert_eq!(replies(e).iter().filter(|r| *r == AWAY).count(), 1);
+    // the admins hear, once, that the edit is not in the wiki; the room does not
+    let away = |e: &Engine<FakeWiki, FakeChat>| {
+        (admin_notes(e).iter())
+            .filter(|n| n.ends_with(AWAY))
+            .count()
+    };
+    assert_eq!(away(e), 1, "{:?}", admin_notes(e));
+    assert!(quiet(e));
     // the edit is what is read for the plenum's lists meanwhile (the meeting is still open)
     assert!(
         f.read.decisions.iter().any(|d| d.contains("im Februar")),
         "{:?}",
         f.read
     );
-    // nothing is tried while it is archived, and the thread is not told again
+    // nothing is tried while it is archived, and nobody is told again
     for min in 32..59 {
         let report = e.tick(at(2026, 11, 15, 22, min)).await;
         assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
     assert!(doc_by_id(e, &id).unwrap().text.contains("im Januar"));
-    assert_eq!(replies(e).iter().filter(|r| *r == AWAY).count(), 1);
+    assert_eq!(away(e), 1);
     // restored (an archive by mistake): the section follows its message again
     {
         let mut docs = e.wiki.docs.lock().unwrap();
@@ -1243,23 +1368,21 @@ async fn a_page_archived_in_the_wiki_is_left_alone_and_followed_again_when_it_is
     );
     let f = filing_of(e, NOV15);
     assert!(!f.away && !f.adopted && !f.ahead && !f.pending, "{f:?}");
-    assert!(!e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("archived or deleted"));
+    assert!(!receipt(e, NOV15, 0).contains("archived or deleted"));
+    assert!(quiet(e) && admin_notes(e).len() == 1);
 }
 
 #[tokio::test]
 async fn an_edit_while_the_page_is_archived_counts_for_the_lists_also_when_the_page_was_ahead() {
-    // the thread is told the edit still counts for the plenum's lists (AWAY); it must, also
+    // the admins are told the edit still counts for the plenum's lists (AWAY); it must, also
     // when people had changed the section before the page was archived
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_copy(e, |t| t.push_str("\n\nAdded in the wiki by Ben."));
     e.tick(at(2026, 11, 15, 22, 20)).await;
     assert!(filing_of(e, NOV15).ahead);
@@ -1277,7 +1400,8 @@ async fn an_edit_while_the_page_is_archived_counts_for_the_lists_also_when_the_p
     e.tick(at(2026, 11, 15, 22, 31)).await;
     let f = filing_of(e, NOV15);
     assert!(f.away, "{f:?}");
-    assert_eq!(replies(e).iter().filter(|r| *r == AWAY).count(), 1);
+    let notes = admin_notes(e);
+    assert_eq!(notes.iter().filter(|n| n.ends_with(AWAY)).count(), 1);
     assert!(
         f.read.decisions.iter().any(|d| d.contains("im Februar")),
         "{:?}",
@@ -1304,22 +1428,26 @@ async fn a_deleted_message_is_withdrawn() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let part2 = "Protokoll Teil 2\nAufgabe: Ben fragt\nx\ny";
-    e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
+    e.message(&room(), msg("$m2", "Ben", part2, now), now)
+        .await
+        .unwrap();
     assert_eq!(copies(e).len(), 1);
-    e.redacted(&room(), "$m2", now).await;
+    e.redacted(&room(), "$m2", now).await.unwrap();
     let c = copies(e);
     assert_eq!(c.len(), 1, "still there for the first message");
     assert!(!c[0].text.contains("Teil 2"), "{}", c[0].text);
-    assert!(e.chat.shown("$re-1").unwrap().starts_with("↩️ Withdrawn"));
-    e.redacted(&room(), "$m1", now).await;
+    assert!(receipt(e, NOV15, 1).starts_with("↩️ Withdrawn"));
+    e.redacted(&room(), "$m1", now).await.unwrap();
     assert!(copies(e).is_empty(), "off the page");
     assert!(e.wiki.deleted.lock().unwrap().is_empty(), "the page stays");
-    assert!(e.chat.shown("$re-0").unwrap().starts_with("↩️ Withdrawn"));
+    assert!(receipt(e, NOV15, 0).starts_with("↩️ Withdrawn"));
     // a deletion of something else changes nothing
-    e.redacted(&room(), "$other", now).await;
-    assert_eq!(replies(e).len(), 2);
+    e.redacted(&room(), "$other", now).await.unwrap();
+    // nothing of it was said anywhere: the page shows it
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 /// Minutes filed after an empty close (their decisions are in the lists at once), then
@@ -1333,7 +1461,8 @@ async fn late_minutes_changed_in_the_wiki(change: impl FnOnce(&mut Doc, &mut boo
     e.tick(at(2026, 11, 16, 9, 1)).await;
     let now = at(2026, 11, 16, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(e.state.lock().await.plenums["house"].decisions.len(), 1);
     {
         let mut docs = e.wiki.docs.lock().unwrap();
@@ -1345,7 +1474,8 @@ async fn late_minutes_changed_in_the_wiki(change: impl FnOnce(&mut Doc, &mut boo
     t
 }
 
-/// The withdrawal took the decisions out of the lists and said so in the thread.
+/// The withdrawal took the decisions out of the lists, silently (the decision list in the
+/// wiki says it).
 async fn withdrawn_from_the_lists(e: &Engine<FakeWiki, FakeChat>) {
     let st = e.state.lock().await;
     let ps = &st.plenums["house"];
@@ -1356,7 +1486,8 @@ async fn withdrawn_from_the_lists(e: &Engine<FakeWiki, FakeChat>) {
     drop(st);
     let d = e.wiki.by_title("House plenum: Decisions").unwrap().text;
     assert!(d.contains("(withdrawn 16 Nov 2026, "), "{d}");
-    assert!(e.chat.shown("$re-0").unwrap().starts_with("↩️ Withdrawn"));
+    assert!(receipt(e, NOV15, 0).starts_with("↩️ Withdrawn"));
+    assert!(quiet(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -1374,7 +1505,9 @@ async fn the_lines_people_wrote_in_a_section_stay_when_its_message_is_deleted() 
     })
     .await;
     let e = &t.engine;
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0))
+        .await
+        .unwrap();
     let report = e.tick(at(2026, 11, 16, 13, 1)).await;
     assert!(report.failed.is_empty() && report.unavailable.is_empty());
     // what the sender took back in Matrix is off the page; the line a person added and the
@@ -1401,11 +1534,8 @@ async fn the_lines_people_wrote_in_a_section_stay_when_its_message_is_deleted() 
     assert!(!page.contains(page::SECTION_MARK), "{page}");
     assert!(e.wiki.deleted.lock().unwrap().is_empty());
     withdrawn_from_the_lists(e).await;
-    // the thread says the text is still in the wiki
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
+    // who asks about the message is told the text is still in the wiki
+    assert!(receipt(e, NOV15, 0)
         .contains("The lines people changed or added on the wiki page are kept there"));
 }
 
@@ -1438,7 +1568,9 @@ async fn minutes_withdrawn_while_their_page_is_archived_come_off_it_when_it_is_b
     let t = late_minutes_changed_in_the_wiki(|d, _| d.archived = true).await;
     let e = &t.engine;
     let id = copies(e)[0].id.clone();
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0))
+        .await
+        .unwrap();
     let report = e.tick(at(2026, 11, 16, 13, 1)).await;
     assert!(report.failed.is_empty() && report.unavailable.is_empty());
     assert_eq!(copies(e).len(), 1, "left as it is while archived");
@@ -1470,7 +1602,9 @@ async fn minutes_withdrawn_while_their_page_is_archived_come_off_it_when_it_is_b
 async fn a_page_trashed_in_the_wiki_is_not_deleted_again() {
     let t = late_minutes_changed_in_the_wiki(|_, del| *del = true).await;
     let e = &t.engine;
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0))
+        .await
+        .unwrap();
     let report = e.tick(at(2026, 11, 16, 13, 1)).await;
     assert!(report.failed.is_empty() && report.unavailable.is_empty());
     assert!(
@@ -1503,57 +1637,32 @@ async fn top(e: &Engine<FakeWiki, FakeChat>, text: &str, now: DateTime<Utc>) {
 const NOV15: &str = "house#2026-11-15";
 
 #[tokio::test]
-async fn an_empty_page_waits_for_minutes_with_one_nudge_then_closes_as_before() {
-    for quiet in [false, true] {
-        let mut p = plenum("house", "House plenum", "!house:example.org");
-        if quiet {
-            p.messages = Messages::Quiet;
-        }
-        let t = setup(vec![p]);
-        let e = &t.engine;
-        pages_made(e).await;
-        e.tick(at(2026, 11, 16, 9, 0)).await; // 12 hours after the end
-        e.tick(at(2026, 11, 16, 9, 1)).await;
-        assert!(!closed(e, NOV15), "waits");
-        let reads = *e.wiki.writes.lock().unwrap();
-        e.tick(at(2026, 11, 17, 20, 59)).await;
-        let nudges = |e: &Engine<FakeWiki, FakeChat>| {
-            e.chat
-                .kinds()
-                .iter()
-                .filter(|k| **k == Notice::MinutesMissing)
-                .count()
-        };
-        assert_eq!(nudges(e), 0);
-        e.tick(at(2026, 11, 17, 21, 0)).await; // two days after the end
-        e.tick(at(2026, 11, 18, 21, 0)).await;
-        assert_eq!(nudges(e), if quiet { 0 } else { 1 }, "quiet {quiet}");
-        if !quiet {
-            let text = e.chat.texts().last().unwrap().clone();
-            assert!(
-                text.starts_with(
-                    "📝 No minutes for **House plenum** on Sunday, 15 November 2026 at 19:00 yet"
-                ),
-                "{text}"
-            );
-            assert!(text.contains("https://wiki.test/doc/house-plenum-2026-11-15"));
-        }
-        assert_eq!(
-            *e.wiki.writes.lock().unwrap(),
-            reads,
-            "waiting writes nothing"
-        );
-        e.tick(at(2026, 11, 22, 20, 59)).await;
-        assert!(!closed(e, NOV15));
-        e.tick(at(2026, 11, 22, 21, 0)).await; // seven days: the result box
-        e.tick(at(2026, 11, 22, 21, 1)).await; // closed empty, as before
-        assert!(closed(e, NOV15));
-        if !quiet {
-            // full: the (empty) page as the minutes message
-            let last = e.chat.texts().last().unwrap().clone();
-            assert!(last.starts_with("📋 **Minutes of House plenum**"), "{last}");
-        }
+async fn an_empty_page_waits_for_minutes_in_silence_then_closes_as_before() {
+    let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
+    let e = &t.engine;
+    pages_made(e).await;
+    e.tick(at(2026, 11, 16, 9, 0)).await; // 12 hours after the end
+    e.tick(at(2026, 11, 16, 9, 1)).await;
+    assert!(!closed(e, NOV15), "waits");
+    let reads = *e.wiki.writes.lock().unwrap();
+    // two days after the end and on: the room is not asked for the minutes
+    for (day, hour, min) in [(17, 20, 59), (17, 21, 0), (18, 21, 0), (20, 12, 0)] {
+        e.tick(at(2026, 11, day, hour, min)).await;
     }
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
+    assert_eq!(
+        *e.wiki.writes.lock().unwrap(),
+        reads,
+        "waiting writes nothing"
+    );
+    e.tick(at(2026, 11, 22, 20, 59)).await;
+    assert!(!closed(e, NOV15));
+    e.tick(at(2026, 11, 22, 21, 0)).await; // seven days: the result box
+    e.tick(at(2026, 11, 22, 21, 1)).await; // closed empty, as before
+    assert!(closed(e, NOV15));
+    // and the close says nothing in the room either
+    assert!(quiet(e), "{:?}", e.chat.texts());
 }
 
 #[tokio::test]
@@ -1586,11 +1695,11 @@ async fn minutes_after_the_end_close_the_meeting_with_them() {
     edit_page(e, "House plenum 2026-11-15", |t| {
         t.push_str("\n- [ ] Ben: Tonne kaufen\n")
     });
-    let texts_before = e.chat.texts().len();
     let now = at(2026, 11, 15, 22, 0); // after the end, before the closing time
     let body = format!("{SAMPLE}\nVertagt: Kellerlicht");
     e.message(&room(), msg("$m1", "Anna", &body, now), now)
-        .await;
+        .await
+        .unwrap();
     assert!(!closed(e, NOV15));
     // an hour without a change first: the usual typo edits still reach the page
     e.tick(at(2026, 11, 15, 22, 1)).await;
@@ -1611,19 +1720,11 @@ async fn minutes_after_the_end_close_the_meeting_with_them() {
         page.text
     );
     assert!(!page.text.contains("Chat minutes as of"), "{}", page.text);
-    assert!(
-        page.text.contains("📝 In the chat minutes: Garten"),
-        "{}",
-        page.text
-    );
-    assert!(
-        page.text
-            .contains("⏭️ On the next page: Werkzeugregal (postponed), Kellerlicht (postponed)"),
-        "{}",
-        page.text
-    );
-    assert!(
-        page.text.contains("✅ Decided: Räder ohne Schild"),
+    // the box has the decision, and only that: not the task, not what was postponed, not
+    // the topics nobody got to
+    assert_eq!(
+        &page.text[page::box_range(&page.text).unwrap()],
+        ":::success\n**Result of the plenum**\n\n- ✅ Räder ohne Schild kommen im Januar in die Werkstatt.\n:::",
         "{}",
         page.text
     );
@@ -1646,9 +1747,8 @@ async fn minutes_after_the_end_close_the_meeting_with_them() {
         let headings: Vec<&str> = ps.open_topics.iter().map(|t| t.heading.as_str()).collect();
         assert_eq!(headings, ["### Werkzeugregal", "### Kellerlicht"]);
     }
-    // nothing more in the room: the minutes are there already
-    assert_eq!(e.chat.texts().len(), texts_before);
-    assert!(!e.chat.kinds().contains(&Notice::Summary));
+    // nothing in the room: not for the filing, not for the close
+    assert!(quiet(e), "{:?}", e.chat.texts());
     // the next page has only the postponed topics
     e.tick(at(2026, 11, 28, 19, 0)).await;
     let next = e.wiki.by_title("House plenum 2026-12-01").unwrap();
@@ -1680,12 +1780,14 @@ async fn the_box_of_a_closed_page_follows_its_late_minutes_unless_people_changed
         page[range].to_owned()
     };
     let g = glance(e);
-    assert!(!g.contains("Nothing was written down"), "{g}");
     assert!(
-        g.contains("Räder ohne Schild kommen im Januar in die Werkstatt."),
+        g.contains("- ✅ Räder ohne Schild kommen im Januar in die Werkstatt."),
         "{g}"
     );
-    assert!(g.contains("Anna besorgt Schilder"), "{g}");
+    assert!(
+        !g.contains("Anna besorgt Schilder"),
+        "a task is no decision: {g}"
+    );
     // an edit of the message: the box follows (one box, never two)
     let anna = person("Anna").id;
     let body = SAMPLE.replace("im Januar", "im Februar");
@@ -1720,18 +1822,34 @@ async fn the_box_of_a_closed_page_follows_its_late_minutes_unless_people_changed
         decisions_of(e),
         ["Räder ohne Schild kommen im April in die Werkstatt."]
     );
+    // the admins hear of it once (nobody in the room does); more changes say no more
+    let body = SAMPLE.replace("im Januar", "im Mai");
+    let at3 = at(2026, 11, 16, 12, 30);
+    e.edited(&room(), "$m1", &anna, "Anna", &body, at3, at3)
+        .await;
+    assert!(glance(e).contains("im Februar (siehe Aushang)"));
+    let notes = admin_notes(e);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("up to date no longer: someone changed it"),
+        "{notes:?}"
+    );
+    assert!(quiet(e));
 }
 
 #[tokio::test]
 async fn the_box_of_a_closed_page_is_as_before_when_its_late_minutes_are_withdrawn() {
     let t = late_minutes_changed_in_the_wiki(|_, _| {}).await;
     let e = &t.engine;
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 13, 0))
+        .await
+        .unwrap();
+    // no decision any more: no box, and its place is kept for one
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
-    let g = &page[page::box_range(&page).unwrap()];
+    assert!(page::box_range(&page).is_none(), "{page}");
     assert!(
-        g.contains("Nothing was written down") && !g.contains("Räder"),
-        "{g}"
+        page.contains(page::RESULT_MARKER) && !page.contains("Räder"),
+        "{page}"
     );
     assert!(copies(e).is_empty());
     withdrawn_from_the_lists(e).await;
@@ -1744,7 +1862,8 @@ async fn a_close_reads_the_section_as_the_wiki_has_it() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0); // after the end, before the closing time
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // Ben corrects the decision on the page and adds a task, a minute before the close
     e.tick(at(2026, 11, 15, 22, 30)).await;
     edit_copy(e, |t| {
@@ -1778,17 +1897,13 @@ async fn a_close_reads_the_section_as_the_wiki_has_it() {
     );
     let d = e.wiki.by_title("House plenum: Decisions").unwrap().text;
     assert!(d.contains("im März") && !d.contains("im Januar"), "{d}");
-    // the thread and the section's notice say where the current text is; nothing more
-    // changes after that
+    // the section's notice says where the current text is (the room hears nothing of it);
+    // nothing more changes after that
     for min in 2..20 {
         e.tick(at(2026, 11, 15, 23, min)).await;
     }
-    assert_eq!(replies(e).len(), 1);
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("Changed in the wiki since"));
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    assert!(receipt(e, NOV15, 0).contains("Changed in the wiki since"));
     let f = filing_of(e, NOV15);
     assert!(f.ahead && !f.adopted && !f.pending);
     assert!(copies(e)[0].text.contains("changed here since"));
@@ -1807,7 +1922,8 @@ async fn a_section_dissolved_in_the_wiki_is_the_pages_own_text() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // someone takes the notice away and works the text into the page
     edit_page(e, "House plenum 2026-11-15", |t| {
         let s = page::chat_section(t).unwrap();
@@ -1817,23 +1933,28 @@ async fn a_section_dissolved_in_the_wiki_is_the_pages_own_text() {
     e.tick(at(2026, 11, 15, 22, 20)).await;
     let f = filing_of(e, NOV15);
     assert!(f.adopted && !f.pending, "{f:?}");
-    // nobody is pinged; the reply says the page is the minutes now
-    assert_eq!(replies(e).len(), 1);
-    let shown = e.chat.shown("$re-0").unwrap();
+    // nobody is told while nothing is lost; who asks is told the page is the minutes now
+    assert!(quiet(e) && admin_notes(e).is_empty());
+    let says = receipt(e, NOV15, 0);
     assert!(
-        shown.contains("no section of the wiki page any more"),
-        "{shown}"
+        says.contains("no section of the wiki page any more"),
+        "{says}"
     );
-    // an edit of the message no longer reaches the wiki: said once, as a reply
+    // an edit of the message no longer reaches the wiki: the admins hear it, once
     let anna = person("Anna").id;
     for min in [30, 31] {
         let at = at(2026, 11, 15, 22, min);
         let body = format!("{SAMPLE}\nNachtrag {min}");
         e.edited(&room(), "$m1", &anna, "Anna", &body, at, at).await;
     }
-    let r = replies(e);
-    assert_eq!(r.len(), 2, "{r:?}");
-    assert_eq!(r[1], ADOPTED);
+    let r = admin_notes(e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(
+        r[0].starts_with("**House plenum**, minutes of 2026-11-15") && r[0].ends_with(ADOPTED),
+        "{}",
+        r[0]
+    );
+    assert!(quiet(e));
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
     assert!(
         !page.contains("Nachtrag") && page.contains("im März"),
@@ -1865,13 +1986,14 @@ async fn minutes_of_a_meeting_whose_page_is_archived_get_a_page_of_their_day() {
     }
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let c = copies(e);
     assert_eq!(c.len(), 1, "{c:?}");
     assert!(!c[0].archived && c[0].text.contains("Beschluss: Räder"));
     let f = filing_of(e, NOV15);
     assert!(f.created && f.day_page && !f.adopted, "{f:?}");
-    assert_eq!(replies(e).len(), 1);
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 #[tokio::test]
@@ -1881,9 +2003,12 @@ async fn several_messages_and_the_wiki_each_change_their_own_lines() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let part2 = "Protokoll Teil 2\nAufgabe: Ben fragt den Hausmeister\nBeschluss: Der Keller wird gestrichen";
-    e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
+    e.message(&room(), msg("$m2", "Ben", part2, now), now)
+        .await
+        .unwrap();
     // the wiki changes a line of the first message's part
     edit_copy(e, |t| *t = t.replacen("im Januar", "im März", 1));
     // the second message is edited, then the first one elsewhere
@@ -1902,11 +2027,11 @@ async fn several_messages_and_the_wiki_each_change_their_own_lines() {
         assert!(c[0].text.contains(want), "{want}: {}", c[0].text);
     }
     assert!(!c[0].text.contains("im Januar") && !c[0].text.contains("bis 30.11."));
-    assert_eq!(
-        replies(e).len(),
-        2,
-        "one reply each, nothing more: {:?}",
-        replies(e)
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    assert!(
+        admin_notes(e).is_empty(),
+        "nothing was left out: {:?}",
+        admin_notes(e)
     );
     // read: each message's lines, with the wiki's change
     let f = filing_of(e, NOV15);
@@ -1926,7 +2051,9 @@ async fn several_messages_and_the_wiki_each_change_their_own_lines() {
     );
     // the first message is withdrawn: its part comes out of the section; the line a person
     // changed in the wiki stays on the page, under the withdrawn notice, and counts no more
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0))
+        .await
+        .unwrap();
     let c = copies(e);
     assert_eq!(c.len(), 1, "the second message's section stays");
     let section = nov15_body(e);
@@ -1958,8 +2085,10 @@ async fn several_messages_and_the_wiki_each_change_their_own_lines() {
     assert!(!f.ahead && !f.adopted && f.skipped.is_empty(), "{f:?}");
     assert_eq!(f.read.decisions, ["Der Keller wird gestrichen (weiß)"]);
     assert_eq!(f.read.tasks, ["Ben fragt den Hausmeister"]);
-    // the thread of the withdrawn message says what stayed; the other's says nothing of it
-    let shown = |i: usize| e.chat.shown(&format!("$re-{i}")).unwrap();
+    // who asks about the withdrawn message is told what stayed; about the other, nothing
+    // of it
+    let shown = |i: usize| receipt(e, NOV15, i);
+    assert!(quiet(e) && admin_notes(e).is_empty());
     assert!(
         shown(0).starts_with("↩️ Withdrawn")
             && shown(0).contains("The lines people changed or added on the wiki page are kept"),
@@ -1994,13 +2123,18 @@ async fn one_of_several_messages_withdrawn_takes_its_untouched_part_away_whole()
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let part2 = "Protokoll Teil 2\nAufgabe: Ben fragt den Hausmeister\nBeschluss: Der Keller wird gestrichen";
-    e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
+    e.message(&room(), msg("$m2", "Ben", part2, now), now)
+        .await
+        .unwrap();
     // a person adds a line in the second message's part and changes none of the first's
     edit_copy(e, |t| t.push_str("\n\nCara: die Farbe ist im Keller."));
     // the second (last) message is withdrawn
-    e.redacted(&room(), "$m2", at(2026, 11, 16, 11, 0)).await;
+    e.redacted(&room(), "$m2", at(2026, 11, 16, 11, 0))
+        .await
+        .unwrap();
     let section = nov15_body(e);
     assert!(
         section.contains("Beschluss: Räder ohne Schild"),
@@ -2032,9 +2166,14 @@ async fn one_of_several_messages_withdrawn_takes_its_untouched_part_away_whole()
     let e = &t.engine;
     pages_made(e).await;
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    e.message(&room(), msg("$m2", "Ben", part2, now), now).await;
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0)).await;
+        .await
+        .unwrap();
+    e.message(&room(), msg("$m2", "Ben", part2, now), now)
+        .await
+        .unwrap();
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0))
+        .await
+        .unwrap();
     let page = nov15_page(e);
     assert!(page::withdrawn_section(&page).is_none(), "{page}");
     assert!(!page.contains(minutes::WITHDRAWN_LINE), "{page}");
@@ -2043,7 +2182,8 @@ async fn one_of_several_messages_withdrawn_takes_its_untouched_part_away_whole()
         section,
         "Protokoll Teil 2\n\nAufgabe: Ben fragt den Hausmeister\n\nBeschluss: Der Keller wird gestrichen"
     );
-    assert!(!e.chat.shown("$re-0").unwrap().contains("kept"));
+    assert!(!receipt(e, NOV15, 0).contains("kept"));
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 #[tokio::test]
@@ -2053,7 +2193,8 @@ async fn a_meeting_closed_without_its_page_still_lists_its_chat_minutes() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     {
         let mut docs = e.wiki.docs.lock().unwrap();
         let (_, del) = (docs.iter_mut())
@@ -2080,7 +2221,8 @@ async fn an_edit_within_the_hour_starts_it_again_and_reaches_the_box() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let edited = SAMPLE.replace("im Januar", "im Februar");
     let at1 = at(2026, 11, 15, 22, 30);
     e.edited(
@@ -2101,7 +2243,7 @@ async fn an_edit_within_the_hour_starts_it_again_and_reaches_the_box() {
     assert!(closed(e, NOV15));
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
     assert!(
-        page.contains("✅ Decided: Räder ohne Schild kommen im Februar"),
+        page.contains("- ✅ Räder ohne Schild kommen im Februar"),
         "{page}"
     );
     assert!(!page.contains("im Januar"), "{page}");
@@ -2116,7 +2258,7 @@ async fn undo_within_the_hour_keeps_the_meeting_open_with_its_topics() {
     top(e, "Garten", at(2026, 11, 13, 10, 0)).await;
     let now = at(2026, 11, 15, 22, 0);
     let m1 = msg("$m1", "Anna", SAMPLE, now);
-    e.message(&room(), m1.clone(), now).await;
+    e.message(&room(), m1.clone(), now).await.unwrap();
     e.tick(at(2026, 11, 15, 22, 1)).await;
     e.tick(at(2026, 11, 15, 22, 2)).await;
     let a = take_reply(
@@ -2153,7 +2295,8 @@ async fn minutes_done_closes_at_once() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let cmd = crate::commands::parse_for("!minutes done", &[]).unwrap();
     let a = e
         .command(&room(), &person("Anna"), cmd, at(2026, 11, 15, 22, 5))
@@ -2172,13 +2315,14 @@ async fn the_room_failing_after_the_hour_closes_with_what_was_read() {
     *e.chat.fail.lock().unwrap() = true;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(copies(e).len(), 1);
     e.tick(at(2026, 11, 15, 23, 0)).await;
     e.tick(at(2026, 11, 15, 23, 1)).await;
     assert!(closed(e, NOV15));
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
-    assert!(page.contains("✅ Decided: Räder ohne Schild"), "{page}");
+    assert!(page.contains("- ✅ Räder ohne Schild"), "{page}");
 }
 
 #[tokio::test]
@@ -2188,7 +2332,9 @@ async fn who_was_there_and_who_wrote_is_on_no_page() {
     pages_made(e).await;
     let text = "Protokoll Hausplenum 15.11.\nAnwesend:\n- Anna\n- Ben\nEntschuldigt: Cara\nModeration: Anna\nProtokollantin: Ben\n\nFahrradkeller: zu voll.\nBeschluss: Räder ohne Schild kommen im Januar in die Werkstatt.\nAufgabe: Anna besorgt Schilder bis 30.11.";
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", text, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", text, now), now)
+        .await
+        .unwrap();
     assert_eq!(
         nov15_body(e),
         "Fahrradkeller: zu voll.\n\nBeschluss: Räder ohne Schild kommen im Januar in die Werkstatt.\n\nAufgabe: Anna besorgt Schilder bis 30.11."
@@ -2293,7 +2439,8 @@ async fn late_minutes_and_their_edits_reach_the_lists_after_an_empty_close() {
     assert!(closed(e, NOV15));
     let now = at(2026, 11, 16, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.tick(at(2026, 11, 16, 12, 1)).await;
     let decisions =
         |e: &Engine<FakeWiki, FakeChat>| e.wiki.by_title("House plenum: Decisions").unwrap().text;
@@ -2368,7 +2515,9 @@ async fn late_minutes_and_their_edits_reach_the_lists_after_an_empty_close() {
     e.tick(at(2026, 11, 16, 14, 30)).await;
     assert!(e.state.lock().await.plenums["house"].open_tasks.is_empty());
     // withdrawn: the decisions and tasks leave again, the list says so
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 15, 0)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 15, 0))
+        .await
+        .unwrap();
     let st = e.state.lock().await;
     let ps = &st.plenums["house"];
     assert!(ps.decisions.is_empty() && ps.open_tasks.is_empty());
@@ -2423,7 +2572,8 @@ async fn a_save_that_stops_after_the_state_keeps_the_lists_ahead_of_the_minutes(
     let now = at(2026, 11, 17, 12, 0);
     (t.engine)
         .message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // the new task goes onto the next page, and the save after it stops at its second
     // file
     let settings = crate::state::settings_path(&t.dir.path().join("state.json"));
@@ -2463,7 +2613,9 @@ async fn a_done_line_closes_a_task_for_the_pages_open_then_and_no_later_one() {
     next_page_open_while_nov15_waits(e).await;
     let now = at(2026, 11, 17, 12, 0);
     let body = "Protokoll 15.11.\nAnwesend: alle\n- [x] Ben: Tonne kaufen\nNichts weiter.";
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     for minute in 0..3 {
         e.tick(at(2026, 11, 17, 14, minute)).await;
     }
@@ -2503,7 +2655,8 @@ async fn a_task_ticked_on_the_waiting_page_is_not_opened_again_by_the_next_one()
     });
     let now = at(2026, 11, 17, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     for minute in 0..3 {
         e.tick(at(2026, 11, 17, 14, minute)).await;
     }
@@ -2527,7 +2680,8 @@ async fn a_task_ticked_on_the_open_next_page_is_not_added_again() {
     });
     let now = at(2026, 11, 17, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     for minute in 0..3 {
         e.tick(at(2026, 11, 17, 14, minute)).await;
     }
@@ -2555,7 +2709,8 @@ async fn an_archived_next_page_is_skipped_like_a_deleted_one() {
     }
     let now = at(2026, 11, 17, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     for minute in 0..3 {
         e.tick(at(2026, 11, 17, 14, minute)).await;
     }
@@ -2593,7 +2748,8 @@ async fn tasks_of_late_minutes_go_onto_the_open_next_page_and_outlive_its_close(
     assert!(!next().contains("Anna besorgt Schilder"));
     let now = at(2026, 11, 17, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let line = "- [ ] Anna besorgt Schilder bis 30.11. (since 15 Nov 2026)";
     assert_eq!(next().matches(line).count(), 1, "{}", next());
     // filed again (an edit that keeps the task): not a second time
@@ -2628,7 +2784,9 @@ async fn tasks_of_minutes_filed_by_a_later_day_stay_when_an_earlier_meeting_clos
     // the meeting of the 15th waits for its minutes; a spontaneous meeting on the 17th
     let body = "Minutes 17.11.\nPresent: Anna, Ben\nIn the yard.\nTask: Ben mends the gate";
     let now = at(2026, 11, 17, 20, 0);
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     let st = e.state.lock().await;
     assert!(st.minutes.plenums["house"]
         .filings
@@ -2660,7 +2818,9 @@ async fn a_name_as_a_done_line_closes_no_task() {
     }
     let body = "Minutes 13.11.\nPresent: Anna\nIn the yard.\nNothing else.\nDone: Anna";
     let now = at(2026, 11, 13, 20, 0);
-    e.message(&room(), msg("$m1", "Ben", body, now), now).await;
+    e.message(&room(), msg("$m1", "Ben", body, now), now)
+        .await
+        .unwrap();
     assert_eq!(open_tasks(&*e.state.lock().await).len(), 2);
     // the task's own words close it, and only it
     let named = body.replace("Done: Anna", "Done: Anna: call the landlord");
@@ -2675,7 +2835,7 @@ async fn a_name_as_a_done_line_closes_no_task() {
 }
 
 #[tokio::test]
-async fn a_confidential_meetings_reply_has_no_wiki_link() {
+async fn a_confidential_meetings_answer_has_no_wiki_link() {
     let t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     let e = &t.engine;
     pages_made(e).await;
@@ -2685,15 +2845,20 @@ async fn a_confidential_meetings_reply_has_no_wiki_link() {
         .await;
     assert!(a.starts_with("🔒"), "{a}");
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    let r = replies(e);
+    let a = take_reply(
+        e,
+        &person("Anna"),
+        "!minutes",
+        msg("$m1", "Anna", SAMPLE, now),
+        now,
+    )
+    .await;
     assert!(
-        r[0].starts_with("📥 Filed as the minutes of House plenum") && !r[0].contains("https://"),
-        "{}",
-        r[0]
+        a.starts_with("📥 Filed as the minutes of House plenum") && !a.contains("https://"),
+        "{a}"
     );
     assert_eq!(copies(e).len(), 1, "the wiki has it as always");
+    assert!(quiet(e) && admin_notes(e).is_empty());
 }
 
 #[tokio::test]
@@ -2703,7 +2868,8 @@ async fn the_section_follows_its_meeting_when_it_moves() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 19, 30);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // moved (still to come in the calendar's eyes: a day later)
     {
         let mut st = e.state.lock().await;
@@ -2722,274 +2888,58 @@ async fn the_section_follows_its_meeting_when_it_moves() {
     );
 }
 
-fn ben_is_known(e: &Engine<FakeWiki, FakeChat>) {
-    use mxbot_common::directory::{People, Person};
-    let house: OwnedUserId = "@ben:example.org".try_into().unwrap();
-    e.set_people(&People::new(vec![Person {
-        id: "u-ben".into(),
-        username: "ben".into(),
-        name: "Ben Berg".into(),
-        email: None,
-        active: true,
-        groups: Default::default(),
-        stay_until: None,
-        matrix: mxbot_common::directory::Matrix {
-            house,
-            linked: Vec::new(),
-            preferred: None,
-        },
-    }]));
-}
-
 const ROOM: &str = "!house:example.org";
 
+/// A close puts nothing into the room, whatever the meeting's publication and however long
+/// its minutes: no minutes message, no summary, no pin, and no line on the page about any of
+/// it. What was decided is in the plenum's lists in the wiki.
 #[tokio::test]
-async fn wiki_minutes_in_full_are_one_message_and_pinned() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    ben_is_known(e);
-    // a pin of someone else's stays
-    e.chat
-        .room_pins
-        .lock()
-        .unwrap()
-        .push((ROOM.into(), "$someones".into()));
-    pages_made(e).await;
-    top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
-    top(e, "Garden", at(2026, 11, 13, 10, 0)).await;
-    edit_page(e, "House plenum 2026-11-15", |t| {
-        *t = t.replacen("\n**Outcome**", "\n**Outcome**\n\nyellow ones\n\nDecision: We buy yellow bins.\n\n- [ ] @[Ben Berg](mention://m1/user/u1): order them", 1);
-    });
-    e.tick(at(2026, 11, 16, 9, 0)).await;
-    e.tick(at(2026, 11, 16, 9, 1)).await;
-    assert!(closed(e, NOV15));
-    let texts = e.chat.texts();
-    let last = texts.last().unwrap();
-    assert!(
-        last.starts_with(
-            "📋 **Minutes of House plenum**, Sunday, 15 November 2026 at 19:00\n\n**Bins**"
-        ),
-        "{last}"
-    );
-    assert!(last.contains("**Bins**\n- yellow ones\n- Decision: We buy yellow bins.\n- ☐ [Ben Berg](https://matrix.to/#/@ben:example.org): order them"), "{last}");
-    assert!(
-        last.contains("**Garden** (on the next page)") && last.contains("**Postponed:** Garden")
-    );
-    assert!(last.contains("**Open tasks**"));
-    assert!(last.ends_with("The page: https://wiki.test/doc/house-plenum-2026-11-15"));
-    // the page says when it went into the room, in local time, and links the message, once
-    let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
-    assert_eq!(page.matches("📤 Posted in Matrix").count(), 1, "{page}");
-    assert!(
-        page.contains(":::info\n📤 Posted in Matrix on 16 November 2026 at 09:01 · [View in Matrix](https://matrix.to/#/!house:example.org/$ev-1)\n:::"),
-        "{page}"
-    );
-    // (no section of chat minutes: nothing the bot would write into)
-    assert!(page::chat_section(&page).is_none());
-    assert!(page.find("📤").unwrap() < page.find("## Topics").unwrap());
-    e.tick(at(2026, 11, 16, 9, 2)).await;
-    let again = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
-    assert_eq!(again.matches("📤").count(), 1);
-    assert_eq!(
-        e.chat.pinged.lock().unwrap().len(),
-        1,
-        "the mentions the summary had"
-    );
-    assert_eq!(
-        e.chat
-            .kinds()
-            .iter()
-            .filter(|k| **k == Notice::Summary)
-            .count(),
-        1
-    );
-    let first = format!("$ev-{}", texts.len() - 1);
-    assert_eq!(
-        e.chat.pinned_in(ROOM),
-        ["$someones".to_owned(), first.clone()]
-    );
-
-    // the next meeting's minutes take the pin; the person's stays
-    e.tick(at(2026, 11, 28, 19, 0)).await;
-    edit_page(e, "House plenum 2026-12-01", |t| {
-        t.push_str("\nDecision: More bins.\n")
-    });
-    e.tick(at(2026, 12, 2, 9, 0)).await;
-    e.tick(at(2026, 12, 2, 9, 1)).await;
-    let second = format!("$ev-{}", e.chat.texts().len() - 1);
-    assert_ne!(first, second);
-    assert_eq!(e.chat.pinned_in(ROOM), ["$someones".to_owned(), second]);
-}
-
-/// Minutes written on the page, shared in full, too long for one message: the room gets the
-/// summary (the decisions and the open tasks) with the link to the page, and nothing else.
-#[tokio::test]
-async fn minutes_too_long_for_one_message_give_the_summary_with_the_link() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    pages_made(e).await;
-    top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
-    let notes: String = (0..600)
-        .map(|i| format!("- note {i}: what was said about the bins, at some length\n"))
-        .collect();
-    assert!(notes.chars().count() > protocol::MINUTES_MESSAGE_MAX);
-    edit_page(e, "House plenum 2026-11-15", |t| {
-        *t = t.replacen(
-            "\n**Outcome**",
-            &format!("\n**Outcome**\n\nyellow ones\n\n{notes}\nDecision: We buy yellow bins.\n\n- [ ] Ben: order them"),
-            1,
-        );
-    });
-    let before = e.chat.texts().len();
-    e.tick(at(2026, 11, 16, 9, 0)).await; // the result box
-    e.tick(at(2026, 11, 16, 9, 1)).await; // closed
-    assert!(closed(e, NOV15));
-    let texts = e.chat.texts();
-    assert_eq!(
-        texts.len(),
-        before + 1,
-        "one message: {:?}",
-        &texts[before..]
-    );
-    let last = texts.last().unwrap();
-    let link = "https://wiki.test/doc/house-plenum-2026-11-15";
-    assert!(
-        last.starts_with(&format!(
-            "✅ The minutes of **House plenum** on Sunday, 15 November 2026 at 19:00 are closed: {link}"
-        )),
-        "{last}"
-    );
-    assert!(
-        last.contains("**Decisions**\n\n- We buy yellow bins."),
-        "{last}"
-    );
-    assert!(
-        last.contains("**Open tasks**\n\n- Ben: order them"),
-        "{last}"
-    );
-    assert!(!last.contains("note 1:") && !last.contains("PDF"), "{last}");
-    assert!(last.chars().count() < protocol::MINUTES_MESSAGE_MAX);
-    assert_eq!(
-        (e.chat.kinds().iter())
-            .filter(|k| **k == Notice::Summary)
-            .count(),
-        1
-    );
-    assert!(e.chat.pinned_in(ROOM).is_empty(), "a summary is not pinned");
-    // the page says that the summary went into the room, and has no line about a file
-    let page = nov15_page(e);
-    assert_eq!(
-        page.matches("📤 Summary posted in Matrix").count(),
-        1,
-        "{page}"
-    );
-    assert!(!page.contains(page::PDF_LINE) && !page.contains("attachments"));
-}
-
-#[tokio::test]
-async fn too_long_a_message_and_the_other_modes_send_what_they_sent_before() {
-    // too long: the summary
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    pages_made(e).await;
-    edit_page(e, "House plenum 2026-11-15", |t| {
-        for i in 0..1500 {
-            t.push_str(&format!("\nDecision: number {i} of many.\n"));
-        }
-    });
-    e.tick(at(2026, 11, 16, 9, 0)).await;
-    e.tick(at(2026, 11, 16, 9, 1)).await;
-    let last = e.chat.texts().last().unwrap().clone();
-    assert!(
-        last.starts_with("✅ The minutes of **House plenum**") && last.contains("**Decisions**"),
-        "{}",
-        &last[..80]
-    );
-    assert!(e.chat.pinned_in(ROOM).is_empty(), "a summary is not pinned");
-
-    for (mode, quiet) in [
-        (Publication::Link, false),
-        (Publication::Confidential, false),
-        (Publication::Full, true),
+async fn a_close_says_nothing_in_the_room_in_any_publication_mode() {
+    for mode in [
+        Publication::Full,
+        Publication::Link,
+        Publication::Confidential,
     ] {
         let mut p = plenum("house", "House plenum", ROOM);
         p.publication = mode;
-        if quiet {
-            p.messages = Messages::Quiet;
-        }
         let t = setup(vec![p]);
         let e = &t.engine;
         pages_made(e).await;
+        top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
+        top(e, "Garden", at(2026, 11, 13, 10, 0)).await;
+        let notes: String = (0..600)
+            .map(|i| format!("- note {i}: what was said about the bins, at some length\n"))
+            .collect();
         edit_page(e, "House plenum 2026-11-15", |t| {
-            t.push_str("\nDecision: Kompost kommt.\n")
-        });
-        e.tick(at(2026, 11, 16, 9, 0)).await;
-        e.tick(at(2026, 11, 16, 9, 1)).await;
-        assert!(closed(e, NOV15));
-        let texts = e.chat.texts();
-        if quiet {
-            assert_eq!(texts.len(), 1, "the link message only: {texts:?}");
-        } else {
-            assert!(
-                texts.last().unwrap().contains("are closed"),
-                "{mode:?}: {texts:?}"
+            *t = t.replacen(
+                "\n**Outcome**",
+                &format!("\n**Outcome**\n\nyellow ones\n\n{notes}\nDecision: We buy yellow bins.\n\n- [ ] @[Ben Berg](mention://m1/user/u1): order them"),
+                1,
             );
-            assert!(!texts.last().unwrap().contains("Kompost"));
-        }
-        assert!(e.chat.pinned_in(ROOM).is_empty());
+        });
+        e.tick(at(2026, 11, 16, 9, 0)).await; // the result box
+        e.tick(at(2026, 11, 16, 9, 1)).await; // closed
+        e.tick(at(2026, 11, 16, 9, 2)).await;
+        assert!(closed(e, NOV15), "{mode:?}");
+        assert!(quiet(e), "{mode:?}: {:?}", e.chat.texts());
+        assert!(admin_notes(e).is_empty(), "{mode:?}: {:?}", admin_notes(e));
+        assert!(e.chat.dms.lock().unwrap().is_empty(), "{mode:?}");
+        // the page has its box and no line about a message in Matrix
+        let page = nov15_page(e);
+        assert!(page::has_box(&page), "{mode:?}: {page}");
+        assert!(
+            !page.contains("📤") && !page.contains("Posted in Matrix"),
+            "{mode:?}: {page}"
+        );
+        assert!(page::chat_section(&page).is_none());
+        // the lists have what the page says
+        assert_eq!(decisions_of(e), ["We buy yellow bins."], "{mode:?}");
+        let d = e.wiki.by_title("House plenum: Decisions").unwrap().text;
+        assert!(d.contains("* We buy yellow bins."), "{mode:?}: {d}");
+        let tasks = open_tasks(&*e.state.lock().await);
+        assert_eq!(tasks.len(), 1, "{mode:?}: {tasks:?}");
+        assert!(tasks[0].ends_with("order them"), "{mode:?}: {tasks:?}");
     }
-}
-
-#[tokio::test]
-async fn chat_minutes_are_pinned_and_unpinned_when_withdrawn() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    e.chat
-        .room_pins
-        .lock()
-        .unwrap()
-        .push((ROOM.into(), "$someones".into()));
-    pages_made(e).await;
-    let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    e.tick(at(2026, 11, 16, 10, 1)).await;
-    assert_eq!(e.chat.pinned_in(ROOM), ["$someones", "$m1"]);
-    let calls = *e.chat.pin_events.lock().unwrap();
-    e.tick(at(2026, 11, 16, 10, 2)).await;
-    assert_eq!(
-        *e.chat.pin_events.lock().unwrap(),
-        calls,
-        "only when it changes"
-    );
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 11, 0)).await;
-    e.tick(at(2026, 11, 16, 11, 1)).await;
-    assert_eq!(e.chat.pinned_in(ROOM), ["$someones"]);
-}
-
-#[tokio::test]
-async fn a_room_that_does_not_let_the_bot_pin_and_pin_off() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    *e.chat.no_room_pins.lock().unwrap() = true;
-    pages_made(e).await;
-    let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    for min in 1..4 {
-        e.tick(at(2026, 11, 16, 10, min)).await;
-    }
-    assert_eq!(*e.chat.pin_events.lock().unwrap(), 1, "tried once");
-    assert_eq!(copies(e).len(), 1, "and goes on");
-
-    let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    t.engine.minutes.pin = false;
-    let e = &t.engine;
-    pages_made(e).await;
-    e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    e.tick(at(2026, 11, 16, 10, 1)).await;
-    assert_eq!(*e.chat.pin_events.lock().unwrap(), 0);
 }
 
 async fn with_open_task(e: &Engine<FakeWiki, FakeChat>) {
@@ -3001,17 +2951,18 @@ async fn with_open_task(e: &Engine<FakeWiki, FakeChat>) {
     }];
 }
 
-fn templates(e: &Engine<FakeWiki, FakeChat>) -> Vec<(String, String)> {
-    let kinds = e.chat.notices.lock().unwrap().clone();
-    (e.chat.sent.lock().unwrap().iter())
-        .enumerate()
-        .filter(|(_, (_, _, txn))| {
-            kinds
-                .iter()
-                .any(|(t, k)| t == txn && *k == Notice::Template)
-        })
-        .map(|(i, (_, text, _))| (format!("$ev-{i}"), text.clone()))
-        .collect()
+/// What `!minutes template` answers: the line that says what to do with it, and the
+/// template, verbatim (a message of its own, to copy). The engine sends neither.
+async fn template(e: &Engine<FakeWiki, FakeChat>, now: DateTime<Utc>) -> (String, String) {
+    let cmd = crate::commands::parse_for("!minutes template", &[]).unwrap();
+    let who = person("Anna");
+    let a = e
+        .answer(&room(), &who, cmd, Origin::default(), now, Scope::Room)
+        .await;
+    match &a[..] {
+        [Answer::Markdown(line), Answer::Verbatim(text)] => (line.clone(), text.clone()),
+        other => panic!("a line and the template: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -3022,28 +2973,43 @@ async fn the_template_of_a_full_meeting_has_its_topics_and_open_tasks() {
     pages_made(e).await;
     top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
     top(e, "Garden_party", at(2026, 11, 13, 10, 0)).await;
-    e.tick(at(2026, 11, 15, 18, 30)).await; // the reminder, then the template
-    let kinds = e.chat.kinds();
-    assert_eq!(
-        &kinds[kinds.len() - 2..],
-        [Notice::Reminder, Notice::Template]
+    // half an hour before the meeting: no reminder and no template by themselves
+    e.tick(at(2026, 11, 15, 18, 30)).await;
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    // asked for, it is the answer: a line, and the template to copy
+    let (line, text) = template(e, at(2026, 11, 15, 18, 31)).await;
+    assert!(
+        line.starts_with(
+            "📋 The template for House plenum on Sunday, 15 November 2026 at 19:00: copy the next message, fill it in, post it."
+        ),
+        "{line}"
     );
-    let posted = templates(e);
-    assert_eq!(posted.len(), 1);
-    let text = &posted[0].1;
+    let text = &text;
     assert_eq!(
         text,
         "# Minutes House plenum 15 November 2026\n\n## 1. Bins\n\n**Background**\n\n**Outcome**\n\n## 2. Garden\\_party\n\n**Background**\n\n**Outcome**\n\n## Next Plenum – Agenda\n-\n\n## Done\n- [ ] Ben: write to the landlord (since 1 Nov 2026)"
     );
     assert!(e.wiki.by_title("House plenum: Chat template").is_some());
-    // once: not again at the next ticks, nor after a restart
-    e.tick(at(2026, 11, 15, 18, 31)).await;
+    assert!(
+        quiet(e),
+        "the answer is the command's: the engine sends nothing"
+    );
+    // the meeting starts: that is the one message the room gets
+    e.tick(at(2026, 11, 15, 18, 59)).await;
     e.tick(at(2026, 11, 15, 19, 0)).await;
-    assert_eq!(templates(e).len(), 1);
+    let said = e.chat.texts();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("⏰ House plenum starts at 19:00."),
+        "{}",
+        said[0]
+    );
 
     // posted back as it is: no minutes, nothing taken, nothing said
     let now = at(2026, 11, 15, 21, 30);
-    e.message(&room(), msg("$m1", "Anna", text, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", text, now), now)
+        .await
+        .unwrap();
     assert!(!e
         .state
         .lock()
@@ -3052,16 +3018,12 @@ async fn the_template_of_a_full_meeting_has_its_topics_and_open_tasks() {
         .plenums
         .get("house")
         .is_some_and(|m| m.filings.contains_key(NOV15)));
-    assert!(replies(e).is_empty() && reactions(e) == 0);
-    let edits = e.chat.edits.lock().unwrap().clone();
-    assert!(
-        edits.iter().all(|x| x.1 != posted[0].0),
-        "the template stays as it is"
-    );
-    // filled in: taken, the template message now one line
+    assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
+    // filled in: taken
     let filled = text.replacen("**Outcome**\n", "**Outcome**\n✅ Yellow ones\n", 1);
     e.message(&room(), msg("$m2", "Anna", &filled, now), now)
-        .await;
+        .await
+        .unwrap();
     {
         let st = e.state.lock().await;
         let f = &st.minutes.plenums["house"].filings[NOV15];
@@ -3072,27 +3034,13 @@ async fn the_template_of_a_full_meeting_has_its_topics_and_open_tasks() {
             f.read
         );
     }
-    let edits = e.chat.edits.lock().unwrap().clone();
-    let shortened: Vec<_> = edits.iter().filter(|x| x.1 == posted[0].0).collect();
-    assert_eq!(shortened.len(), 1);
-    assert_eq!(
-        shortened[0].2,
-        "📋 Template for House plenum on Sunday, 15 November 2026 at 19:00. The minutes are filed."
-    );
-    // the meeting closes with them (after a quiet hour); the template is not edited again
+    // the meeting closes with them (after a quiet hour); the room has heard of its start,
+    // and of nothing else
     e.tick(at(2026, 11, 15, 22, 30)).await;
     e.tick(at(2026, 11, 15, 22, 31)).await;
     assert!(closed(e, NOV15));
-    assert_eq!(
-        e.chat
-            .edits
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|x| x.1 == posted[0].0)
-            .count(),
-        1
-    );
+    assert_eq!(e.chat.texts(), said);
+    assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
 }
 
 #[tokio::test]
@@ -3105,8 +3053,7 @@ async fn the_template_names_a_mentioned_person_without_the_wikis_link() {
     )
     .await;
     pages_made(e).await;
-    e.tick(at(2026, 11, 15, 18, 30)).await;
-    let text = templates(e)[0].1.clone();
+    let (_, text) = template(e, at(2026, 11, 15, 18, 30)).await;
     assert!(!text.contains("mention://"), "{text}");
     assert!(
         text.contains("- [ ] @Ben Berg: write to the landlord"),
@@ -3135,8 +3082,7 @@ async fn a_link_or_confidential_meetings_template_has_no_wiki_content() {
         with_open_task(e).await;
         pages_made(e).await;
         top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
-        e.tick(at(2026, 11, 15, 18, 30)).await;
-        let text = templates(e)[0].1.clone();
+        let (_, text) = template(e, at(2026, 11, 15, 18, 30)).await;
         assert!(
             !text.contains("Bins") && !text.contains("landlord"),
             "{mode:?}: {text}"
@@ -3150,8 +3096,14 @@ async fn a_link_or_confidential_meetings_template_has_no_wiki_content() {
         // posted back as it is, it is no minutes
         let now = at(2026, 11, 15, 21, 30);
         e.message(&room(), msg("$m1", "Anna", &text, now), now)
-            .await;
-        assert!(replies(e).is_empty() && reactions(e) == 0, "{mode:?}");
+            .await
+            .unwrap();
+        let st = e.state.lock().await;
+        let filed =
+            (st.minutes.plenums.get("house")).is_some_and(|m| m.filings.contains_key(NOV15));
+        assert!(!filed, "{mode:?}");
+        drop(st);
+        assert!(quiet(e) && admin_notes(e).is_empty(), "{mode:?}");
     }
 }
 
@@ -3163,8 +3115,7 @@ async fn the_template_filled_in_the_way_the_house_writes_minutes_is_read() {
     pages_made(e).await;
     top(e, "Bins", at(2026, 11, 13, 10, 0)).await;
     top(e, "Garden party", at(2026, 11, 13, 10, 0)).await;
-    e.tick(at(2026, 11, 15, 18, 30)).await;
-    let text = templates(e)[0].1.clone();
+    let (_, text) = template(e, at(2026, 11, 15, 18, 30)).await;
     // each topic: what it is about, then a line for each result after "Outcome"
     let filled = text
         .replacen(
@@ -3184,7 +3135,8 @@ async fn the_template_filled_in_the_way_the_house_writes_minutes_is_read() {
     );
     let now = at(2026, 11, 15, 21, 30);
     e.message(&room(), msg("$m1", "Anna", &filled, now), now)
-        .await;
+        .await
+        .unwrap();
     let f = filing_of(e, NOV15);
     assert_eq!(f.read.decisions, ["Bins: We buy a second yellow bin."]);
     assert_eq!(f.read.tasks, ["Cara orders the bin"]);
@@ -3220,8 +3172,7 @@ async fn a_template_edited_in_the_wiki_is_used_and_its_minutes_read() {
     edit_page(e, "House plenum: Chat template", |t| {
         *t = "Unsere Vorlage:\n\n```\nProtokoll {{plenum}} {{date}}\nAnwesend:\n\nBeschlüsse:\n-\n\nAufgaben:\n-\n\nVertagt:\n-\n\nErledigt:\n{{open_tasks}}\n```\n".into();
     });
-    e.tick(at(2026, 11, 15, 18, 30)).await;
-    let text = templates(e)[0].1.clone();
+    let (_, text) = template(e, at(2026, 11, 15, 18, 30)).await;
     assert_eq!(text, "Protokoll House plenum 15 November 2026\nAnwesend:\n\nBeschlüsse:\n-\n\nAufgaben:\n-\n\nVertagt:\n-\n\nErledigt:");
     // the bot's text is not put back: someone changed it
     e.tick(at(2026, 11, 15, 20, 0)).await;
@@ -3233,7 +3184,8 @@ async fn a_template_edited_in_the_wiki_is_used_and_its_minutes_read() {
         .replace("Vertagt:\n-", "Vertagt:\n- Gartenfest");
     let now = at(2026, 11, 15, 21, 30);
     e.message(&room(), msg("$m1", "Anna", &filled, now), now)
-        .await;
+        .await
+        .unwrap();
     let st = e.state.lock().await;
     let f = &st.minutes.plenums["house"].filings[NOV15];
     assert_eq!(f.read.decisions, ["Gelbe Tonnen"]);
@@ -3241,96 +3193,41 @@ async fn a_template_edited_in_the_wiki_is_used_and_its_minutes_read() {
     assert_eq!(f.read.postponed, ["Gartenfest"]);
 }
 
+/// No template goes into the room by itself, before or after a restart, and none is edited
+/// when the meeting closes: `!minutes template` answers with it, each time it is asked.
 #[tokio::test]
-async fn the_automatic_template_not_in_quiet_nor_switched_off_nor_twice() {
-    let mut p = plenum("house", "House plenum", ROOM);
-    p.messages = Messages::Quiet;
-    let t = setup(vec![p]);
-    pages_made(&t.engine).await;
-    t.engine.tick(at(2026, 11, 15, 18, 30)).await;
-    assert!(templates(&t.engine).is_empty(), "quiet");
-
+async fn no_template_is_posted_by_itself_and_the_command_gives_it_each_time() {
     let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    t.engine.minutes.template = false;
-    pages_made(&t.engine).await;
-    t.engine.tick(at(2026, 11, 15, 18, 30)).await;
-    assert!(templates(&t.engine).is_empty(), "template = false");
-
-    let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
+    t.engine.minutes.wait_days = 0;
     pages_made(&t.engine).await;
     t.engine.tick(at(2026, 11, 15, 18, 30)).await;
     restart(&mut t).await;
     t.engine.tick(at(2026, 11, 15, 18, 31)).await;
-    assert_eq!(templates(&t.engine).len(), 1, "not after a restart");
-}
-
-#[tokio::test]
-async fn the_template_is_shortened_at_a_close_without_minutes_and_the_commands_is_not() {
-    let mut t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    t.engine.minutes.wait_days = 0;
+    t.engine.tick(at(2026, 11, 15, 18, 59)).await;
     let e = &t.engine;
-    pages_made(e).await;
-    e.tick(at(2026, 11, 15, 18, 30)).await;
-    let cmd = crate::commands::parse_for("!minutes template", &[]).unwrap();
-    let a = e
-        .answer(
-            &room(),
-            &person("Anna"),
-            cmd,
-            Origin::default(),
-            at(2026, 11, 15, 20, 0),
-            Scope::Room,
-        )
-        .await;
-    assert!(a.is_empty(), "{a:?}");
-    let posted = templates(e);
-    assert_eq!(
-        posted.len(),
-        3,
-        "the automatic one, the command's line and its template"
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    let first = template(e, at(2026, 11, 15, 20, 0)).await;
+    assert!(
+        first
+            .0
+            .starts_with("📋 The template for House plenum on Sunday, 15 November 2026 at 19:00"),
+        "{}",
+        first.0
     );
-    assert!(posted[1]
-        .1
-        .starts_with("📋 The template for House plenum on Sunday, 15 November 2026 at 19:00"));
-    assert!(posted[2]
-        .1
-        .starts_with("# Minutes House plenum 15 November 2026"));
+    assert!(
+        first
+            .1
+            .starts_with("# Minutes House plenum 15 November 2026"),
+        "{}",
+        first.1
+    );
+    assert_eq!(template(e, at(2026, 11, 15, 20, 1)).await, first);
+    // the meeting closes without minutes: nothing is said about that either
     e.tick(at(2026, 11, 16, 9, 0)).await;
     e.tick(at(2026, 11, 16, 9, 1)).await;
     assert!(closed(e, NOV15));
-    let edits = e.chat.edits.lock().unwrap().clone();
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert_eq!(edits[0].1, posted[0].0);
-    assert!(edits[0]
-        .2
-        .ends_with("The meeting is closed. `!minutes template` gives it again."));
-}
-
-#[tokio::test]
-async fn a_template_edit_that_failed_is_tried_again() {
-    let t = setup(vec![plenum("house", "House plenum", ROOM)]);
-    let e = &t.engine;
-    pages_made(e).await;
-    e.tick(at(2026, 11, 15, 18, 30)).await;
-    assert_eq!(templates(e).len(), 1);
-    // as after a try that the homeserver did not take: counted, the text still the template
-    {
-        let mut st = e.state.lock().await;
-        let m = st.plenums.get_mut("house").unwrap();
-        let sent = m.meetings.get_mut(NOV15).unwrap().template_message.as_mut();
-        sent.unwrap().edits = 1;
-    }
-    let now = at(2026, 11, 15, 22, 0);
-    e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
-    let edits = e.chat.edits.lock().unwrap().clone();
-    assert_eq!(edits.len(), 1, "{edits:?}");
-    assert!(edits[0].2.ends_with("The minutes are filed."), "{edits:?}");
-    // and then no more: not at the close either (after a quiet hour)
-    e.tick(at(2026, 11, 15, 23, 0)).await;
-    e.tick(at(2026, 11, 15, 23, 1)).await;
-    assert!(closed(e, NOV15));
-    assert_eq!(e.chat.edits.lock().unwrap().len(), 1);
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    assert!(admin_notes(e).is_empty(), "{:?}", admin_notes(e));
 }
 
 #[tokio::test]
@@ -3344,7 +3241,8 @@ async fn two_changes_of_the_decisions_on_one_day_are_two_blocks() {
     assert!(closed(e, NOV15));
     let now = at(2026, 11, 16, 12, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let anna = person("Anna").id;
     for (hour, month) in [(13, "Februar"), (14, "März")] {
         let at = at(2026, 11, 16, hour, 0);
@@ -3387,24 +3285,20 @@ async fn a_meetings_own_publication_survives_a_new_calendar_id() {
         notes[0].1.contains("Tuesday, 1 December 2026") && notes[0].1.contains("link"),
         "{notes:?}"
     );
-    e.tick(at(2026, 12, 12, 18, 0)).await; // the page opens
-    let announced = e.chat.texts().last().unwrap().clone();
-    assert!(
-        announced
-            .starts_with("🔒 **House plenum** on Tuesday, 15 December 2026 at 18:00: confidential"),
-        "{announced}"
-    );
+    e.tick(at(2026, 12, 12, 18, 0)).await; // the page opens: not announced
+    assert!(e.wiki.by_title("House plenum 2026-12-15").is_some());
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    // the start is announced as a confidential meeting's: without the link to its page
+    e.tick(at(2026, 12, 15, 18, 0)).await;
+    let said = e.chat.texts();
+    assert_eq!(said, ["⏰ House plenum starts at 18:00."]);
     edit_page(e, "House plenum 2026-12-15", |t| {
         t.push_str("\nDecision: Kompost kommt.\n")
     });
     e.tick(at(2026, 12, 16, 9, 0)).await;
     e.tick(at(2026, 12, 16, 9, 1)).await;
     assert!(closed(e, "house#new-2026-12-15"));
-    let last = e.chat.texts().last().unwrap().clone();
-    assert!(
-        last.contains("confidential") && !last.contains("Kompost"),
-        "{last}"
-    );
+    assert_eq!(e.chat.texts(), said, "the close says nothing in the room");
     assert_eq!(e.chat.admin_notes.lock().unwrap().len(), 1, "told once");
 }
 
@@ -3455,7 +3349,8 @@ async fn ten_a_day_and_no_more() {
     for i in 0..12 {
         let body = format!("Minutes\nnumber {i}\nline\nline");
         e.message(&room(), msg(&format!("$m{i}"), "Bot", &body, now), now)
-            .await;
+            .await
+            .unwrap();
     }
     {
         let st = e.state.lock().await;
@@ -3464,6 +3359,20 @@ async fn ten_a_day_and_no_more() {
                 .messages
                 .len(),
             10
+        );
+    }
+    // the two over the limit: not a word in the room; the admins hear of each, with why
+    assert!(quiet(e), "{:?}", e.chat.texts());
+    let notes = admin_notes(e);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for (note, event) in notes.iter().zip(["$m10", "$m11"]) {
+        assert!(
+            note.starts_with(
+                "📥 **House plenum**: a message that looks like minutes was not filed"
+            ) && note.contains(event)
+                && note.contains("⏳")
+                && note.contains("Nothing was said in the room."),
+            "{note}"
         );
     }
     // a move counts too, and is refused over the limit
@@ -3477,15 +3386,19 @@ async fn ten_a_day_and_no_more() {
     for i in 0..9 {
         let body = format!("Minutes\nnumber {i}\nline\nline");
         e.message(&room(), msg(&format!("$m{i}"), "Bot", &body, now), now)
-            .await;
+            .await
+            .unwrap();
     }
     let m0 = msg("$m0", "Bot", "Minutes\nnumber 0\nline\nline", now);
-    assert_eq!(
-        take_reply(e, &person("Bot"), "!minutes 1.11.", m0, now).await,
-        ""
+    let a = take_reply(e, &person("Bot"), "!minutes 1.11.", m0, now).await;
+    assert!(
+        a.starts_with("📥 Filed as minutes of House plenum by their day, Sunday 1 November 2026"),
+        "{a}"
     );
     let body = "Minutes\nnumber 9\nline\nline";
-    e.message(&room(), msg("$m9", "Bot", body, now), now).await;
+    e.message(&room(), msg("$m9", "Bot", body, now), now)
+        .await
+        .unwrap();
     let st = e.state.lock().await;
     let f = &st.minutes.plenums["house"].filings["house#2026-11-15"];
     assert!(!f.messages.iter().any(|t| t.event == "$m9"), "the eleventh");
@@ -3505,7 +3418,8 @@ async fn the_full_minutes_make_one_page_and_its_box() {
     );
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", &body, now), now)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         e.wiki.docs.lock().unwrap().len(),
         docs_before,
@@ -3534,17 +3448,30 @@ async fn the_full_minutes_make_one_page_and_its_box() {
     assert!(closed(e, NOV15));
     let page = e.wiki.by_title("House plenum 2026-11-15").unwrap().text;
     let glance = &page[..page.find(page::SECTION_MARK).unwrap()];
-    for want in [
-        "✅ Decided: ein Geschirrspüler",
-        "🤝 Compromise: Gartenparty: Party am 20.6.",
-        "❌ Rejected: Gartenparty: Live-Band (zu laut)",
-        "📌 Tasks: Ben – Elektriker beauftragen",
-        "unterstützende Person gesucht (meldet euch bei Anna)",
-        "❓ Open questions: Garden Tools: Wer verwaltet das Werkzeug-Budget?",
-        "⏭️ On the next page:",
-    ] {
-        assert!(glance.contains(want), "{want}: {glance}");
-    }
+    // the result: what was decided, under its topics; no task, no open question, nothing
+    // that was put off
+    let boxed = &page[page::box_range(&page).unwrap()];
+    assert_eq!(
+        boxed,
+        "\
+:::success
+**Result of the plenum**
+
+**Geschirrspüler**
+
+- ✅ ein Geschirrspüler für Küche 3 wird installiert (bis 650 €)
+
+**Beamer**
+
+- ✅ Zwischenlösung: zweiter Fernseher im Keller
+
+**Gartenparty**
+
+- 🤝 Compromise: Party am 20.6., Musik draußen nur bis 22 Uhr
+- ❌ Rejected: Live-Band (zu laut)
+:::"
+    );
+    assert!(glance.contains(boxed), "above the section: {glance}");
     // the section stays, once; its text is not read twice
     assert_eq!(page.matches(page::SECTION_MARK).count(), 1);
     let st = e.state.lock().await;
@@ -3573,7 +3500,8 @@ async fn legacy_copy(
     let now = at(day.0, day.1, day.2 + 1, 10, 0);
     let event = format!("$legacy-{key}");
     e.message(&room(), msg(&event, "Anna", body, now), now)
-        .await;
+        .await
+        .unwrap();
     let page_id = {
         let st = e.state.lock().await;
         st.minutes.plenums["house"].filings[key]
@@ -3639,16 +3567,11 @@ fn edit_page_by_id(e: &Engine<FakeWiki, FakeChat>, id: &str, f: impl FnOnce(&mut
 
 async fn admin_says(e: &Engine<FakeWiki, FakeChat>, cmd: &str, now: DateTime<Utc>) -> String {
     let cmd = crate::commands::parse_for(cmd, &[]).unwrap();
-    e.answer(
-        &room(),
-        &person("Admin"),
-        cmd,
-        Origin::default(),
-        now,
-        Scope::AdminDm,
-    )
-    .await
-    .join("\n\n")
+    let who = person("Admin");
+    let answers = e
+        .answer(&room(), &who, cmd, Origin::default(), now, Scope::AdminDm)
+        .await;
+    said(&answers)
 }
 
 #[tokio::test]
@@ -3676,15 +3599,19 @@ async fn migrate_moves_the_bots_own_copies_and_names_the_changed_ones() {
     .await;
     assert_eq!(*e.wiki.writes.lock().unwrap(), writes);
     assert!(copies(e).is_empty());
-    // and the thread says so, once
-    let said = |e: &Engine<FakeWiki, FakeChat>| {
-        (replies(e).iter())
-            .filter(|r| r.starts_with("📦 These minutes are still a wiki document of their own"))
+    // and the admins (who can move it) are told so, once; the room is not
+    let told = |e: &Engine<FakeWiki, FakeChat>| {
+        (admin_notes(e).iter())
+            .filter(|n| {
+                n.contains("📦 These minutes are still a wiki document of their own")
+                    && n.ends_with(LEGACY)
+            })
             .count()
     };
-    assert_eq!(said(e), 1, "{:?}", replies(e));
+    assert_eq!(told(e), 1, "{:?}", admin_notes(e));
     e.tick(at(2026, 11, 22, 10, 1)).await;
-    assert_eq!(said(e), 1);
+    assert_eq!(told(e), 1);
+    assert!(quiet(e), "{:?}", e.chat.texts());
 
     // in a plenum's room: refused
     let cmd = crate::commands::parse_for("!minutes migrate", &[]).unwrap();
@@ -3698,7 +3625,7 @@ async fn migrate_moves_the_bots_own_copies_and_names_the_changed_ones() {
             Scope::Room,
         )
         .await;
-    assert!(a[0].starts_with("⛔"), "{a:?}");
+    assert!(a[0].text().starts_with("⛔"), "{a:?}");
 
     // the dry run: says what would happen, writes nothing
     let writes = *e.wiki.writes.lock().unwrap();
@@ -3802,7 +3729,7 @@ async fn a_withdrawal_whose_answer_was_lost_can_be_filed_again() {
         pages_made(e).await;
         let now = at(2026, 11, 16, 10, 0);
         let m1 = msg("$m1", "Anna", SAMPLE, now);
-        e.message(&room(), m1.clone(), now).await;
+        e.message(&room(), m1.clone(), now).await.unwrap();
         assert_eq!(copies(e).len(), 1);
         match lose {
             "answer" => *e.wiki.lose_answer.lock().unwrap() = true,
@@ -3834,9 +3761,9 @@ async fn a_withdrawal_whose_answer_was_lost_can_be_filed_again() {
         let f = filing_of(e, NOV15);
         assert!(f.created && !f.adopted && !f.ahead, "{lose}: {f:?}");
         assert!(
-            !replies(e).iter().any(|r| r == ADOPTED),
+            admin_notes(e).is_empty() && quiet(e),
             "{lose}: {:?}",
-            replies(e)
+            admin_notes(e)
         );
     }
 }
@@ -3850,7 +3777,9 @@ async fn a_rule_a_notice_line_and_code_in_a_message_stay_inside_their_section() 
     pages_made(e).await;
     let body = "Protokoll Hausplenum 15.11.\nFahrradkeller: zu voll\n---\n***\nGarten\n:::warning\nnot a notice\n:::\n```\nconfig:\n---\n- a\n:::\n```\nBeschluss: Räder in die Werkstatt\nEnde";
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     let page = nov15_page(e);
     let section = nov15_body(e);
     // everything of the message is in the section, the code block whole
@@ -3890,7 +3819,9 @@ async fn a_rule_a_notice_line_and_code_in_a_message_stay_inside_their_section() 
     )
     .await;
     assert!(nov15_body(e).contains("Schluss") && !filing_of(e, NOV15).ahead);
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 6)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 6))
+        .await
+        .unwrap();
     let after = nov15_page(e);
     for gone in ["zu voll", "Garten", "config:", "Schluss", "not a notice"] {
         assert!(!after.contains(gone), "{gone} left behind: {after}");
@@ -3905,7 +3836,9 @@ async fn duplicate_lines_and_a_person_changing_one_of_them() {
     pages_made(e).await;
     let body = "Protokoll\nAbstimmung:\n- ja\n- ja\n- ja\nBeschluss: Räder in die Werkstatt";
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     // Ben changes the second "ja" in the wiki
     edit_copy(e, |t| {
         let i = t.match_indices("- ja").nth(1).unwrap().0;
@@ -3933,7 +3866,8 @@ async fn a_message_that_shrinks_to_nothing_and_grows_again() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     let first = nov15_page(e);
     let anna = person("Anna").id;
     // nothing left but the first line (which the page's title says): an empty section
@@ -3977,7 +3911,8 @@ async fn round_trips_with_people_writing_in_between_never_grow_the_page() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_copy(e, |t| t.push_str("\n\nA line by Ben."));
     let anna = person("Anna").id;
     let a = SAMPLE.replace("Werkzeugregal", "Werkzeugregal und Leiter");
@@ -4009,7 +3944,8 @@ async fn a_rule_people_put_into_the_section_in_the_wiki_does_not_end_it() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_copy(e, |t| {
         *t = t.replacen("Beschluss: Räder", "---\n\nBeschluss: Räder", 1);
     });
@@ -4046,7 +3982,8 @@ async fn a_message_with_the_sections_end_line_in_it_cannot_end_the_section() {
     );
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", &body, now), now)
-        .await;
+        .await
+        .unwrap();
     let section = nov15_body(e);
     assert!(
         section.contains("zu voll") && section.ends_with("Beschluss: Räder in die Werkstatt"),
@@ -4055,7 +3992,9 @@ async fn a_message_with_the_sections_end_line_in_it_cannot_end_the_section() {
     let f = filing_of(e, NOV15);
     assert!(!f.ahead && !f.adopted, "nobody touched it: {f:?}");
     // withdrawn, nothing of it is left behind
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 6)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 6))
+        .await
+        .unwrap();
     let after = nov15_page(e);
     assert!(
         !after.contains("zu voll")
@@ -4079,7 +4018,8 @@ async fn minutes_pasted_from_a_page_with_its_marker_lines_stay_a_section() {
     );
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", &body, now), now)
-        .await;
+        .await
+        .unwrap();
     let f = filing_of(e, NOV15);
     assert!(f.created && !f.adopted && !f.ahead, "{f:?}");
     let section = nov15_body(e);
@@ -4109,7 +4049,8 @@ async fn a_section_without_its_end_line_never_swallows_the_pages_topics() {
     top(e, "Garten", at(2026, 11, 13, 10, 0)).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_page(e, "House plenum 2026-11-15", |t| {
         let s = page::chat_section(t).unwrap();
         let end = t[s.range.clone()].rfind(page::SECTION_END).unwrap() + s.range.start;
@@ -4136,7 +4077,7 @@ async fn a_section_without_its_end_line_never_swallows_the_pages_topics() {
 
 #[tokio::test]
 async fn minutes_withdrawn_but_left_on_the_page_are_not_read_as_its_decisions() {
-    // the thread says "its decisions and tasks are taken out again": the text that stays on
+    // a withdrawal means "its decisions and tasks are taken out again": the text that stays on
     // the page because people changed it there must not bring them back at the close
     let mut t = setup(vec![plenum("house", "House plenum", "!house:example.org")]);
     t.engine.minutes.wait_days = 0;
@@ -4144,20 +4085,23 @@ async fn minutes_withdrawn_but_left_on_the_page_are_not_read_as_its_decisions() 
     pages_made(e).await;
     let now = at(2026, 11, 15, 21, 30);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // (a decision a person changed in the wiki, and one a person added there)
     edit_copy(e, |t| {
         *t = t.replace("im Januar", "im März");
         t.push_str("\n\nBeschluss: Added in the wiki by Ben.");
     });
-    e.redacted(&room(), "$m1", at(2026, 11, 15, 21, 40)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 15, 21, 40))
+        .await
+        .unwrap();
     let page = nov15_page(e);
     assert!(
         page.contains("Added in the wiki by Ben.") && page.contains("im März"),
         "{page}"
     );
     assert!(!page.contains("Aufgabe: Anna"), "{page}");
-    assert!(e.chat.shown("$re-0").unwrap().contains("taken out again"));
+    assert!(receipt(e, NOV15, 0).contains("taken out again"));
     for (d, h, m) in [(16, 9, 0), (16, 9, 1), (16, 9, 2), (16, 9, 3)] {
         e.tick(at(2026, 11, d, h, m)).await;
     }
@@ -4180,7 +4124,8 @@ async fn a_very_long_message_is_filed_and_followed_in_reasonable_time() {
     let started = std::time::Instant::now();
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", &body, now), now)
-        .await;
+        .await
+        .unwrap();
     edit_copy(e, |t| *t = t.replacen("- p6000\n", "- p6000 (Ben)\n", 1));
     let anna = person("Anna").id;
     let later = at(2026, 11, 16, 10, 5);
@@ -4206,7 +4151,8 @@ async fn a_change_in_the_wiki_racing_the_close_reaches_the_lists_and_the_box() {
     pages_made(e).await;
     let now = at(2026, 11, 15, 22, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     e.tick(at(2026, 11, 15, 22, 1)).await;
     // Ben saves a change of the decision just while the close writes the result box
     *e.wiki.race.lock().unwrap() = Some(("im Januar".to_owned(), "im März".to_owned()));
@@ -4214,7 +4160,7 @@ async fn a_change_in_the_wiki_racing_the_close_reaches_the_lists_and_the_box() {
     e.tick(at(2026, 11, 15, 23, 1)).await;
     assert!(closed(e, NOV15));
     assert!(nov15_body(e).contains("im März"));
-    // read again within a quarter of an hour: the lists, the box and the thread follow the page
+    // read again within a quarter of an hour: the lists and the box follow the page
     for min in 2..=20 {
         let report = e.tick(at(2026, 11, 15, 23, min)).await;
         assert!(report.failed.is_empty(), "{:?}", report.failed);
@@ -4230,11 +4176,8 @@ async fn a_change_in_the_wiki_racing_the_close_reaches_the_lists_and_the_box() {
         "{glance}"
     );
     assert!(filing_of(e, NOV15).ahead);
-    assert!(e
-        .chat
-        .shown("$re-0")
-        .unwrap()
-        .contains("Changed in the wiki since"));
+    assert!(receipt(e, NOV15, 0).contains("Changed in the wiki since"));
+    assert!(quiet(e) && admin_notes(e).is_empty());
     // one section, one box, no loop
     assert_eq!(page.matches(page::SECTION_MARK).count(), 1);
     assert_eq!(page.matches(page::BOX_TITLE).count(), 1);
@@ -4252,7 +4195,8 @@ async fn a_page_deleted_and_restored_and_a_section_duplicated_by_a_person() {
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // a person copies the whole section and pastes it at the end of the page
     edit_page(e, "House plenum 2026-11-15", |t| {
         let s = page::chat_section(t).unwrap();
@@ -4302,7 +4246,9 @@ async fn a_page_deleted_and_restored_and_a_section_duplicated_by_a_person() {
     assert!(copies(e).is_empty(), "no new page for it");
     let f = filing_of(e, NOV15);
     assert!(f.away && !f.adopted && !f.pending, "{f:?}");
-    assert_eq!(replies(e).iter().filter(|r| *r == AWAY).count(), 1);
+    let notes = admin_notes(e);
+    assert_eq!(notes.iter().filter(|n| n.ends_with(AWAY)).count(), 1);
+    assert!(quiet(e), "{:?}", e.chat.texts());
     // restored: the section follows its message again (the person's pasted copy stays theirs)
     e.wiki.docs.lock().unwrap().iter_mut().for_each(|(d, del)| {
         if d.id == id {
@@ -4386,7 +4332,9 @@ async fn a_message_quoting_the_bots_own_lines_is_still_its_section() {
     pages_made(e).await;
     let body = "Minutes 15.11.\nResult of the plenum: bins in the yard\n📥 Posted in Matrix yesterday, see above\nThe minutes as a PDF: none\nℹ️ These minutes were posted in Matrix and withdrawn there. Not really.\nDecision: bins in the yard";
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     let anna = person("Anna").id;
     let later = at(2026, 11, 16, 10, 5);
     e.edited(
@@ -4417,7 +4365,9 @@ async fn a_quote_right_after_the_title_line_is_carried_over() {
     pages_made(e).await;
     let body = "Protokoll Hausplenum 15.11.\n> Die Tür bleibt zu\n> sagt der Vermieter\n\nBeschluss: Schild an die Tür\nEnde";
     let now = at(2026, 11, 16, 10, 0);
-    e.message(&room(), msg("$m1", "Anna", body, now), now).await;
+    e.message(&room(), msg("$m1", "Anna", body, now), now)
+        .await
+        .unwrap();
     let section = nov15_body(e);
     assert!(
         section.contains("Die Tür bleibt zu") && section.contains("sagt der Vermieter"),
@@ -4434,12 +4384,15 @@ async fn an_empty_paragraph_outline_wrote_keeps_no_withdrawn_text_on_the_page() 
     pages_made(e).await;
     let now = at(2026, 11, 16, 10, 0);
     e.message(&room(), msg("$m1", "Anna", SAMPLE, now), now)
-        .await;
+        .await
+        .unwrap();
     // Outline's own empty paragraph between two lines, no word of a person
     edit_copy(e, |t| {
         *t = t.replacen("\n\nBeschluss", "\n\n\\\n\nBeschluss", 1)
     });
-    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 5)).await;
+    e.redacted(&room(), "$m1", at(2026, 11, 16, 10, 5))
+        .await
+        .unwrap();
     let page = nov15_page(e);
     assert!(!page.contains("Fahrradkeller"), "{page}");
     assert!(!page.contains(minutes::WITHDRAWN_LINE), "{page}");

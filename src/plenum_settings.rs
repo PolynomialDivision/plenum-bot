@@ -1,19 +1,20 @@
 //! A plenum's own settings, changed in its room (`!plenum settings`, `!plenum set <name>
 //! <value>`, `!plenum reset <name>`; docs/PLENUM-PAGES.md §6). Only what the people of a
-//! plenum may decide for themselves: what the bot posts by itself, the reminder, when the page
-//! opens. Who may read or do what (rooms, groups, access, publication, organizers) is
-//! house-infra's.
+//! plenum may decide for themselves: when the page opens. Who may read or do what (rooms,
+//! groups, access, publication, organizers) is house-infra's, and what the bot posts by
+//! itself is the same everywhere (that a meeting starts, PLENUM-PAGES.md §5).
 //!
 //! The values are kept raw in `store/settings.json` (a file of its own, so an older image
 //! after a rollback neither reads nor drops it); each is checked again when it is used, and one
-//! that no longer fits counts as unset.
+//! that no longer fits counts as unset. So does a value of a setting that is none any more
+//! (`messages`, `reminder`): it stays in the file, for an image from before, and does nothing.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Messages, Plenum, PAGE_AFTER_DAYS_MAX, PREPARE_DAYS_MAX, REMIND_MINUTES_MAX};
+use crate::config::{Plenum, PAGE_AFTER_DAYS_MAX, PREPARE_DAYS_MAX};
 
 /// Changes one person may make a day, and one plenum (admins are not counted).
 pub const PER_PERSON_A_DAY: usize = 10;
@@ -77,7 +78,6 @@ impl RoomSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-    Messages,
     /// A number from..=to, with its unit for people.
     Number(u32, u32, &'static str),
     /// The same, or `off`.
@@ -91,17 +91,7 @@ struct Spec {
     says: &'static str,
 }
 
-const SPECS: [Spec; 4] = [
-    Spec {
-        name: "messages",
-        kind: Kind::Messages,
-        says: "`quiet`: the bot posts only the link to a meeting's new page here (a moved or cancelled meeting edits that message); `all`: also the reminder, cancellations and the summary after the plenum",
-    },
-    Spec {
-        name: "reminder",
-        kind: Kind::Number(0, REMIND_MINUTES_MAX, "minutes"),
-        says: "how many minutes before the start the reminder comes (0: none; only with `messages all`)",
-    },
+const SPECS: [Spec; 2] = [
     Spec {
         name: "page_days",
         kind: Kind::Number(1, PREPARE_DAYS_MAX, "days"),
@@ -140,10 +130,6 @@ pub fn normalize(name: &str, value: &str) -> Result<String, String> {
         ));
     };
     match s.kind {
-        Kind::Messages => match Messages::from_word(value.trim()) {
-            Some(m) => Ok(m.word().to_owned()),
-            None => Err("`messages` is `quiet` or `all`.".to_owned()),
-        },
         Kind::NumberOrOff(..) if value.trim().eq_ignore_ascii_case("off") => Ok("off".to_owned()),
         Kind::Number(from, to, unit) | Kind::NumberOrOff(from, to, unit) => {
             let digits = value
@@ -199,8 +185,6 @@ fn room_value(values: &BTreeMap<String, String>, name: &str) -> Option<String> {
 /// The value the plenum has from house-infra (the config), as people read it.
 fn base_value(base: &Plenum, name: &str) -> String {
     match name {
-        "messages" => base.messages.word().to_owned(),
-        "reminder" => base.remind_minutes.to_string(),
         "page_days" => base.prepare_days.to_string(),
         "page_after" => base
             .page_after_days
@@ -217,12 +201,6 @@ pub fn apply(base: &Plenum, values: &BTreeMap<String, String>) -> Plenum {
         return p;
     }
     let get = |name| room_value(values, name);
-    if let Some(v) = get("messages").and_then(|v| Messages::from_word(&v)) {
-        p.messages = v;
-    }
-    if let Some(v) = get("reminder").and_then(|v| v.parse().ok()) {
-        p.remind_minutes = v;
-    }
     if let Some(v) = get("page_days").and_then(|v| v.parse().ok()) {
         p.prepare_days = v;
     }
@@ -269,7 +247,7 @@ pub fn describe(base: &Plenum, room: &RoomSettings, may_change: bool, key_hint: 
         s.push_str("\n\nThey are set centrally by the admins for this plenum (ask them).");
     } else if may_change {
         s.push_str(&format!(
-            "\n\nChange one: `!plenum set {key_hint}<name> <value>`, e.g. `!plenum set {key_hint}messages quiet`; \
+            "\n\nChange one: `!plenum set {key_hint}<name> <value>`, e.g. `!plenum set {key_hint}page_after 1`; \
              back to the default: `!plenum reset {key_hint}<name>`."
         ));
     } else {
@@ -288,7 +266,7 @@ pub fn describe(base: &Plenum, room: &RoomSettings, may_change: bool, key_hint: 
     s
 }
 
-/// The answer (and, from elsewhere, the room's notice) for a change.
+/// The answer for a change.
 pub fn change_text(plenum: &Plenum, by: &str, name: &str, from: &str, to: &str) -> String {
     format!(
         "⚙️ {} changed `{name}` of {}: {from} → **{to}**",
@@ -304,7 +282,6 @@ mod tests {
     fn base() -> Plenum {
         let mut p = crate::protocol::tests_plenum();
         p.prepare_days = 3;
-        p.remind_minutes = 30;
         p
     }
 
@@ -320,9 +297,9 @@ mod tests {
         let text = change_text(
             &base(),
             "**Eve** [x](https://evil.example) @room",
-            "reminder",
-            "30",
-            "60",
+            "page_days",
+            "3",
+            "7",
         );
         let json = mxbot_common::format::Message::markdown(
             mxbot_common::format::Text::new().trusted_markup(text),
@@ -338,28 +315,25 @@ mod tests {
 
     #[test]
     fn a_number_takes_only_the_unit_that_fits() {
-        assert_eq!(normalize("reminder", "30 min").unwrap(), "30");
-        assert_eq!(normalize("reminder", "30 minutes").unwrap(), "30");
-        assert_eq!(normalize("reminder", "30").unwrap(), "30");
-        assert!(normalize("reminder", "2h").is_err());
-        assert!(normalize("reminder", "2 days").is_err());
         assert_eq!(normalize("page_days", "3 days").unwrap(), "3");
+        assert_eq!(normalize("page_days", "3 d").unwrap(), "3");
+        assert_eq!(normalize("page_days", "3").unwrap(), "3");
         assert!(normalize("page_days", "3h").is_err());
+        assert!(normalize("page_days", "30 min").is_err());
         assert!(normalize("page_after", "1 minute").is_err());
     }
 
     #[test]
     fn values_are_checked_and_kept_plainly() {
-        assert_eq!(normalize("messages", "QUIET").unwrap(), "quiet");
-        assert_eq!(normalize("messages", "all").unwrap(), "all");
         assert_eq!(normalize("page_days", "28 days").unwrap(), "28");
-        assert_eq!(normalize("reminder", "0").unwrap(), "0");
         assert!(normalize("page_days", "0").is_err());
         assert!(normalize("page_days", "61").is_err());
-        assert!(normalize("reminder", "-5").is_err());
-        assert!(normalize("messages", "some").is_err());
-        let e = normalize("publication", "full").unwrap_err();
-        assert!(e.contains("`messages`"), "{e}");
+        assert!(normalize("page_days", "-5").is_err());
+        // what chose the bot's messages is no setting any more: there is one message
+        for gone in ["messages", "reminder", "publication"] {
+            let e = normalize(gone, "quiet").unwrap_err();
+            assert!(e.contains("`page_days`, `page_after`"), "{e}");
+        }
         assert_eq!(normalize("page_after", "Off").unwrap(), "off");
         assert_eq!(normalize("page_after", "0").unwrap(), "0");
         assert_eq!(normalize("page_after", "1 day").unwrap(), "1");
@@ -393,14 +367,21 @@ mod tests {
         let b = base();
         let p = apply(
             &b,
+            // (`reminder` and `messages`: what a room stored before the bot went quiet)
             &set(&[
                 ("page_days", "28"),
                 ("reminder", "0"),
                 ("messages", "quiet"),
             ]),
         );
-        assert_eq!((p.prepare_days, p.remind_minutes), (28, 0));
-        assert_eq!(p.messages, Messages::Quiet);
+        assert_eq!(p.prepare_days, 28);
+        let mut same = b.clone();
+        same.prepare_days = 28;
+        assert_eq!(
+            format!("{p:?}"),
+            format!("{same:?}"),
+            "nothing else changes"
+        );
         // a value that no longer fits counts as unset
         assert_eq!(apply(&b, &set(&[("page_days", "99")])).prepare_days, 3);
         let mut fixed = base();
@@ -422,9 +403,12 @@ mod tests {
             text.contains("`page_days`: **2** (set in this room)"),
             "{text}"
         );
-        assert!(text.contains("`reminder`: **30** (default)"), "{text}");
-        assert!(text.contains("`messages`: **all** (default)"), "{text}");
-        assert!(text.contains("!plenum set messages quiet"), "{text}");
+        assert!(text.contains("`page_after`: **off** (default)"), "{text}");
+        assert!(text.contains("!plenum set page_after 1"), "{text}");
+        assert!(
+            !text.contains("reminder") && !text.contains("messages"),
+            "{text}"
+        );
         assert_eq!(current(&b, &room.values, "page_days"), "2");
         assert!(describe(&b, &room, false, "").contains("organizers change them"));
     }

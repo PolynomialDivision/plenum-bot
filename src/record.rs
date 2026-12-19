@@ -2971,6 +2971,7 @@ pub fn parse(text: &str, source: Source) -> Record {
 
 impl Record {
     /// The items of `kind`.
+    #[cfg(test)]
     pub fn of(&self, kind: Kind) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |i| i.kind == kind)
     }
