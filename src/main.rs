@@ -39,6 +39,7 @@ mod record;
 mod schedule;
 mod state;
 mod stay;
+mod summary;
 
 use std::{
     collections::HashSet,

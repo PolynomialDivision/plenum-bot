@@ -709,7 +709,7 @@ pub fn has_heading(markdown: &str, heading_line: &str) -> bool {
 
 /// Text from the chat as Markdown that stays text: no syntax of its own, escapes for what
 /// Outline would read as formatting.
-fn literal(text: &str) -> String {
+pub(crate) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     if text.starts_with(':') {
         out.push('\\');

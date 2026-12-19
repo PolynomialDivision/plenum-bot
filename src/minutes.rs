@@ -308,12 +308,16 @@ fn is_list_line(line: &str) -> bool {
 
 /// The message's text as Markdown for its wiki copy (CHAT-MINUTES.md §2): a chat line
 /// break is a line, so it becomes a paragraph break (list items and table rows stay
-/// together); code blocks as they are; a line cannot open a notice; mentions keep their
+/// together); lines people indented below another line are list points
+/// ([`crate::record::typed_indents`]); code blocks as they are; a line cannot open a notice; mentions keep their
 /// label, images become links, links other than http, https and mailto become text.
 ///
 /// `text` is without the reply's fallback already ([`page_lines`]): taken off a second time it
 /// would take a quote the minutes start with after their title line.
 pub fn to_wiki(text: &str) -> String {
+    // typed indentation as list points, as the reader takes it (Markdown would show such
+    // lines as code, or join them to the line above)
+    let text = &crate::record::typed_indents(text);
     let mut out = String::new();
     let mut prev = Block::Start;
     let mut code = false;

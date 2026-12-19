@@ -68,6 +68,26 @@ pub struct Item {
     /// ("Decisions:" and its points): only then does its topic say what it is about (a
     /// section after all topics, as old templates have it, is about none of them).
     pub marked: bool,
+    /// A word says what it is ("Approved: …", a point under "Decisions:"), or the mark people
+    /// are told to use for it (✅, 🤝): not a mark that is as often a remark ("❌ no vote
+    /// yet", "👍 good idea").
+    pub explicit: bool,
+    /// It stands where the minutes tell what was said or what was before (a discussion, a
+    /// background, the agenda, who was there, a quote), or as a mark in a list of something
+    /// else (✅ on a task): read for the plenum's lists as ever, never a decision of the
+    /// result ([`crate::summary`]).
+    pub aside: bool,
+    /// The lines below it that belong to it (nested points, further lines of its point): a
+    /// decision's amount, condition, place or limit. Only a decision has them.
+    pub details: Vec<Detail>,
+}
+
+/// A line below a decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    /// How deep below the decision (1: right below it).
+    pub level: usize,
+    pub text: String,
 }
 
 /// What a text says.
@@ -395,6 +415,11 @@ const LABELS: &[(Section, &[&str])] = &[
         &[
             "notes",
             "note",
+            "discussion notes",
+            "discussion points",
+            "notes from the discussion",
+            "diskussionsnotizen",
+            "diskussionspunkte",
             "notizen",
             "notiz",
             "discussion",
@@ -526,6 +551,8 @@ const LABELS: &[(Section, &[&str])] = &[
             "agenda",
             "tagesordnung",
             "tagesordnungspunkte",
+            // ("Top" alone heads the agenda; with a number it is a topic: `section_of`)
+            "top",
             "tops",
             "themen",
             "topics",
@@ -572,6 +599,8 @@ const ALONE: &[&str] = &[
     "kontext",
     "discussion",
     "diskussion",
+    "discussion notes",
+    "diskussionsnotizen",
     "notes",
     "notizen",
     "summary",
@@ -594,6 +623,8 @@ const ALONE: &[&str] = &[
     "to-do",
     "to-dos",
     "to dos",
+    "action",
+    "actions",
     "action items",
     "next steps",
     "aufgabe",
@@ -605,6 +636,7 @@ const ALONE: &[&str] = &[
     "fragen",
     "agenda",
     "tagesordnung",
+    "top",
     "tops",
     "resultat",
     "resultate",
@@ -1038,7 +1070,8 @@ fn section_of(words: &str) -> Option<Section> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    if unnumbered != words {
+    // (not "TOP 3": a topic's number, `numbered_topic`)
+    if unnumbered != words && unnumbered != "top" {
         if let Some(section) = exact_section(&unnumbered) {
             return Some(section);
         }
@@ -1062,15 +1095,69 @@ fn only_above_a_list(words: &str) -> bool {
 
 /// `(kind, rest)` of a line that starts with an item marker.
 fn marker(text: &str) -> Option<(Kind, &str)> {
+    marked_by(text).map(|(kind, _, rest)| (kind, rest))
+}
+
+/// `(kind, mark, rest)` of a line that starts with an item marker.
+fn marked_by(text: &str) -> Option<(Kind, &'static str, &str)> {
     let t = text.trim_start_matches(['*', '_', ' ']);
     for (kind, marks) in MARKERS {
         for m in *marks {
             if let Some(rest) = t.strip_prefix(m) {
-                return Some((*kind, rest.trim_start_matches(['*', '_', ' ', ':'])));
+                return Some((*kind, m, rest.trim_start_matches(['*', '_', ' ', ':'])));
             }
         }
     }
     None
+}
+
+/// The marks that say "decided" by themselves: the ones the wiki's own help tells people to
+/// start a decision with. Every other mark of a decision's kind is a remark as often ("❌ no
+/// vote yet", "👍 good idea", "⛔ do not park here") and decides only with a word after it
+/// ("❌ Rejected: …").
+const SURE_MARKS: [&str; 4] = ["✅", "✔", "✓", "🤝"];
+
+/// Whether a kind is a decision.
+pub fn decides(kind: Kind) -> bool {
+    matches!(kind, Kind::Approved | Kind::Compromise | Kind::Rejected)
+}
+
+/// Whether a line names a decision in a word: "Approved: …", "✅ Beschluss: …", "[Decision]
+/// …", also after the result's label ("Outcome: Decision: …").
+fn says_decision(text: &str) -> bool {
+    let rest = marker(text).map_or(text, |(_, rest)| rest);
+    match inline_label(rest).or_else(|| loose_label(rest)) {
+        Some((Section::Items(kind), _)) => decides(kind),
+        Some((Section::Outcome, rest)) => says_decision(&rest),
+        _ => false,
+    }
+}
+
+/// The decision a line names in a word after a sentence: "We compared three models.
+/// Decision: we buy the small one." (the decision is the line's rest). Only a decision's
+/// label right at a sentence's start, with its colon: a word of the sentence ("we could not
+/// reach a decision: too few of us") is none.
+fn said_after_a_sentence(text: &str) -> Option<(Kind, String)> {
+    (text.match_indices(['.', '!', '?']))
+        .filter_map(|(at, _)| text[at + 1..].strip_prefix(' '))
+        .find_map(|tail| match inline_label(tail.trim_start())? {
+            (Section::Items(kind), rest) if decides(kind) && !rest.is_empty() => {
+                entry(&rest).map(|text| (settled(kind, &text), text))
+            }
+            _ => None,
+        })
+}
+
+/// Whether a line's decision is one only by a mark that is no sure one ([`SURE_MARKS`]): at
+/// its start, after the result's label or after a topic's name ("Projector: ❌ too dear").
+fn weakly_marked(text: &str) -> bool {
+    let weak = |t: &str| {
+        marked_by(t).is_some_and(|(kind, mark, _)| decides(kind) && !SURE_MARKS.contains(&mark))
+            && !says_decision(t)
+    };
+    weak(text)
+        || (text.split_once(": "))
+            .is_some_and(|(head, rest)| head.chars().count() <= 40 && weak(rest))
 }
 
 /// What a line of a page says by its marker (the same markers as in the chat): `(kind, text)`
@@ -1806,18 +1893,38 @@ fn numbered_topic(text: &str) -> Option<String> {
     (title.chars().any(char::is_alphabetic)).then(|| title.to_owned())
 }
 
+/// `(parts, title)` of a line that starts with the number of an outline's point: "2. Dryer",
+/// "1 Room group", "1.3 Urgent matters", "3) Bins" (one part, one, two, one). Not a time, a
+/// year or a day ("19:00 open end", "2026 was …", "6 December"). A title by itself it is not:
+/// "2 people were against" starts so too ([`parse`] asks for more).
+fn outline_number(text: &str) -> Option<(usize, &str)> {
+    let t = text.trim_start();
+    let end = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let number = t[..end].trim_end_matches('.');
+    let parts = number.split('.').count();
+    if number.is_empty() || parts > 4 || number.split('.').any(|p| p.is_empty() || p.len() > 2) {
+        return None;
+    }
+    let rest = &t[end..];
+    let title = rest.strip_prefix(')').unwrap_or(rest).strip_prefix(' ')?;
+    let title = title.trim();
+    // (told by the title: "1.3" is a point of an outline as often as the first of March)
+    (title.starts_with(char::is_alphabetic) && !names_a_date(title)).then_some((parts, title))
+}
+
 /// A topic's title: without a leading emoji, number or trailing colon.
 fn topic_title(text: &str) -> String {
     let t = text.trim();
     let t = t.trim_start_matches(|c: char| !c.is_alphanumeric());
     // "1. Dishwasher", "TOP 3: Projector", "3) Projector"
+    // (and "1.3 Urgent matters": a point of an outline)
     let t = match t.split_once([' ', ')']) {
         Some((head, rest))
-            if head
-                .trim_end_matches(['.', ':', ')'])
-                .chars()
-                .all(|c| c.is_ascii_digit())
-                && !head.is_empty() =>
+            if head.starts_with(|c: char| c.is_ascii_digit())
+                && (head.trim_end_matches([':', ')']).chars())
+                    .all(|c| c.is_ascii_digit() || c == '.') =>
         {
             rest.trim_start()
         }
@@ -1856,6 +1963,20 @@ struct Unit {
     /// In the wiki: after a Shift-Enter inside its paragraph (a continuation of the line
     /// before, unless it starts an item of its own).
     soft: bool,
+    /// Which list its item is a point of (0: none): a list of another kind right below one
+    /// ("1." after "-") is another list.
+    list: usize,
+    /// The only point of a numbered list ("2. Dryer" and then text): a numbered line, as
+    /// people write a topic's title.
+    alone: bool,
+    /// Inside a quote (`>`): what someone else said, or what was said before. A line that
+    /// starts as code too (an example of how to write something).
+    quoted: bool,
+    /// How far its line is indented in the text.
+    indent: usize,
+    /// A list item with anything after it in its item, indented or not ("2. Dryer" and the
+    /// topic's text right below it).
+    titles: bool,
 }
 
 /// Builds the lines while the parser walks the document.
@@ -1870,9 +1991,17 @@ struct Lines<'a> {
     cur_line: Option<usize>,
     last_line: Option<usize>,
     strong: usize,
+    /// Inside how many struck-out spans (their text is not read: it was taken back).
+    struck: usize,
+    quotes: usize,
     depth: usize,
     items: Vec<usize>,
     next_item: usize,
+    /// The open lists (their numbers; 0: a list of points without numbers).
+    lists: Vec<usize>,
+    next_list: usize,
+    /// How many points each numbered list has, by its number.
+    numbered: std::collections::HashMap<usize, usize>,
     item_fresh: bool,
     heading: Option<u8>,
     pending_gap: bool,
@@ -1898,11 +2027,15 @@ impl Lines<'_> {
 
     fn piece(&mut self, s: &str, offset: usize) {
         if self.cur_line.is_none() {
-            self.cur_line = Some(self.line_of(offset));
+            let line = self.line_of(offset);
+            self.cur_line = Some(line);
+            self.cur.indent = self.source_lines.get(line).map_or(0, |l| indent_of(l));
         }
         if self.cur.text.is_empty() {
             self.cur.depth = self.depth;
             self.cur.item = self.items.last().copied().unwrap_or(0);
+            self.cur.list = self.lists.last().copied().unwrap_or(0);
+            self.cur.quoted = self.quotes > 0;
             self.cur.item_start = self.item_fresh;
             self.cur.heading = self.heading;
             self.cur.soft = self.soft_next;
@@ -1946,11 +2079,80 @@ impl Lines<'_> {
     }
 }
 
+/// How far a line is indented, in columns (a tab as four).
+fn indent_of(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Whether a line (without its indentation) starts a list point, as Markdown or as people
+/// type one ("•", "–").
+fn starts_point(t: &str) -> bool {
+    crate::protocol::strip_list_marker(t).1.len() != t.len() || t.starts_with(['•', '–', '—'])
+}
+
+/// Chat text with typed indentation as list points. People indent the lines that belong to
+/// the line above them ("✅ Approved:", an empty line, four indented lines); Markdown reads
+/// such lines as a code block or as more of the paragraph above, and what they belong to is
+/// lost. So a line indented by two columns or more that is no list point and stands below
+/// none becomes one ("- "), and a run of such lines loses the indentation of its first line
+/// (deeper lines stay deeper: points below a point). Below a list point indentation is
+/// Markdown's own (a further line of the point, a nested list) and stays. Code blocks stay.
+///
+/// One line stays one line: the wiki's copy of minutes is written from the same text
+/// ([`crate::minutes::to_wiki`]), so the page shows the points this reader reads.
+pub(crate) fn typed_indents(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut code = false;
+    // below a list point; the indentation of the first line of the run of indented lines
+    let mut in_list = false;
+    let mut run: Option<usize> = None;
+    for line in text.lines() {
+        if code {
+            code = !crate::minutes::closes_fence(line);
+            out.push(line.to_owned());
+            continue;
+        }
+        if crate::minutes::opens_fence(line) {
+            (code, in_list, run) = (true, false, None);
+            out.push(line.to_owned());
+            continue;
+        }
+        let t = line.trim_start();
+        if t.is_empty() {
+            out.push(line.to_owned());
+            continue;
+        }
+        let width = indent_of(line);
+        if width < 2 {
+            (in_list, run) = (starts_point(t), None);
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_list {
+            out.push(line.to_owned());
+            continue;
+        }
+        let pad = " ".repeat(width.saturating_sub(*run.get_or_insert(width)));
+        out.push(if starts_point(t) {
+            format!("{pad}{t}")
+        } else {
+            format!("{pad}- {t}")
+        });
+    }
+    out.join("\n")
+}
+
 /// Chat text with the list marks phones and people type that Markdown does not know ("•",
-/// "–", "—" and a "-" right before a letter) as "- ", outside code blocks.
+/// "–", "—" and a "-" right before a letter) as "- ", outside code blocks. A quote ends with
+/// its last "> " line: the line typed right below it is the writer's own (Markdown would
+/// take it into the quote).
 fn typed_lists(text: &str) -> String {
     let mut out = Vec::new();
     let mut code = false;
+    let mut quote = false;
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
@@ -1960,6 +2162,10 @@ fn typed_lists(text: &str) -> String {
             out.push(line.to_owned());
             continue;
         }
+        if quote && !t.is_empty() && !t.starts_with('>') {
+            out.push(String::new());
+        }
+        quote = t.starts_with('>');
         let indent = &line[..line.len() - t.len()];
         let mut fixed = None;
         for mark in ['•', '–', '—', '-'] {
@@ -1982,7 +2188,7 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
     let text = match source {
         // Shift-Enter in Outline is a literal "\n" inside a paragraph
         Source::Wiki => text.replace("\\n", "\n"),
-        Source::Chat => typed_lists(text),
+        Source::Chat => typed_lists(&typed_indents(text)),
     };
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TASKLISTS);
@@ -2001,9 +2207,14 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
         cur_line: None,
         last_line: None,
         strong: 0,
+        struck: 0,
+        quotes: 0,
         depth: 0,
         items: Vec::new(),
         next_item: 0,
+        lists: Vec::new(),
+        next_list: 0,
+        numbered: std::collections::HashMap::new(),
         item_fresh: false,
         heading: None,
         pending_gap: false,
@@ -2053,14 +2264,21 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
                 b.flush();
                 b.soft_next = false;
             }
-            Event::Start(Tag::List(_)) => {
+            Event::Start(Tag::List(first)) => {
                 b.flush();
                 b.soft_next = false;
                 b.depth += 1;
+                b.next_list += 1;
+                let id = b.next_list;
+                b.lists.push(id);
+                if first.is_some() {
+                    b.numbered.insert(id, 0);
+                }
             }
             Event::End(TagEnd::List(_)) => {
                 b.flush();
                 b.depth = b.depth.saturating_sub(1);
+                b.lists.pop();
             }
             Event::Start(Tag::Item) => {
                 b.flush();
@@ -2069,6 +2287,9 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
                 let id = b.next_item;
                 b.items.push(id);
                 b.item_fresh = true;
+                if let Some(points) = (b.lists.last()).and_then(|l| b.numbered.get_mut(l)) {
+                    *points += 1;
+                }
             }
             Event::End(TagEnd::Item) => {
                 b.flush();
@@ -2085,6 +2306,18 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
             }
             Event::Start(Tag::Strong) => b.strong += 1,
             Event::End(TagEnd::Strong) => b.strong = b.strong.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => b.struck += 1,
+            Event::End(TagEnd::Strikethrough) => b.struck = b.struck.saturating_sub(1),
+            Event::Start(Tag::BlockQuote(_)) => {
+                b.flush();
+                b.quotes += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                b.flush();
+                b.quotes = b.quotes.saturating_sub(1);
+            }
+            // (struck out: taken back, not read)
+            Event::Text(_) | Event::Code(_) if b.struck > 0 => {}
             Event::Text(s) => {
                 // a line break inside a text (Outline's Shift-Enter, after the replace above)
                 for (n, piece) in s.split('\n').enumerate() {
@@ -2094,14 +2327,19 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
                     b.piece(piece, range.start);
                 }
             }
-            Event::Code(s) => b.piece(&s, range.start),
+            Event::Code(s) => {
+                // a line that starts as code shows how something is written: an example
+                let example = b.cur.text.is_empty();
+                b.piece(&s, range.start);
+                b.cur.quoted |= example;
+            }
             _ => {}
         }
     }
     b.flush();
     // in the wiki a Shift-Enter line that starts nothing of its own continues the line before
     let mut out: Vec<Unit> = Vec::new();
-    for u in b.out {
+    for u in std::mem::take(&mut b.out) {
         let continues = u.soft
             && u.checkbox.is_none()
             && marker(&u.text).is_none()
@@ -2118,12 +2356,47 @@ fn units(text: &str, source: Source) -> Vec<Unit> {
     for i in 0..out.len() {
         if out[i].item_start {
             let (item, depth) = (out[i].item, out[i].depth);
-            out[i].children = out
-                .get(i + 1)
+            let indent = out[i].indent;
+            // (a further line of the point is indented; one that is not is the minutes'
+            // next line, which Markdown joins to the point above it)
+            out[i].children = out.get(i + 1).is_some_and(|n| {
+                n.depth > depth || (n.item == item && !n.item_start && n.indent > indent)
+            });
+            out[i].titles = (out.get(i + 1))
                 .is_some_and(|n| n.depth > depth || (n.item == item && !n.item_start));
+            out[i].alone = b.numbered.get(&out[i].list) == Some(&1);
         }
     }
     out
+}
+
+/// Whether a line is a label and nothing else: a section's name alone, in bold or with a
+/// colon ("Background", "**Outcome**", "Decisions:"), or a mark with a decision's word ("✅
+/// Approved:").
+fn is_label(u: &Unit) -> bool {
+    let t = u.text.trim();
+    let words = label_words(t);
+    let named = if u.bold || u.heading.is_some() || t.ends_with(':') {
+        section_of(&words).is_some()
+    } else {
+        alone_section(&words).is_some()
+    };
+    let marked = marker(t).is_some_and(
+        |(_, rest)| matches!(inline_label(rest), Some((Section::Items(_), r)) if r.is_empty()),
+    );
+    t.chars().count() <= SHORT && (named || marked)
+}
+
+/// Whether a line says what it is by a mark or a word at its start: "✅ a second lid",
+/// "Decision: …", "- [ ] Ben asks".
+fn says_what(u: &Unit) -> bool {
+    let t = u.text.trim();
+    marker(t).is_some()
+        || u.checkbox.is_some()
+        || matches!(
+            inline_label(t).or_else(|| loose_label(t)),
+            Some((Section::Items(_) | Section::Outcome, _))
+        )
 }
 
 /// An open section.
@@ -2135,6 +2408,64 @@ struct Open {
     list: Option<bool>,
     /// Opened by a heading ("## Tasks"): what follows it after an empty line is its.
     heading: bool,
+    /// The list its points are of, and how deep they stand (set with its first point).
+    points: Option<(usize, usize)>,
+    /// A list of the whole meeting's decisions ("Decisions:", "Beschlüsse" after an empty
+    /// line): its points are about no topic, though the last one's text stands above it.
+    general: bool,
+}
+
+impl Open {
+    fn at(section: Section, u: &Unit, words: &str) -> Self {
+        Self {
+            section,
+            depth: if u.item_start { u.depth } else { 0 },
+            list: None,
+            heading: u.heading.is_some(),
+            points: None,
+            general: u.gap && u.depth == 0 && listed(GENERAL, words),
+        }
+    }
+
+    /// A line is its entry: the first one says whether its entries are a list's points.
+    fn takes(&mut self, u: &Unit) {
+        if self.list.is_none() {
+            self.list = Some(u.item_start);
+            self.points = u.item_start.then_some((u.list, u.depth));
+        }
+    }
+
+    /// Whether a line stands in it: not the line that follows its list.
+    fn holds(&self, u: &Unit) -> bool {
+        !(self.list == Some(true) && !u.item_start)
+    }
+}
+
+/// The labels of a list of all the decisions of a meeting (as [`label_words`] gives them).
+const GENERAL: &[&str] = &[
+    "decisions",
+    "resolutions",
+    "agreements",
+    "beschlüsse",
+    "beschluesse",
+    "entscheidungen",
+    "vereinbarungen",
+];
+
+/// The decision the lines below belong to.
+struct Parent {
+    /// Its place in the record's items.
+    item: usize,
+    /// How deep its line stands, how far it is indented and (a list point) which point it
+    /// is.
+    depth: usize,
+    indent: usize,
+    point: usize,
+    /// No line below it yet.
+    fresh: bool,
+    /// The depth of a line below it that is something of its own (a task, a label): what
+    /// stands deeper than that belongs to that line.
+    own: Option<usize>,
 }
 
 /// What `text` says.
@@ -2190,6 +2521,9 @@ pub fn parse(text: &str, source: Source) -> Record {
                 topic: topics.last().map(|(_, t)| t.clone()),
                 text,
                 marked,
+                explicit: true,
+                aside: false,
+                details: Vec::new(),
             };
             if !rec
                 .items
@@ -2249,246 +2583,387 @@ pub fn parse(text: &str, source: Source) -> Record {
         }
     };
 
+    // the decision the lines below belong to (its conditions, its amount)
+    let mut parent: Option<Parent> = None;
+
     for (i, u) in us.iter().enumerate() {
         let t = u.text.trim();
         let list = u.depth > 0;
-        // a section ends: at a gap once it has entries, or before it has any unless a list
-        // or a heading's text follows ("Tasks:" left empty, then the minutes go on); a list
-        // label's at its level again
-        if let Some(o) = &open {
-            // (the result's label too: the template has "**Outcome**" on a line of its own,
-            // and what people write below it after an empty line is the result; what it
-            // makes of an unmarked line is a result, never a decision or a task)
-            let waits = u.item_start || o.heading || o.section == Section::Outcome;
-            let gap_ends = u.gap && (o.list.is_some() || !waits);
-            let out_of_label = o.depth > 0 && u.depth <= o.depth && u.item_start;
-            if gap_ends || out_of_label {
-                open = None;
-            }
-        }
-        // the minutes' title
-        if (i == 0 || u.heading == Some(1)) && is_title(t) && marker(t).is_none() {
-            continue;
-        }
-        let short = t.chars().count() <= SHORT;
-        // a section's name alone on a line of its own ("Outcome", "Beschlüsse"), as written
-        let bare = short
-            && u.depth == 0
-            && u.heading.is_none()
-            && !u.bold
-            && u.checkbox.is_none()
-            && !t.contains(':')
-            && alone_section(&label_words(t)).is_some();
-        // a heading, a line in bold: a label or a topic
-        if u.heading.is_some()
-            || bare
-            || (u.bold && short && marker(t).is_none() && u.checkbox.is_none())
-        {
-            let words = label_words(t);
-            // a numbered heading is a topic whatever its title: the chat template numbers the
-            // page's topics ("## 2. Aufgaben"), which may be named like a label
-            let numbered = (t.split_once([' ', ')']))
-                .map(|(head, _)| head.trim_end_matches(['.', ')']))
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            if let Some(section) = section_of(&words).filter(|_| !numbered) {
-                // a heading label ("## Tasks") ends the topics at its level and below
-                if let Some(h) = u.heading {
-                    while topics.last().is_some_and(|(l, _)| *l >= usize::from(h)) {
-                        topics.pop();
-                    }
-                }
-                let in_about = about && u.heading.is_none();
-                about = match section {
-                    _ if listed(ABOUT, &words) => true,
-                    Section::Items(_) => in_about,
-                    _ => false,
-                };
-                if in_about && matches!(section, Section::Items(_)) {
-                    open = None;
-                    continue;
-                }
-                open = Some(Open {
-                    section,
-                    depth: if u.item_start { u.depth } else { 0 },
-                    list: None,
-                    heading: u.heading.is_some(),
-                });
-                continue;
-            }
-            // ("## Report: the finance group" is a topic, not a note that is read for nothing)
-            // (and a numbered one is a topic whatever its title: "## 1. Beschluss: Keller", a
-            // topic of the page the chat template wrote so)
-            let labelled = inline_label(t).filter(|(s, r)| {
-                !r.is_empty() && !numbered && !(u.heading.is_some() && *s == Section::Notes)
-            });
-            if let Some((section, rest)) = labelled {
-                match said_in_outcome(&rest).filter(|_| section == Section::Outcome) {
-                    Some((kind, text)) => emit(&mut rec, &topics, kind, &text, true),
-                    None => {
-                        section_entry(&mut rec, &topics, section, &rest, true);
-                    }
-                }
-                rec.substance += usize::from(section != Section::Admin);
-                // (the result on its label's line ends what the topic is about, as on a page)
-                about &= section != Section::Outcome;
-                open = None;
-                continue;
-            }
-            let level = match u.heading {
-                Some(h) => usize::from(h),
-                None if list => 10 + u.depth,
-                None => 7,
-            };
-            let title = topic_title(t);
-            if !title.is_empty() {
-                push_topic(&mut topics, &mut rec, level, title);
-            }
-            open = None;
-            about = false;
-            continue;
-        }
-        // a line with a marker
-        if let Some((kind, rest)) = marker(t) {
-            // "✅ Approved: …": the label says it again; "❌ Abgelehnt: …" too
-            let (kind, rest) = match inline_label(rest).or_else(|| loose_label(rest)) {
-                Some((Section::Items(k), r)) => (k, r),
-                Some((Section::Outcome, r)) => (kind, r),
-                _ => (kind, rest.to_owned()),
-            };
-            if entry(&rest).is_some() {
-                rec.substance += 1;
-            }
-            emit(&mut rec, &topics, kind, &rest, true);
-            if let Some(o) = &mut open {
-                o.list.get_or_insert(u.item_start);
-            }
-            continue;
-        }
-        if let Some(done) = u.checkbox {
-            let in_done = open
-                .as_ref()
-                .is_some_and(|o| o.section == Section::Items(Kind::Done));
-            match (done, in_done) {
-                (true, _) => emit(&mut rec, &topics, Kind::Done, t, true),
-                // the template's open tasks under "Done:" that nobody ticked: not read, and
-                // nothing written into the template either
-                (false, true) => continue,
-                (false, false) => emit(&mut rec, &topics, Kind::Task, t, true),
-            }
-            if entry(t).is_some() {
-                rec.substance += 1;
-            }
-            continue;
-        }
-        // "Label: text" or "Label:" alone; a label written another way ("[Decision] …",
-        // "TODO …"), not in an agenda's list, whose points are titles
-        let listing =
-            (open.as_ref()).is_some_and(|o| matches!(o.section, Section::Agenda | Section::Next));
-        // "TOP 1: Heizung", "Punkt 2 – Garten", "Item 3: Bins": a topic
-        if let Some(title) = numbered_topic(t).filter(|_| short && !listing) {
-            let level = if list { 10 + u.depth } else { 8 };
-            push_topic(&mut topics, &mut rec, level, title);
-            open = None;
-            about = false;
-            continue;
-        }
-        let labelled = inline_label(t).or_else(|| loose_label(t).filter(|_| !listing));
-        if let Some((section, rest)) = labelled {
-            if rest.is_empty() {
-                let words = label_words(t);
-                let in_about = about;
-                about = match section {
-                    _ if listed(ABOUT, &words) => true,
-                    Section::Items(_) => in_about,
-                    _ => false,
-                };
-                if in_about && matches!(section, Section::Items(_)) {
-                    open = None;
-                    continue;
-                }
-                open = Some(Open {
-                    section,
-                    depth: if u.item_start { u.depth } else { 0 },
-                    list: None,
-                    heading: false,
-                });
-            } else {
-                rec.substance += usize::from(section != Section::Admin);
-                // ("Ergebnis: lange geredet" ends what the topic is about, as on a page)
-                about &= section != Section::Outcome;
-                if section == Section::Agenda {
-                    for part in rest.split([',', ';']) {
-                        section_entry(&mut rec, &topics, section, part, true);
-                    }
-                } else if let Some((kind, text)) =
-                    said_in_outcome(&rest).filter(|_| section == Section::Outcome)
-                {
-                    // "Outcome: ✅ we buy one", "Ergebnis: Beschluss: wir kaufen eine"
-                    emit(&mut rec, &topics, kind, &text, true);
+        let made = rec.items.len();
+        // where the line stands: where nothing is a decision of this meeting, and where
+        // only a word makes one (see `Item::aside`)
+        let (mut told, mut listed_elsewhere) = (about || u.quoted, false);
+        'line: {
+            // a line below a decision belongs to it, unless it is something of its own
+            if let Some(pa) = &mut parent {
+                let nested = u.depth > pa.depth && !(pa.depth == 0 && pa.fresh && u.gap);
+                // (a further line of its point is indented; one that is not is the next
+                // line of the minutes, which Markdown joins to the point above it)
+                let further =
+                    pa.point != 0 && u.item == pa.point && !u.item_start && u.indent > pa.indent;
+                if !(nested || further) {
+                    parent = None;
                 } else {
-                    section_entry(&mut rec, &topics, section, &rest, true);
+                    pa.fresh = false;
+                    if pa.own.is_some_and(|depth| u.depth <= depth) {
+                        pa.own = None;
+                    }
+                    let label = inline_label(t).or_else(|| loose_label(t));
+                    let own = marker(t).is_some()
+                        || u.checkbox.is_some()
+                        || u.heading.is_some()
+                        || matches!(label, Some((Section::Items(_) | Section::Outcome, _)))
+                        || postponed_after(t).is_some();
+                    if own {
+                        pa.own = Some(u.depth);
+                    } else if pa.own.is_none() {
+                        if let Some(text) = entry(t) {
+                            rec.items[pa.item].details.push(Detail {
+                                level: u.depth.saturating_sub(pa.depth).max(1),
+                                text,
+                            });
+                            rec.substance += 1;
+                        }
+                        break 'line;
+                    }
+                }
+            }
+            // a section ends: at a gap once it has entries, or before it has any unless a list
+            // or a heading's text follows ("Tasks:" left empty, then the minutes go on); a list
+            // label's at its level again; at a numbered line right below its points ("- …",
+            // "- …", then "3. Water heater": the next topic's title)
+            if let Some(o) = &open {
+                // (the result's label too: the template has "**Outcome**" on a line of its own,
+                // and what people write below it after an empty line is the result; what it
+                // makes of an unmarked line is a result, never a decision or a task)
+                let waits = u.item_start || o.heading || o.section == Section::Outcome;
+                let gap_ends = u.gap && (o.list.is_some() || !waits);
+                let out_of_label = o.depth > 0 && u.depth <= o.depth && u.item_start;
+                let other_list = u.alone
+                    && o.points
+                        .is_some_and(|(list, depth)| u.depth == depth && u.list != list);
+                if gap_ends || out_of_label || other_list {
+                    open = None;
+                }
+            }
+            if let Some(o) = open.as_ref().filter(|o| o.holds(u)) {
+                told |= matches!(
+                    o.section,
+                    Section::Notes | Section::Admin | Section::Agenda | Section::Next
+                );
+                listed_elsewhere = matches!(o.section, Section::Items(kind) if !decides(kind));
+            }
+            // the minutes' title
+            if (i == 0 || u.heading == Some(1)) && is_title(t) && marker(t).is_none() {
+                break 'line;
+            }
+            let short = t.chars().count() <= SHORT;
+            // a section's name alone on a line of its own ("Outcome", "Beschlüsse"), as written
+            let bare = short
+                && (u.depth == 0 || !u.item_start)
+                && u.heading.is_none()
+                && !u.bold
+                && u.checkbox.is_none()
+                && !t.contains(':')
+                && alone_section(&label_words(t)).is_some();
+            // a heading, a line in bold: a label or a topic
+            if u.heading.is_some()
+                || bare
+                || (u.bold && short && marker(t).is_none() && u.checkbox.is_none())
+            {
+                let words = label_words(t);
+                // a numbered heading is a topic whatever its title: the chat template numbers the
+                // page's topics ("## 2. Aufgaben"), which may be named like a label
+                let numbered = (t.split_once([' ', ')']))
+                    .map(|(head, _)| head.trim_end_matches(['.', ')']))
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+                if let Some(section) = section_of(&words).filter(|_| !numbered) {
+                    // a heading label ("## Tasks") ends the topics at its level and below
+                    if let Some(h) = u.heading {
+                        while topics.last().is_some_and(|(l, _)| *l >= usize::from(h)) {
+                            topics.pop();
+                        }
+                    }
+                    let in_about = about && u.heading.is_none();
+                    about = match section {
+                        _ if listed(ABOUT, &words) => true,
+                        Section::Items(_) => in_about,
+                        _ => false,
+                    };
+                    if in_about && matches!(section, Section::Items(_)) {
+                        open = None;
+                        break 'line;
+                    }
+                    open = Some(Open::at(section, u, &words));
+                    break 'line;
+                }
+                // ("## Report: the finance group" is a topic, not a note that is read for nothing)
+                // (and a numbered one is a topic whatever its title: "## 1. Beschluss: Keller", a
+                // topic of the page the chat template wrote so)
+                let labelled = inline_label(t).filter(|(s, r)| {
+                    !r.is_empty() && !numbered && !(u.heading.is_some() && *s == Section::Notes)
+                });
+                if let Some((section, rest)) = labelled {
+                    match said_in_outcome(&rest).filter(|_| section == Section::Outcome) {
+                        Some((kind, text)) => emit(&mut rec, &topics, kind, &text, true),
+                        None => {
+                            section_entry(&mut rec, &topics, section, &rest, true);
+                        }
+                    }
+                    rec.substance += usize::from(section != Section::Admin);
+                    // (the result on its label's line ends what the topic is about, as on a page)
+                    about &= section != Section::Outcome;
+                    told &= section != Section::Outcome || u.quoted;
+                    open = None;
+                    break 'line;
+                }
+                let level = match u.heading {
+                    Some(h) => usize::from(h),
+                    None if list => 10 + u.depth,
+                    None => 7,
+                };
+                let title = topic_title(t);
+                if !title.is_empty() {
+                    push_topic(&mut topics, &mut rec, level, title);
                 }
                 open = None;
+                about = false;
+                break 'line;
             }
-            continue;
-        }
-        // "Projector: ✅ a screen in the basement"
-        if let Some((head, rest)) = t.split_once(": ") {
-            if head.chars().count() <= 40 {
-                if let Some((kind, r)) = marker(rest) {
+            // a line with a marker
+            if let Some((kind, rest)) = marker(t) {
+                // "✅ Approved: …": the label says it again; "❌ Abgelehnt: …" too
+                let (kind, rest) = match inline_label(rest).or_else(|| loose_label(rest)) {
+                    // "✅ Approved:" and nothing after it: what was approved are the points
+                    // below it (not below a label of what the topic is about, as any such label)
+                    Some((section @ Section::Items(_), r)) if r.is_empty() => {
+                        open = (!about).then(|| Open::at(section, u, ""));
+                        break 'line;
+                    }
+                    Some((Section::Items(k), r)) => (k, r),
+                    Some((Section::Outcome, r)) => (kind, r),
+                    // "📌 Action" and nothing else: the mark and the name of its own list
+                    // (a name that is one alone: [`ALONE`])
+                    None if alone_section(&label_words(rest)) == Some(Section::Items(kind)) => {
+                        open = (!about).then(|| Open::at(Section::Items(kind), u, ""));
+                        break 'line;
+                    }
+                    _ => (kind, rest.to_owned()),
+                };
+                if entry(&rest).is_some() {
                     rec.substance += 1;
-                    emit(&mut rec, &topics, kind, &format!("{head}: {r}"), true);
-                    continue;
                 }
+                emit(&mut rec, &topics, kind, &rest, true);
+                if let Some(o) = &mut open {
+                    o.takes(u);
+                }
+                break 'line;
             }
-        }
-        // "Tool shelf: postponed", "Werkzeugregal (vertagt)"
-        if let Some(topic) = postponed_after(t).filter(|_| !listing) {
-            rec.substance += 1;
-            emit(&mut rec, &topics, Kind::Deferred, &topic, true);
-            continue;
-        }
-        rec.substance += 1;
-        let in_section = open.as_ref().map(|o| o.section);
-        // a short line ending with a colon, outside a section's list: a topic ("Beamer:")
-        let colon_topic = short
-            && t.ends_with(':')
-            && !matches!(in_section, Some(Section::Agenda | Section::Next));
-        if colon_topic {
-            rec.substance -= 1;
-            let title = topic_title(t);
-            if !title.is_empty() {
+            if let Some(done) = u.checkbox {
+                let in_done = open
+                    .as_ref()
+                    .is_some_and(|o| o.section == Section::Items(Kind::Done));
+                match (done, in_done) {
+                    (true, _) => emit(&mut rec, &topics, Kind::Done, t, true),
+                    // the template's open tasks under "Done:" that nobody ticked: not read, and
+                    // nothing written into the template either
+                    (false, true) => break 'line,
+                    (false, false) => emit(&mut rec, &topics, Kind::Task, t, true),
+                }
+                if entry(t).is_some() {
+                    rec.substance += 1;
+                }
+                break 'line;
+            }
+            // "Label: text" or "Label:" alone; a label written another way ("[Decision] …",
+            // "TODO …"), not in an agenda's list, whose points are titles
+            let listing = (open.as_ref())
+                .is_some_and(|o| matches!(o.section, Section::Agenda | Section::Next));
+            // "TOP 1: Heizung", "Punkt 2 – Garten", "Item 3: Bins": a topic
+            if let Some(title) = numbered_topic(t).filter(|_| short && !listing) {
                 let level = if list { 10 + u.depth } else { 8 };
                 push_topic(&mut topics, &mut rec, level, title);
-            }
-            open = None;
-            about = false;
-            continue;
-        }
-        // a short list item with points below it, outside a section: a topic
-        let list_topic = u.item_start && u.children && short && open.is_none();
-        if list_topic {
-            rec.substance -= 1;
-            let title = topic_title(t);
-            if !title.is_empty() {
-                push_topic(&mut topics, &mut rec, 10 + u.depth, title);
-            }
-            continue;
-        }
-        if let Some(o) = &mut open {
-            // a line that starts no point (also one Markdown joins to the point above it)
-            // after a section's list ends it: the minutes go on
-            if o.list == Some(true) && !u.item_start {
                 open = None;
-                continue;
+                about = false;
+                break 'line;
             }
-            // in the wiki every line is a paragraph: only points are a section's entries
-            if source == Source::Wiki && !u.item_start && !matches!(o.section, Section::Outcome) {
-                continue;
+            // "2. Dryer", "1.3 Urgent matters": a numbered line that the agenda names, or that
+            // has a label or its own lines right below it, is a topic's title
+            if short && !listing {
+                let numbered = if u.alone && u.depth == 1 {
+                    open.is_none().then_some((1, t))
+                } else if u.depth == 0 {
+                    outline_number(t)
+                } else {
+                    None
+                };
+                let titled = numbered.filter(|(_, title)| {
+                    u.titles
+                        || rec.agenda.iter().any(|a| crate::minutes::same(a, title))
+                        || us.get(i + 1).is_some_and(is_label)
+                });
+                if let Some((parts, title)) = titled {
+                    push_topic(&mut topics, &mut rec, 7 + parts, topic_title(title));
+                    open = None;
+                    about = false;
+                    break 'line;
+                }
             }
-            o.list.get_or_insert(u.item_start);
-            let section = o.section;
-            section_entry(&mut rec, &topics, section, t, false);
+            let labelled = inline_label(t).or_else(|| loose_label(t).filter(|_| !listing));
+            if let Some((section, rest)) = labelled {
+                if rest.is_empty() {
+                    let words = label_words(t);
+                    let in_about = about;
+                    about = match section {
+                        _ if listed(ABOUT, &words) => true,
+                        Section::Items(_) => in_about,
+                        _ => false,
+                    };
+                    if in_about && matches!(section, Section::Items(_)) {
+                        open = None;
+                        break 'line;
+                    }
+                    open = Some(Open::at(section, u, &words));
+                } else {
+                    rec.substance += usize::from(section != Section::Admin);
+                    // ("Ergebnis: lange geredet" ends what the topic is about, as on a page)
+                    about &= section != Section::Outcome;
+                    told &= section != Section::Outcome || u.quoted;
+                    if section == Section::Agenda {
+                        for part in rest.split([',', ';']) {
+                            section_entry(&mut rec, &topics, section, part, true);
+                        }
+                    } else if let Some((kind, text)) =
+                        said_in_outcome(&rest).filter(|_| section == Section::Outcome)
+                    {
+                        // "Outcome: ✅ we buy one", "Ergebnis: Beschluss: wir kaufen eine"
+                        emit(&mut rec, &topics, kind, &text, true);
+                    } else {
+                        section_entry(&mut rec, &topics, section, &rest, true);
+                    }
+                    // a point of an open list that says what it is ("- Proposal: …" under
+                    // "Discussion") is still a point of that list, which goes on
+                    match &mut open {
+                        Some(o) if u.item_start && u.depth > o.depth && o.holds(u) => o.takes(u),
+                        _ => open = None,
+                    }
+                }
+                break 'line;
+            }
+            // "We compared three models. Decision: we buy the small one."
+            if let Some((kind, text)) = said_after_a_sentence(t).filter(|_| !listing) {
+                rec.substance += 1;
+                emit(&mut rec, &topics, kind, &text, true);
+                break 'line;
+            }
+            // "Projector: ✅ a screen in the basement"
+            if let Some((head, rest)) = t.split_once(": ") {
+                if head.chars().count() <= 40 {
+                    if let Some((kind, r)) = marker(rest) {
+                        rec.substance += 1;
+                        emit(&mut rec, &topics, kind, &format!("{head}: {r}"), true);
+                        break 'line;
+                    }
+                }
+            }
+            // "Tool shelf: postponed", "Werkzeugregal (vertagt)"
+            if let Some(topic) = postponed_after(t).filter(|_| !listing) {
+                rec.substance += 1;
+                emit(&mut rec, &topics, Kind::Deferred, &topic, true);
+                break 'line;
+            }
+            rec.substance += 1;
+            let in_section = open.as_ref().map(|o| o.section);
+            // a short line ending with a colon, outside a section's list: a topic ("Beamer:")
+            let colon_topic = short
+                && t.ends_with(':')
+                && !matches!(in_section, Some(Section::Agenda | Section::Next));
+            if colon_topic {
+                rec.substance -= 1;
+                let title = topic_title(t);
+                if !title.is_empty() {
+                    let level = if list { 10 + u.depth } else { 8 };
+                    push_topic(&mut topics, &mut rec, level, title);
+                }
+                open = None;
+                about = false;
+                break 'line;
+            }
+            // a few words on a line of their own after an empty one, with a label or a marked
+            // line right below them: a topic's title as people type one in the chat ("Bins",
+            // then "✅ a second lid"). Not a sentence, not the minutes' first line (their
+            // title), and not in the wiki, where a title is a heading and every line stands
+            // alone.
+            let plain_topic = source == Source::Chat
+                && u.gap
+                && i > 0
+                && u.depth == 0
+                && open.is_none()
+                && t.chars().count() <= 60
+                && t.split_whitespace().count() <= 6
+                && !t.ends_with(['.', '!', '?', ',', ';'])
+                && !t.contains(": ")
+                && us
+                    .get(i + 1)
+                    .is_some_and(|n| !n.gap && (is_label(n) || says_what(n)));
+            if plain_topic {
+                rec.substance -= 1;
+                let title = topic_title(t);
+                if !title.is_empty() {
+                    push_topic(&mut topics, &mut rec, 8, title);
+                }
+                about = false;
+                break 'line;
+            }
+            // a short list item with points below it, outside a section: a topic
+            let list_topic = u.item_start && u.children && short && open.is_none();
+            if list_topic {
+                rec.substance -= 1;
+                let title = topic_title(t);
+                if !title.is_empty() {
+                    push_topic(&mut topics, &mut rec, 10 + u.depth, title);
+                }
+                break 'line;
+            }
+            if let Some(o) = &mut open {
+                // a line that starts no point (also one Markdown joins to the point above it)
+                // after a section's list ends it: the minutes go on
+                if o.list == Some(true) && !u.item_start {
+                    open = None;
+                    break 'line;
+                }
+                // in the wiki every line is a paragraph: only points are a section's entries
+                if source == Source::Wiki && !u.item_start && !matches!(o.section, Section::Outcome)
+                {
+                    break 'line;
+                }
+                o.takes(u);
+                let (section, general) = (o.section, o.general);
+                section_entry(&mut rec, &topics, section, t, false);
+                if general {
+                    for item in rec.items[made..].iter_mut().filter(|i| decides(i.kind)) {
+                        item.topic = None;
+                    }
+                }
+            }
+        }
+        // what the line made: how sure it is, where it stands, and (a decision) that the
+        // lines below it are its
+        let weak = weakly_marked(t);
+        let aside = told || (listed_elsewhere && !says_decision(t));
+        for item in &mut rec.items[made..] {
+            item.explicit = !weak;
+            item.aside = aside;
+        }
+        if rec.items.len() > made && rec.items.last().is_some_and(|i| decides(i.kind)) {
+            parent = Some(Parent {
+                item: rec.items.len() - 1,
+                depth: u.depth,
+                indent: u.indent,
+                point: if u.item_start { u.item } else { 0 },
+                fresh: true,
+                own: None,
+            });
         }
     }
     rec
@@ -2527,7 +3002,14 @@ impl Record {
             }
         };
         for i in &self.items {
-            let about = with_topic(i);
+            // a decision with the lines below it (its conditions): one decision
+            let about = match i.details.as_slice() {
+                [] => with_topic(i),
+                details => {
+                    let details: Vec<&str> = details.iter().map(|d| d.text.as_str()).collect();
+                    format!("{} ({})", with_topic(i), details.join("; "))
+                }
+            };
             match i.kind {
                 Kind::Approved => add(&mut r.decisions, about),
                 Kind::Compromise => add(&mut r.decisions, format!("🤝 {about}")),

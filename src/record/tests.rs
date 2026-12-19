@@ -1960,3 +1960,91 @@ fn the_list_of_points_written_first_is_the_agenda() {
         );
     }
 }
+
+/// Lines people indent below another line are points, however they indented them; code and
+/// what is below a list point already are left as they are.
+#[test]
+fn typed_indentation_is_read_as_points() {
+    assert_eq!(
+        typed_indents("Top\n    1 Rooms\n        1.1 Leaving\n    2. Dryer\nText"),
+        "Top\n- 1 Rooms\n    - 1.1 Leaving\n2. Dryer\nText"
+    );
+    assert_eq!(typed_indents("A\n\tb\n\tc"), "A\n- b\n- c");
+    assert_eq!(typed_indents("A\n  b\n   c"), "A\n- b\n - c");
+    // a point's own lines and its sub-points
+    let list = "- a\n  more of a\n  - b\n    more of b";
+    assert_eq!(typed_indents(list), list);
+    // a point that is indented is a point without a second mark
+    assert_eq!(
+        typed_indents("A\n    - b\n    * c\n    3. d"),
+        "A\n- b\n* c\n3. d"
+    );
+    // code stays code
+    let code = "A\n```\n    let x = 1;\n```\nB";
+    assert_eq!(typed_indents(code), code);
+    // one space is no indentation
+    assert_eq!(typed_indents("A\n b"), "A\n b");
+}
+
+/// A decision's own lines: the points below it and the lines indented under it, until
+/// something of its own (a task, another decision, a label).
+#[test]
+fn a_decision_keeps_the_lines_that_belong_to_it() {
+    let r = parse(
+        "Minutes\n\nDryer:\n- ✅ we buy one\n  - 1000 € at most\n    - from the house cash box\n  - ➡️ Ben orders it\n    - by Friday\n- ✅ it stands in the bathroom\n  only in winter\nThanks everyone",
+        Source::Chat,
+    );
+    let decisions: Vec<(&str, Vec<(usize, &str)>)> = (r.items.iter())
+        .filter(|i| decides(i.kind))
+        .map(|i| {
+            let details = i
+                .details
+                .iter()
+                .map(|d| (d.level, d.text.as_str()))
+                .collect();
+            (i.text.as_str(), details)
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (
+                "we buy one",
+                vec![(1, "1000 € at most"), (2, "from the house cash box")]
+            ),
+            ("it stands in the bathroom", vec![(1, "only in winter")]),
+        ]
+    );
+    // the task under the decision is a task with its own line, not a part of the decision
+    assert_eq!(items(&r, Kind::Task).len(), 1);
+}
+
+/// What a line is told by: a sure mark or a decision's word makes it explicit, a mark that
+/// people also use for a remark does not; what stands in a quote, in a discussion or in a
+/// list of something else is an aside.
+#[test]
+fn items_say_how_sure_and_where_they_are() {
+    let r = parse(
+        "Minutes\n\n✅ a\n❌ b\n❌ Rejected: c\nDecision: d\n> Decision: e\n\nDiscussion:\n- Decision: f\n\nTasks:\n- ✅ g\n- Decision: h",
+        Source::Chat,
+    );
+    let flags: Vec<(&str, bool, bool)> = (r.items.iter())
+        .filter(|i| decides(i.kind))
+        .map(|i| (i.text.as_str(), i.explicit, i.aside))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("a", true, false),
+            ("b", false, false),
+            ("c", true, false),
+            ("d", true, false),
+            ("e", true, true),
+            ("f", true, true),
+            ("g", true, true),
+            ("h", true, false),
+        ],
+        "{:?}",
+        r.items
+    );
+}
