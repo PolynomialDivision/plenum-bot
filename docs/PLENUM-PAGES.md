@@ -227,6 +227,11 @@ the trash 30 days. Several people writing at once is Outline's live editing.
 
 ## 5. Messages
 
+> **Superseded on 2026-12-19** (§17, docs/quiet-plenum/IMPLEMENTATION.md): the bot writes one
+> message into a room by itself, that a meeting starts. The `messages` setting, the reminder
+> and everything in the table below are gone; the keys are still read and do nothing. What
+> follows is the design of before, kept for the record.
+
 One setting per plenum, `messages`:
 
 | Message (tag in the code) | `quiet` | `all` (default) |
@@ -402,6 +407,10 @@ in Outline; the wiki stays VPN-only. Built: `page_after_days` (§4.1), pins (§6
 
 ## 13. One page per meeting, the meeting at a glance, no attendance (2026-12)
 
+> **Superseded on 2026-12-19** (§17, docs/quiet-plenum/IMPLEMENTATION.md): the box at the top has only
+> what was decided, for plenums with `decision_summary`; "the meeting at a glance" (topics,
+> tasks, open questions in the box) is gone. One page per meeting and no attendance stand.
+
 Decided in docs/adr/0001-one-page-minutes.md; what it changed here:
 
 - **The template** (§4.2) has no table of facilitation, minutes and people present any more,
@@ -445,6 +454,9 @@ PDF, they say how it was then.
   rollback, repeats nothing for a close it had left unfinished.
 
 ## 15. The page stays the minutes after its close (2026-12-03)
+
+> **Changed on 2026-12-19** (§17): nothing in a room follows a page any more (no message is
+> edited); after the 30 days a page is still read once a day.
 
 A close is no longer the end of what the page can say. For 30 days after the meeting (or after
 the last change followed) the bot reads a closed page every 15 minutes, and when its decisions,
@@ -562,3 +574,25 @@ as headings).
 **A topic carried on** does not bring the line that put it off ("⏳ …" becomes "Postponed
 last time: …"): it would put the topic off again at every close.
 
+## 17. Quiet plenum: one message, and the result on the page (2026-12-19)
+
+The owner's decision: a plenum's room hears from the bot once per meeting, and what a meeting
+decided is on its page, not in the chat. What was built, with its guarantees, limits, tests
+and the steps to roll it out: docs/quiet-plenum/IMPLEMENTATION.md. In short:
+
+- **In the room**: when a meeting starts, `⏰ **House plenum** starts at 19:00.` with the name
+  as the link to the page (no link for a confidential meeting; "started at" when a minute or
+  more late; up to ten minutes after the start). Nothing else unasked. Commands are answered.
+  The engine's `Chat` port has no other method that writes into a room (§7's `Notice` and
+  `sends` are gone).
+- **In the wiki**: pages, templates, the carrying over of topics and tasks, the decision list
+  and the overview as before, all without a word in the room.
+- **The result box**: `[pages.plenum.<key>] decision_summary = true` (off by default). At the
+  close the decisions of the page and of the meeting's chat minutes go into
+  `:::success` / `**Result of the plenum**` at the top, grouped by topic, each with the lines
+  that belong to it; nothing that is not a decision; no box without one. It follows the
+  minutes afterwards (§15's schedule, then daily). The bot knows its box by a stamp of what
+  it wrote, kept in the state (`result_box.rs`); one that people changed or removed is theirs
+  for good and the admins are told once.
+- **Settings**: `!plenum set` knows `page_days` and `page_after`. Retired keys: `messages`,
+  `remind_minutes`, `[minutes] nudge_days`, `pin`, `template`.

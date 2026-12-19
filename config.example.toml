@@ -27,11 +27,11 @@ web_url = "https://cloud.example.org/apps/calendar"
 
 [defaults]
 timezone = "Europe/Berlin"
-prepare_days = 3        # protocol created and announced this many days before
-remind_minutes = 30     # 0 = no reminder
+prepare_days = 3        # the meeting's page is made this many days before
 duration_minutes = 120
 close_after_hours = 12  # closed this long after the end (or with !minutes done)
-publication = "full"    # what of a meeting's minutes goes into the chat: full | link | confidential
+publication = "full"    # what of a meeting's page goes into the chat: full | link (the link in the
+                        # start's message) | confidential (no link)
                         # (a meeting's own, set with !minutes confidential, comes first)
 
 # The house directory: who is in a plenum's group, people's Matrix accounts (only needed for
@@ -61,13 +61,25 @@ stay_reminder_days = 14  # the admins hear of a stay's end (`stay_until`) this l
 [minutes]
 from_chat = false   # take minutes posted in a plenum's room into the wiki
 wait_days = 7       # a meeting without results waits this long for them before it closes empty (0-30)
-nudge_days = 2      # one reminder that no minutes came, this long after the meeting (0 = none, 0-30)
-pin = true          # pin the latest minutes message in the room
-template = true     # post the fill-in template after the reminder (messages all only)
 
 # Topics from the chat besides `!top`.
 [topics]
 pin_reaction = true   # 📌 on a message makes it a topic, as `!top` as a reply to it (false: 📌 does nothing)
+
+# Page settings (docs/PLENUM-PAGES.md): for the house, and per plenum in [pages.plenum.<key>].
+# [pages]
+# page_after_days = 1     # the next page opens this many days after the meeting before
+# room_settings = true    # a plenum's room may change page_days and page_after (!plenum set)
+#
+# What a meeting decided as a box at the top of its wiki page, kept in step with the minutes
+# (README "The result of a plenum"). Per plenum only, off unless set.
+[pages.plenum.house]
+decision_summary = true
+
+# The bot writes one message into a room by itself: that a meeting starts. Keys that steered
+# its former messages are still read and do nothing (named once in the log at the start):
+# [defaults] remind_minutes, [[plenum]] remind_minutes, [pages] messages,
+# [pages.plenum.<key>] messages, [minutes] nudge_days, pin, template.
 
 [[plenum]]
 key = "house"

@@ -2,10 +2,11 @@
 
 Plenum pages in [Outline](https://www.getoutline.com): for every meeting of a plenum the bot
 opens one page from the plenum's template in the wiki, where its topics are prepared and its
-minutes written, and posts the link in the plenum's room; `!top` from the chat adds a topic.
-Afterwards it writes a short result at the page's top, carries the topics not reached onto the
-next page, copies every line starting with "Decision:" into the plenum's decision list
-and (if the plenum wants it) posts a summary. Searching happens in Outline.
+minutes written; `!top` from the chat adds a topic. Into the plenum's room it writes one
+message by itself: that the meeting starts, with the link to its page. Afterwards it carries
+the topics not reached onto the next page, copies every line starting with "Decision:" into
+the plenum's decision list and, for a plenum that has it switched on, writes what was decided
+into a box at the page's top; none of that is posted. Searching happens in Outline.
 Several plenums (house, kitchens, a working group), each with its own room, collection and
 Nextcloud calendar. Design: docs/PLENUM-PAGES.md. With `[minutes] from_chat` minutes posted as
 a message in the room are taken into the wiki too (docs/CHAT-MINUTES.md).
@@ -98,9 +99,6 @@ and `subtenant_groups`; moved out to `former-residents`, their user still active
 not listed. Nothing else follows from it: nobody is locked out or removed; the directory's groups
 decide that.
 
-Mentions in the summaries (`@Name` in the wiki) ping the person's address: a mention is no
-invitation.
-
 **Linking another account** (`linking.rs`). The links live in the house directory and only this
 bot writes them. All of it happens in a private chat with the bot (just the two, encrypted;
 while the server cannot say, a little later; anywhere else it says where):
@@ -156,17 +154,17 @@ container's `TZ`.
 |---|---|
 | `!plenum` | next date and the page's link |
 | `!top <topic>` | a topic onto the next page (the first line its title, the next ones what it is about; waits for the page if it is not open yet) |
-| `!minutes done` | close the protocol now (decisions, summary); nothing else on its line. While the meeting is on only `organizers` and the admins; after its end everyone (or `organizers` only, if set) |
-| `!minutes confidential` | nothing from this meeting's minutes comes into the chat (see below) |
-| `!minutes link` | only the link to them |
-| `!minutes full` | the summary again, as usual |
+| `!minutes done` | close the protocol now (decisions, the result box); nothing else on its line. While the meeting is on only `organizers` and the admins; after its end everyone (or `organizers` only, if set) |
+| `!minutes confidential` | nothing from this meeting's page comes into the chat, no link either (see below) |
+| `!minutes link` | the link to it when the meeting starts, nothing else |
+| `!minutes full` | the link, and `!minutes template` names the page's topics and open tasks (the default) |
 | `!top` as a reply | the message it answers is the topic (by its author) |
 | 📌 on a message | the same as `!top` as a reply to it, answered in reply to the message (`[topics] pin_reaction`, on by default). Not on the bot's own messages, only on text; a second 📌 or `!top` for the same message adds nothing (a second 📌 gets no answer). Taking the 📌 back takes nothing back, as deleting a `!top` does not |
 | `!minutes` as a reply | the message it answers is the minutes (with `[minutes] from_chat`; below); `!minutes <day>`: of that day's meeting, also to move filed minutes (for the same people as `undo`) |
 | `!minutes`, a line break, the minutes | the same in one message |
 | `!minutes undo` | as a reply, or for your latest: not the minutes after all (its sender, who filed it, the organizers, the admins) |
 | `!minutes template` | the fill-in template for minutes in the chat |
-| `!plenum settings` | the plenum's own settings: `messages`, `reminder`, `page_days`, `page_after` |
+| `!plenum settings` | the plenum's own settings: `page_days`, `page_after` |
 | `!plenum set <name> <value>`, `!plenum reset <name>` | change one, back to the default (the `organizers`; without any, everyone in the room; admins always; 10 a day per person, 30 per plenum); a number may have its own unit only (`30 min`, `3 days`) |
 | `!plenum help` | this list |
 
@@ -195,14 +193,15 @@ withdraws it; what people change in the section in the wiki stays (the bot merge
 and never overwrites a line a person changed), and the page then counts as the current text. Lines that start
 with a marker (✅ ❌ 🤝 ⏳ ➡️ ❓ ℹ️) or a label (Decision/Beschluss, Task/Aufgabe,
 Postponed/Vertagt, Done/Erledigt and a few more, in German and English; also checkboxes) go into
-the decision list and the open tasks; minutes without them are filed as text. The bot reacts with 📥, answers once in the message's thread
-(edited when the message changes) and pins the latest minutes in the room. A meeting whose page
-has no result waits `wait_days` (7) for minutes from the chat instead of closing empty, with one
-reminder after `nudge_days` (2); minutes close it once they have been quiet for an hour, and
-then only the topics a "Postponed:" line names move on. A fill-in template ("<Name>: Chat template" in the wiki, English, editable) is
-posted after the reminder and on `!minutes template`. With `publication: full`, minutes written
-on the page come into the room at close as one message instead of the summary (and are
-pinned). Kept in `store/minutes.json`.
+the decision list and the open tasks; minutes without them are filed as text. The bot takes
+them in silence: no reaction, no reply, no pin. `!minutes` as a reply to a filed message says
+what became of it (where it is, what was read, lines that stayed as people changed them);
+minutes that were not taken, and changes that could not be carried over, go to the log and
+to the admins' own chats. A meeting whose page has no result waits `wait_days` (7) for minutes
+from the chat instead of closing empty; minutes close it once they have been quiet for an
+hour, and then only the topics a "Postponed:" line names move on. A fill-in template
+("<Name>: Chat template" in the wiki, English, editable) is given on `!minutes template`.
+Nothing of the minutes is posted back into the room. Kept in `store/minutes.json`.
 
 ## The page
 
@@ -257,27 +256,31 @@ the start.
 
 ## What goes into the chat
 
-`messages` (`[pages] messages`, `[pages.plenum.<key>] messages`, the room's `!plenum set
-messages`) says what the bot posts by itself:
+One message by itself (docs/quiet-plenum/IMPLEMENTATION.md): when a meeting starts,
 
-| | `quiet` | `all` (default) |
-|---|---|---|
-| the page is open (its link) | ✓ | ✓ |
-| moved, back after a cancellation | the link message is edited | a new message |
-| cancelled | the link message is edited | a message |
-| reminder (`reminder` minutes before, 0 = none) | – | ✓ |
-| summary or closed note | – | ✓ (by the publication below) |
-| a setting changed from an admin's direct chat | – | ✓ |
-| `[minutes]`: no minutes came yet (once), the fill-in template after the reminder | – | ✓ |
-| `[minutes]`: 📥 and the thread reply to minutes posted in the room, the pin | ✓ | ✓ |
+> ⏰ **[House plenum](https://wiki.example.org/doc/…)** starts at 19:00.
 
-Answers to commands are not affected. A message left out counts as done (no stale message after
-a switch to `all`). A link message an older image posted cannot be edited: in `quiet` a move then
-posts the link anew, a cancellation says nothing. Member invitations and removals are not
-messages. A house-infra `messages` is a default the room may change, unless `room_settings` is
-off for the plenum. Every send into a plenum's room carries its `engine::Notice`, and
-`engine::sends` decides. `[pages] room_settings = false` (or per plenum) keeps a room from
-changing its settings. The rooms' values are kept in `store/settings.json`.
+as formatted text with the plenum's name as the link to the meeting's page, and as plain text
+with the address after it (`⏰ House plenum starts at 19:00. https://…`); it pings nobody. Sent
+at the start and up to ten minutes after it ("started at 19:00" from the second minute on); a
+meeting the bot gets to later is not announced (a warning in the log). A page that is not
+there five minutes after the start (the wiki is down) is left out of the message. A meeting
+moved in the calendar is told at its new start, a cancelled one never.
+
+Nothing else is sent into a room unasked: no page announcement, reminder, template, nudge,
+summary, minutes, closed note, reaction, pin, edit or receipt. What the bot answers to a
+command (`!plenum`, `!top`, `!minutes …`, `!members`, 📌 on a message) is sent as before, and
+members are invited and removed as before. What needs someone's attention (minutes not taken,
+a result box left to people, a room that refuses the message) is in the log and, once each,
+in the admins' own chats.
+
+The `Chat` port of the engine (`src/engine.rs`) has one method that writes into a room,
+`announce_start`; answers to commands are returned to `main.rs`, which sends them. Settings
+from before that only steered the old messages are still read and named once at the start
+(`[defaults] remind_minutes`, `[[plenum]] remind_minutes`, `[pages] messages` and per plenum,
+`[minutes] nudge_days`, `pin`, `template`); in the rooms, `!plenum set` knows `page_days` and
+`page_after`. `[pages] room_settings = false` (or per plenum) keeps a room from changing its
+settings. The rooms' values are kept in `store/settings.json`.
 
 Publication:
 
@@ -288,21 +291,47 @@ differs:
 
 | | `full` (default) | `link` | `confidential` |
 |---|---|---|---|
-| announcement, reminder, cancellation | with the link | with the link | when, no link, no item count |
-| answer to `!top`, `!plenum` | with the link | with the link | without it |
-| when closed | summary: decisions, open tasks, mentions, the link (with `[minutes] from_chat`: the minutes as one message; too long for one: the summary) | that it is closed, the link | that it is closed |
-| thread reply to chat minutes | with the link | with the link | without it |
+| the start's message | with the link | with the link | when, no link |
+| answer to `!top`, `!plenum`, `!minutes` | with the link | with the link | without it |
+| `!minutes template` | with the page's topics and the open tasks | without them | without them |
 
 `!minutes confidential|link|full` is for the meeting whose page is open (it began and is not
 closed yet), else the next one; another one by its day, `!minutes confidential 14.11.` (also
 `14.11.2026`, `2026-11-14`, and `14.11. 19:00` when two are on one day). The answer names the
 meeting. Everyone in the room may share less; sharing more again is for the `organizers`, the
 admins and whoever set it. The setting is saved with the meeting before the answer, kept when
-it moves in the calendar, and read by every step when it sends: a close that failed, or a
-restart, sends what the meeting is set to now. What went out already stays (an announcement
-with the link, say); a closed meeting cannot be changed any more. Open tasks of a meeting that
-was not shared in full stay out of the summaries of later meetings they come along to (as long
-as their text is unchanged). The overview in the wiki marks such meetings.
+it moves in the calendar, and read when the start's message is sent. What went out already
+stays (a start's message with the link, say); a closed meeting cannot be changed any more.
+Open tasks of a meeting that was not shared in full stay out of what `!minutes template`
+names for later meetings (as long as their text is unchanged). The overview in the wiki
+marks such meetings.
+
+## The result of a plenum
+
+With `[pages.plenum.<key>] decision_summary = true` (off by default, per plenum) the close
+writes what the meeting decided into a box at the top of its page, and nowhere else:
+
+```
+:::success
+**Result of the plenum**
+
+**Laundry room**
+
+- ✅ We buy a dryer for about 1,000 €.
+  - It goes into the third bathroom.
+- ❌ Rejected: a second freezer
+:::
+```
+
+Only decisions (decided, compromise, rejected) with the lines that belong to them, in the
+minutes' own words; no tasks, open questions, postponed topics, discussion or names of who
+was there. No decision, no box. The box follows the minutes of the page and of the chat for
+as long as the bot knows the meeting (the last 60 of a plenum): closed pages are read every
+15 minutes for 30 days and once a day after that, and a change is written once it has stood
+for an hour. The bot recognises its box by what it wrote (kept in the state, compared by
+words and signs, so Outline's own spelling of the Markdown is no change); a box people
+changed or removed is theirs from then on: never overwritten, said once to the admins.
+Details, guarantees and limits: docs/quiet-plenum/IMPLEMENTATION.md.
 
 ## In Outline
 
@@ -320,8 +349,8 @@ and chat minutes as a section of their meeting's page (without a meeting: a page
 below "<Name>: Minutes"). The collection's access is checked every hour and
 put back if changed. Open tasks of a closed protocol also go into the next one when that was
 made already (meetings close together). A closed page stays the minutes: for 30 days what
-people change on it later reaches the decision list, the open tasks, the result box and the
-bot's own message in the room (docs/CHAT-MINUTES.md §8). Pages from the template of before 2026-11-07 have the
+people change on it later reaches the decision list, the open tasks and the result box (after
+those 30 days it is still read once a day). Pages from the template of before 2026-11-07 have the
 line "➕ New items from the chat (!top) go here." for chat items; it is still found.
 
 A plenum's collection and documents are found again by their IDs: when its name changes, they

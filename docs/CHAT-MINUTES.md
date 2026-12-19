@@ -6,6 +6,16 @@ into the wiki, so the wiki stays the archive and the room stays the place people
 Off by default: then nothing here happens and the bot behaves as described in
 docs/PLENUM-PAGES.md.
 
+> **Changed on 2026-12-19** (docs/quiet-plenum/IMPLEMENTATION.md): the bot takes minutes in
+> silence. §6 (the 📥 reaction, the thread reply, the pin), §8 (minutes from the wiki as one
+> message) and, in §7 and §9, the reminder that no minutes came and the template posted before
+> a meeting are gone; `nudge_days`, `pin` and `template` in §10 are read and do nothing. What
+> a thread reply said is what `!minutes` answers when it is sent as a reply to a filed
+> message; what nobody asked for and someone should know (minutes not taken, lines that were
+> not carried over, a page that follows its messages no more) goes to the log and the admins'
+> own chats. The template is given on `!minutes template`. Filing, merging, the close and the
+> lists (§1 to §5, the rest of §7, §11) are as described.
+
 ## 1. One record per meeting, two doors
 
 The meeting's wiki page is the record: one page per meeting, whichever way its minutes came.
