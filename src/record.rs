@@ -2596,7 +2596,11 @@ pub fn parse(text: &str, source: Source) -> Record {
         'line: {
             // a line below a decision belongs to it, unless it is something of its own
             if let Some(pa) = &mut parent {
-                let nested = u.depth > pa.depth && !(pa.depth == 0 && pa.fresh && u.gap);
+                // (a line at the margin right below a point is not the point's, though
+                // Markdown reads it so: in minutes it is the next line, "TOP 2: Garden")
+                let at_margin = !u.item_start && u.indent <= pa.indent;
+                let nested =
+                    u.depth > pa.depth && !at_margin && !(pa.depth == 0 && pa.fresh && u.gap);
                 // (a further line of its point is indented; one that is not is the next
                 // line of the minutes, which Markdown joins to the point above it)
                 let further =

@@ -188,10 +188,10 @@ async fn a_start_the_bot_missed_is_left_out() {
     assert!(sent(e)[0].contains("started at 19:00"), "{:?}", sent(e));
 }
 
-/// The message needs no wiki when the page is there, and is left out when there is none in
-/// time: it would link nothing.
+/// The message needs no wiki when the page is there; without a page it waits a few minutes
+/// for one and then goes out without the link.
 #[tokio::test]
-async fn the_start_does_not_wait_for_the_wiki_but_needs_the_page() {
+async fn the_start_does_not_wait_for_the_wiki_and_only_briefly_for_the_page() {
     // the wiki is down at the start: the page's address is known
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
@@ -215,16 +215,28 @@ async fn the_start_does_not_wait_for_the_wiki_but_needs_the_page() {
         "{:?}",
         sent(e)
     );
-    // back only after them: left out, and not sent when the page is made
+    // still down five minutes in: the start is told without a link, once, and nothing is
+    // sent when the page is made later
     let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
     let e = &t.engine;
     *e.wiki.fail.lock().unwrap() = true;
     e.tick(at(2026, 10, 29, 19, 0)).await;
-    e.tick(at(2026, 11, 1, 19, 0)).await;
+    for min in 0..=6 {
+        e.tick(at(2026, 11, 1, 19, min)).await;
+    }
+    assert_eq!(sent(e), ["⏰ House plenum started at 19:00."]);
     *e.wiki.fail.lock().unwrap() = false;
+    for min in 7..=40 {
+        e.tick(at(2026, 11, 1, 19, min)).await;
+    }
+    assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
+    assert_eq!(sent(e).len(), 1);
+    // the bot itself back only long after the start: left out
+    let t = setup(vec![plenum("house", "House plenum", "!house:x")]);
+    let e = &t.engine;
+    e.tick(at(2026, 10, 29, 19, 0)).await;
     e.tick(at(2026, 11, 1, 19, 30)).await;
     e.tick(at(2026, 11, 1, 19, 31)).await;
-    assert!(e.wiki.by_title("House plenum 2026-11-01").is_some());
     assert!(sent(e).is_empty());
 }
 

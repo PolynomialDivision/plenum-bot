@@ -35,7 +35,10 @@ pub fn templates() -> Vec<String> {
 
 /// The chat template document's former texts (`protocol::chat_template_doc_text`).
 pub fn chat_templates() -> Vec<String> {
-    vec![chat_template_doc_2026_11_15()]
+    vec![
+        chat_template_doc_2026_11_15(),
+        chat_template_doc_2026_12_19(),
+    ]
 }
 
 /// The example minutes' former texts (`protocol::example_doc_text`).
@@ -150,6 +153,21 @@ Postponed:
 
 Done:
 {{open_tasks}}";
+
+/// Until de30752 (deployed until 2026-12-19): the template was posted before each meeting.
+fn chat_template_doc_2026_12_19() -> String {
+    use crate::protocol::{DEFAULT_CHAT_TEMPLATE, MARKERS_HELP};
+    format!(
+        "The template the bot posts in the room before each meeting (and on `!minutes \
+         template`): people copy it, fill it in and post it as the minutes. Below a topic's \
+         \"Outcome\" a line each: {MARKERS_HELP}. A template posted back unfilled is not taken. \
+         Change the text in the box below as you like (another language, other labels: see \
+         docs/CHAT-MINUTES.md of the bot). The lines from the one with {{{{topic}}}} to the next \
+         heading are written once for each topic of the open page ({{{{n}}}} is its number); \
+         keep {{{{open_tasks}}}} where the open tasks go (topics and tasks for meetings shared \
+         in full only).\n\n```\n{DEFAULT_CHAT_TEMPLATE}\n```\n"
+    )
+}
 
 fn chat_template_doc_2026_11_15() -> String {
     format!(

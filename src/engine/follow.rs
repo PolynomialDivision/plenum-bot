@@ -30,11 +30,12 @@ const OLD_PAGES_A_TICK: usize = 2;
 
 /// Whether a change of the page is under way: seen and not followed yet, or written by the
 /// bot and not seen on the page yet. Such a page is read as often as a recent one.
-fn settling(m: &Meeting) -> bool {
+/// (`boxed`: the plenum has a result box; without one nothing of it is under way.)
+fn settling(m: &Meeting, boxed: bool) -> bool {
     let lists = m.close.page.as_ref().is_some_and(|f| f.differs.is_some());
     let result =
         (m.close.decisions_box.as_ref()).is_some_and(|b| b.wanted.is_some() || b.writing.is_some());
-    lists || result
+    lists || (boxed && result)
 }
 
 impl<W: Wiki, C: Chat> Engine<W, C> {
@@ -58,7 +59,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             let followed = m.close.page.as_ref().and_then(|f| f.followed_at);
             let last =
                 (followed.map(|at| at.date_naive())).map_or(start.date(), |d| d.max(start.date()));
-            if today - last < PAGE_WATCH || settling(m) {
+            if today - last < PAGE_WATCH || settling(m, p.decision_summary) {
                 if unread(PAGE_CHECK_EVERY) {
                     due.push(key.clone());
                 }

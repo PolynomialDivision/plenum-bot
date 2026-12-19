@@ -73,8 +73,8 @@ pub const MARKERS_HELP: &str = "✅ decided · ❌ rejected · 🤝 compromise �
 /// The chat template's document: what it is for, and the template in a code block.
 pub fn chat_template_doc_text() -> String {
     format!(
-        "The template the bot posts in the room before each meeting (and on `!minutes \
-         template`): people copy it, fill it in and post it as the minutes. Below a topic's \
+        "The template the bot gives in the room on `!minutes template` (it posts nothing by \
+         itself): people copy it, fill it in and post it as the minutes. Below a topic's \
          \"Outcome\" a line each: {MARKERS_HELP}. A template posted back unfilled is not taken. \
          Change the text in the box below as you like (another language, other labels: see \
          docs/CHAT-MINUTES.md of the bot). The lines from the one with {{{{topic}}}} to the next \

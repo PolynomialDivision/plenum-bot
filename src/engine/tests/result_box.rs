@@ -577,3 +577,39 @@ async fn old_pages_are_read_once_a_day_and_a_few_at_a_time() {
     }
     assert!(admin_notes(e).is_empty());
 }
+
+/// The setting switched off while a change of the box waits: nothing of it is written, and
+/// the page is not watched closely for it for ever.
+#[tokio::test]
+async fn a_box_that_waits_when_the_setting_goes_is_dropped() {
+    let mut t = setup(vec![plenum("house", "House plenum", "!house:x")]);
+    closed_with(&t.engine, "Decision: We buy yellow bins.").await;
+    minutes_pass(&t.engine, (9, 2), (10, 30)).await;
+    // (a line of its own under the decision: the lists keep none, only the box would change)
+    change(
+        &t.engine,
+        "Decision: We buy yellow bins.",
+        "Decision: We buy yellow bins.\n\n- two of them",
+    );
+    minutes_pass(&t.engine, (10, 31), (10, 50)).await;
+    assert!(own_box(&t.engine).unwrap().wanted.is_some());
+    t.engine.plenums[0].decision_summary = false;
+    let e = &t.engine;
+    let before = boxes(e);
+    minutes_pass(e, (10, 51), (13, 0)).await;
+    assert_eq!(boxes(e), before);
+    let id = e.wiki.by_title(PAGE).unwrap().id;
+    let reads = |e: &Engine<FakeWiki, FakeChat>| {
+        (e.wiki.reads.lock().unwrap().iter())
+            .filter(|r| **r == id)
+            .count()
+    };
+    for min in 0..(24 * 60) {
+        e.tick(at(2026, 12, 20, min / 60, min % 60)).await;
+    }
+    let n = reads(e);
+    for min in 0..(24 * 60) {
+        e.tick(at(2026, 12, 21, min / 60, min % 60)).await;
+    }
+    assert_eq!(reads(e), n + 1, "an old page: read once a day");
+}

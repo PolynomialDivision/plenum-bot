@@ -8,6 +8,10 @@ use super::*;
 /// How long after its start a meeting's start is still told ([`Engine::tell_start`]).
 const START_WINDOW: Duration = Duration::minutes(10);
 
+/// How long the start's message waits for a page that is not there yet (the wiki is down):
+/// after that it goes out without the link, rather than not at all.
+const PAGE_WAIT: Duration = Duration::minutes(5);
+
 impl<W: Wiki, C: Chat> Engine<W, C> {
     /// The calendar as last read: an occurrence a meeting is known by keeps it, a moved one is
     /// renamed, one gone from the calendar before it began is cancelled, one that comes back
@@ -761,8 +765,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// The message that the meeting starts, once: the one message the bot sends into the room
     /// by itself (PLENUM-PAGES.md §5). At the start, and for [`START_WINDOW`] after it (a
     /// restart, a page or a homeserver that came late); later it is left out for good, since
-    /// "it started" long after is no news. With the page's link, so not without the page
-    /// (also left out when there is none in time); a confidential meeting's has no link.
+    /// "it started" long after is no news. With the page's link; a meeting whose page is not
+    /// there [`PAGE_WAIT`] after its start is told without it, and a confidential meeting's
+    /// has no link.
     ///
     /// Sent with a transaction saved before it: a try again after a crash or a lost answer
     /// is the same message to the homeserver, which shows it once.
@@ -790,9 +795,13 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             return self.save(st).await;
         }
         if !m.created {
-            return Ok(()); // no page yet: again at the next tick, while it is not too late
+            if now - start < PAGE_WAIT {
+                return Ok(()); // no page yet: again at the next tick
+            }
+            warn!(plenum = %p.key, meeting = %key, "The meeting has no page yet: its start is announced without the link");
         }
-        let page = (publication(p, m) != Publication::Confidential).then(|| self.link_of(m));
+        let linked = m.created && publication(p, m) != Publication::Confidential;
+        let page = linked.then(|| self.link_of(m));
         let key_of_start = m.start.context("a meeting without a start")?;
         let after = now - start >= Duration::minutes(1);
         let notice = protocol::StartNotice::new(p, key_of_start, after, page);
