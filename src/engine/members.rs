@@ -18,7 +18,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// [`Self::sync_members`] after a read of the directory: when it failed, every room stays
-    /// as it is. Err: why nothing changed (the read, or a guard), for the loop's health.
+    /// as it is. Err, for the loop's health: why nothing changed (the read, or a guard), or
+    /// how much of a round that went through every room failed (the next one tries it again).
     pub async fn sync_members_after(
         &self,
         read: Result<Snapshot>,
@@ -33,7 +34,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 if synced.is_ok() && self.me.is_some() {
                     self.remind_stays(&snapshot.people, now).await;
                 }
-                synced
+                match synced? {
+                    Some(failed) => Err(failed),
+                    None => Ok(()),
+                }
             }
             Err(e) => {
                 warn!("Members: the directory could not be read ({e:#}); nothing changed");
@@ -77,14 +81,15 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// kept accounts and the room's admins. A room shared by plenums follows all their
     /// groups. Nothing changes while the snapshot is stale or the house's group has nobody
     /// in it (Err: why), a room whose group the directory does not know is left as it is,
-    /// and too many removals in one room wait for an admin (`!members confirm`).
+    /// and too many removals in one room wait for an admin (`!members confirm`). A room or a
+    /// removal that fails does not stop the others; Ok names how many did, None when none.
     pub async fn sync_members(
         &self,
         snapshot: &Snapshot,
         now: DateTime<Utc>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let Some(me) = self.me.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let _round = self.members_round.lock().await;
         let house = config::house_groups(&self.plenums);
@@ -103,6 +108,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let mut deactivated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // per person: the handover of their other accounts, over every room it runs in
         let mut handovers: BTreeMap<String, HandoverNews> = BTreeMap::new();
+        let (mut failed_rooms, mut failed_removals) = (0, 0);
         for (room, here) in self.managed_rooms() {
             let rules: Vec<Rule> = here
                 .iter()
@@ -112,7 +118,8 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 .sync_room(snapshot, &room, &here, &rules, &me, now)
                 .await
             {
-                Ok(Some(plan)) => {
+                Ok(Some((plan, failed))) => {
+                    failed_removals += failed;
                     let label = room_label(&here);
                     for (id, h) in &plan.handover {
                         let Ok(chosen) = OwnedUserId::try_from(h.chosen.as_str()) else {
@@ -155,15 +162,19 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => warn!(%room, "Members: {e:#}"),
+                Err(e) => {
+                    warn!(%room, "Members: {e:#}");
+                    failed_rooms += 1;
+                }
             }
         }
         self.tell_about_people(snapshot, &unreachable, &deactivated, &handovers, now)
             .await;
-        Ok(())
+        Ok(failures(failed_rooms, failed_removals))
     }
 
-    /// One room's round; None when it is left alone (an unknown group).
+    /// One room's round: its plan and how many of its removals failed; None when it is left
+    /// alone (an unknown group).
     async fn sync_room(
         &self,
         snapshot: &Snapshot,
@@ -172,7 +183,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         rules: &[Rule],
         me: &UserId,
         now: DateTime<Utc>,
-    ) -> Result<Option<membership::Plan>> {
+    ) -> Result<Option<(membership::Plan, usize)>> {
         let current = self.chat.members(room).await?;
         let mut st = self.state.lock().await;
         let remembered = st.rooms.entry(room.to_string()).or_default();
@@ -212,6 +223,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 required.into_iter().collect::<Vec<_>>().join(", ")
             )
         };
+        let mut failed = 0;
         match gate {
             Gate::Go => {
                 for r in &plan.remove {
@@ -223,7 +235,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                     };
                     match self.chat.remove(room, user, &reason).await {
                         Ok(()) => info!(%room, %user, "Members: removed ({why})"),
-                        Err(e) => warn!(%room, %user, "Members: removing failed: {e:#}"),
+                        Err(e) => {
+                            warn!(%room, %user, "Members: removing failed: {e:#}");
+                            failed += 1;
+                        }
                     }
                 }
             }
@@ -279,7 +294,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let mut plan = plan;
         plan.handover = remembered.handover.clone();
         self.save(&st).await?;
-        Ok(Some(plan))
+        Ok(Some((plan, failed)))
     }
 
     /// The admins hear of the end of a person's stay ([`crate::stay`]): before it, on the day,
@@ -589,6 +604,20 @@ pub(crate) fn room_rule(
     require.sort();
     require.dedup();
     Some(Rule { group, require })
+}
+
+/// What failed in a members round, for the loop's health; None when nothing did.
+fn failures(rooms: usize, removals: usize) -> Option<String> {
+    let counted = |n: usize, what: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {what}")),
+        _ => Some(format!("{n} {what}s")),
+    };
+    let failed: Vec<String> = [counted(rooms, "room"), counted(removals, "removal")]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!failed.is_empty()).then(|| format!("members: {} failed", failed.join(" and ")))
 }
 
 /// A room by its plenums' names.

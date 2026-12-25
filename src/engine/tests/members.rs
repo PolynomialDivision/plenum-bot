@@ -209,6 +209,61 @@ async fn a_failed_or_stale_directory_read_changes_nothing() {
     );
 }
 
+/// A removal or a room that fails: the round goes on with the others and ends as failed, so
+/// the bot's status shows it; the round after the cause is gone is good again.
+#[tokio::test]
+async fn a_round_with_a_failed_removal_or_room_does_the_rest_and_ends_as_failed() {
+    let e = managing(vec![kitchen(), finance()]);
+    e.chat.members.lock().unwrap().extend([
+        in_room("!k1:x", "@plenum-bot:x", true),
+        in_room("!k1:x", "@anna:x", false),
+        in_room("!k1:x", "@cara:x", false),
+        in_room("!k1:x", "@eve:x", false),
+        in_room("!fin:x", "@plenum-bot:x", true),
+        in_room("!fin:x", "@olaf:x", false),
+    ]);
+    let people = || {
+        vec![
+            resident("anna", &["kitchen-floor-1"]),
+            resident("ben", &["finance"]),
+        ]
+    };
+    // cara cannot be removed, the finance room cannot be read: eve goes all the same
+    *e.chat.unremovable.lock().unwrap() = vec!["@cara:x".into()];
+    *e.chat.unreadable.lock().unwrap() = vec!["!fin:x".into()];
+    let now = at(2026, 10, 22, 10, 0);
+    let round = e
+        .sync_members_after(Ok(house_read(people(), now)), now)
+        .await;
+    assert_eq!(
+        round,
+        Err("members: 1 room and 1 removal failed".to_owned())
+    );
+    assert_eq!(
+        members_of(&e, "!k1:x"),
+        set_of(&["@plenum-bot:x", "@anna:x", "@cara:x"])
+    );
+    // the finance room answers again: only the removal is left
+    e.chat.unreadable.lock().unwrap().clear();
+    let now = at(2026, 10, 22, 10, 15);
+    let round = e
+        .sync_members_after(Ok(house_read(people(), now)), now)
+        .await;
+    assert_eq!(round, Err("members: 1 removal failed".to_owned()));
+    assert_eq!(
+        members_of(&e, "!fin:x"),
+        set_of(&["@plenum-bot:x", "@ben:x"])
+    );
+    // tried again by itself: a good round
+    e.chat.unremovable.lock().unwrap().clear();
+    let now = at(2026, 10, 22, 10, 30);
+    sync(&e, house_read(people(), now), now).await;
+    assert_eq!(
+        members_of(&e, "!k1:x"),
+        set_of(&["@plenum-bot:x", "@anna:x"])
+    );
+}
+
 #[tokio::test]
 async fn a_teams_group_counts_only_for_residents() {
     let mut house = plenum("house", "House plenum", "!house:x");

@@ -368,6 +368,9 @@ pub struct FakeChat {
     /// accounts the rooms' invitations fail for, while a direct message reaches them (a
     /// room their server may not join, say)
     pub uninvitable: StdMutex<Vec<String>>,
+    /// accounts a removal fails for, and rooms whose members cannot be read
+    pub unremovable: StdMutex<Vec<String>>,
+    pub unreadable: StdMutex<Vec<String>>,
     /// accounts whose private chat the server cannot judge now ([`AskAgain`])
     pub unsure: StdMutex<Vec<String>>,
     pub removed: StdMutex<Vec<(String, String, String)>>, // (room, user, reason)
@@ -413,6 +416,15 @@ impl Chat for FakeChat {
         Ok(format!("$ev-{i}"))
     }
     async fn members(&self, room: &RoomId) -> Result<Vec<Member>> {
+        if self
+            .unreadable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r == room.as_str())
+        {
+            anyhow::bail!("matrix down");
+        }
         Ok(self
             .members
             .lock()
@@ -452,6 +464,15 @@ impl Chat for FakeChat {
         Ok(())
     }
     async fn remove(&self, room: &RoomId, user: &UserId, reason: &str) -> Result<()> {
+        if self
+            .unremovable
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == user.as_str())
+        {
+            anyhow::bail!("M_FORBIDDEN");
+        }
         self.members
             .lock()
             .unwrap()

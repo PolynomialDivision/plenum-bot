@@ -593,9 +593,9 @@ async fn keep_calendar(
 /// stale read, a house group with nobody in it), the rooms stay as they are. A directory that
 /// is down (unreachable, timing out, 5xx, 429: `directory::is_outage`) is another service's
 /// outage (`Alive::unavailable`: in the status file and its alerts, never unhealthy, no
-/// restart); one that refuses the token or answers what the bot cannot read, and a guard that
-/// stops the round, count as failing (unhealthy after their time: someone has to fix the
-/// config or the bot).
+/// restart); one that refuses the token or answers what the bot cannot read, a guard that
+/// stops the round, and rooms or removals that failed count as failing (unhealthy after their
+/// time: someone has to fix the config, the bot or its rights in a room).
 async fn directory_loop(
     bot: Bot,
     engine: Arc<PlenumEngine>,
@@ -629,12 +629,13 @@ async fn directory_loop(
         let round = if members {
             engine.sync_members_after(read, chrono::Utc::now()).await
         } else {
-            read.map(|_| ()).map_err(|e| format!("{e:#}"))
+            read.map(|_| ())
+                .map_err(|e| format!("the directory could not be read: {e:#}"))
         };
         match round {
             Ok(()) => alive.ok(),
-            Err(why) if outage => alive.unavailable(format!("directory: {why}")),
-            Err(why) => alive.failed(format!("directory: {why}")),
+            Err(why) if outage => alive.unavailable(why),
+            Err(why) => alive.failed(why),
         }
         tokio::time::sleep(directory.config().refresh()).await;
     }
