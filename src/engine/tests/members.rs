@@ -72,16 +72,16 @@ async fn a_groups_room_follows_the_group() {
     let now = at(2026, 10, 23, 11, 0);
     sync(&e, house_read(people(), now), now).await;
     assert!(members_of(&e, "!k1:x").contains("@ghost:x"));
-    // a group the directory does not know: the room is left alone
+    // a group the directory does not know (the config names a wrong one): the room is left
+    // alone, and the round counts as failed until it does
     let before = e.chat.members.lock().unwrap().len();
     let now = at(2026, 10, 23, 12, 0);
-    sync(
-        &e,
-        read(vec![resident("x", &["residents"])], &["residents"], now),
-        now,
-    )
-    .await;
+    let wrong = read(vec![resident("x", &["residents"])], &["residents"], now);
+    let round = e.sync_members_after(Ok(wrong), now).await;
+    assert_eq!(round, Err("members: 1 room failed".to_owned()));
     assert_eq!(e.chat.members.lock().unwrap().len(), before);
+    let now = at(2026, 10, 23, 12, 15);
+    sync(&e, house_read(people(), now), now).await;
 }
 
 #[tokio::test]
@@ -286,14 +286,16 @@ async fn a_teams_group_counts_only_for_residents() {
         resident("olaf", &["former-residents", "kitchen-floor-1"]),
         resident("ben", &["kitchen-floor-1"]),
     ];
-    // without the house group in the read, the kitchen and the house are left alone
+    // without the house group in the read, the kitchen and the house are left alone, and the
+    // round counts as failed
     let now = at(2026, 10, 22, 9, 0);
     let partial = read(
         vec![resident("anna", &["kitchen-floor-1"])],
         &["kitchen-floor-1"],
         now,
     );
-    sync(&e, partial, now).await;
+    let round = e.sync_members_after(Ok(partial), now).await;
+    assert_eq!(round, Err("members: 2 rooms failed".to_owned()));
     assert!(e.chat.removed.lock().unwrap().is_empty());
     let now = at(2026, 10, 22, 10, 0);
     sync(&e, house_read(people, now), now).await;
@@ -388,14 +390,11 @@ async fn a_subtenant_is_invited_to_their_kitchen_and_never_to_the_house_room() {
         members_of(&e, "!house:x"),
         set_of(&["@plenum-bot:x", "@anna:x", "@finn:x"])
     );
-    // the subtenants group missing from the read: the kitchen is left alone
+    // the subtenants group missing from the read: the kitchen is left alone, its room failed
     let later = at(2026, 10, 22, 10, 15);
-    sync(
-        &e,
-        read(people(&["kitchen-floor-3"]), &GROUPS, later),
-        later,
-    )
-    .await;
+    let partial = read(people(&["kitchen-floor-3"]), &GROUPS, later);
+    let round = e.sync_members_after(Ok(partial), later).await;
+    assert_eq!(round, Err("members: 1 room failed".to_owned()));
     assert!(members_of(&e, "!k3:x").contains("@sub:x"));
     // moved out (subtenants → former-residents): out of the kitchen too
     let later = at(2026, 10, 22, 10, 30);

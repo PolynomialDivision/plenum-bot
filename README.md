@@ -51,8 +51,9 @@ directory:
 
 Nothing changes while the directory cannot be read or its last good read is older than
 `[directory] stale_after_minutes` (60), nor when the house plenum's group (access `house`, e.g.
-`residents`) exists with nobody in it; a room whose group the directory does not know is left
-as it is. More removals in one room than 20 % of its people (at least 2) are held: invitations
+`residents`) exists with nobody in it; a room whose group the directory does not know (a wrong
+name in the config, or a deleted group) is left as it is and counts as failing in the bot's
+status. More removals in one room than 20 % of its people (at least 2) are held: invitations
 still go out, the admins hear of it once per plan in their direct chats with the bot, with the
 plan's digest (8 hex digits over its accounts), and `!members confirm <plenum key|room ID|alias>
 <digest>` there carries that very plan out once and answers with the accounts it removed;
@@ -81,8 +82,8 @@ later), kept, and removed once they are in neither (moved out to
 `former-residents`). The house plenum's room follows its own group (`residents`) alone, and a
 private plenum (finance) keeps requiring the house's group only, so subtenants are never
 invited there; who is invited there by hand is removed. A subtenant group the directory does
-not know leaves the kitchens' rooms alone (logged), as any unknown group. Their calendars: a
-kitchen's is edited by its group and read by the house group (`residents`), the house plenum's
+not know leaves the kitchens' rooms alone and counts as failing, as any unknown group. Their
+calendars: a kitchen's is edited by its group and read by the house group (`residents`), the house plenum's
 by the house group only, so a subtenant edits their kitchen's calendar and sees no other
 (`calendar.rs`). Unset (the default): only the house plenum's group counts, as before.
 

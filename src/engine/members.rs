@@ -80,10 +80,11 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// chosen; the accounts of nobody in it are removed, but for the
     /// kept accounts and the room's admins. A room shared by plenums follows all their
     /// groups. Nothing changes while the snapshot is stale or the house's group has nobody
-    /// in it (Err: why), a room whose group the directory does not know is left as it is,
-    /// and too many removals in one room wait for an admin (`!members confirm`). A room, a
-    /// removal or the notice of held removals that fails does not stop the others; Ok names
-    /// how many did, None when none.
+    /// in it (Err: why), a room whose group the directory does not know is left as it is and
+    /// counts as failed (the directory lists every group there is, an empty one too: the
+    /// config names a wrong or a deleted one), and too many removals in one room wait for an
+    /// admin (`!members confirm`). A room, a removal or the notice of held removals that
+    /// fails does not stop the others; Ok names how many did, None when none.
     pub async fn sync_members(
         &self,
         snapshot: &Snapshot,
@@ -119,7 +120,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 .sync_room(snapshot, &room, &here, &rules, &me, now)
                 .await
             {
-                Ok(Some((plan, failed, untold))) => {
+                Ok((plan, failed, untold)) => {
                     failed_removals += failed;
                     failed_notices += usize::from(untold);
                     let label = room_label(&here);
@@ -163,7 +164,6 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                         deactivated.entry(person).or_default().insert(label.clone());
                     }
                 }
-                Ok(None) => {}
                 Err(e) => {
                     warn!(%room, "Members: {e:#}");
                     failed_rooms += 1;
@@ -176,7 +176,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     }
 
     /// One room's round: its plan, how many of its removals failed, and whether removals are
-    /// held that the admins could not be told of; None when it is left alone (an unknown group).
+    /// held that the admins could not be told of. Err: also an unknown group, nothing changed.
     async fn sync_room(
         &self,
         snapshot: &Snapshot,
@@ -185,7 +185,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         rules: &[Rule],
         me: &UserId,
         now: DateTime<Utc>,
-    ) -> Result<Option<(membership::Plan, usize, bool)>> {
+    ) -> Result<(membership::Plan, usize, bool)> {
         let current = self.chat.members(room).await?;
         let mut st = self.state.lock().await;
         let remembered = st.rooms.entry(room.to_string()).or_default();
@@ -200,10 +200,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
             now,
         ) {
             Ok(plan) => plan,
-            Err(skip) => {
-                warn!(%room, "Members: {skip}; the room is left as it is");
-                return Ok(None);
-            }
+            Err(skip) => anyhow::bail!("{skip}; the room is left as it is"),
         };
         remembered.forget_others(&plan.tolerated);
         remembered.handover = plan.handover.clone();
@@ -299,7 +296,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let mut plan = plan;
         plan.handover = remembered.handover.clone();
         self.save(&st).await?;
-        Ok(Some((plan, failed, untold)))
+        Ok((plan, failed, untold))
     }
 
     /// The admins hear of the end of a person's stay ([`crate::stay`]): before it, on the day,
