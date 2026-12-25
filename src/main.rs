@@ -594,8 +594,8 @@ async fn keep_calendar(
 /// is down (unreachable, timing out, 5xx, 429: `directory::is_outage`) is another service's
 /// outage (`Alive::unavailable`: in the status file and its alerts, never unhealthy, no
 /// restart); one that refuses the token or answers what the bot cannot read, a guard that
-/// stops the round, and rooms or removals that failed count as failing (unhealthy after their
-/// time: someone has to fix the config, the bot or its rights in a room).
+/// stops the round, and rooms, removals or notices of held removals that failed count as failing
+/// (unhealthy after their time: someone has to fix the config, the bot or its rights in a room).
 async fn directory_loop(
     bot: Bot,
     engine: Arc<PlenumEngine>,

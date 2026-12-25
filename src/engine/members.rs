@@ -81,8 +81,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
     /// kept accounts and the room's admins. A room shared by plenums follows all their
     /// groups. Nothing changes while the snapshot is stale or the house's group has nobody
     /// in it (Err: why), a room whose group the directory does not know is left as it is,
-    /// and too many removals in one room wait for an admin (`!members confirm`). A room or a
-    /// removal that fails does not stop the others; Ok names how many did, None when none.
+    /// and too many removals in one room wait for an admin (`!members confirm`). A room, a
+    /// removal or the notice of held removals that fails does not stop the others; Ok names
+    /// how many did, None when none.
     pub async fn sync_members(
         &self,
         snapshot: &Snapshot,
@@ -108,7 +109,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let mut deactivated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // per person: the handover of their other accounts, over every room it runs in
         let mut handovers: BTreeMap<String, HandoverNews> = BTreeMap::new();
-        let (mut failed_rooms, mut failed_removals) = (0, 0);
+        let (mut failed_rooms, mut failed_removals, mut failed_notices) = (0, 0, 0);
         for (room, here) in self.managed_rooms() {
             let rules: Vec<Rule> = here
                 .iter()
@@ -118,8 +119,9 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 .sync_room(snapshot, &room, &here, &rules, &me, now)
                 .await
             {
-                Ok(Some((plan, failed))) => {
+                Ok(Some((plan, failed, untold))) => {
                     failed_removals += failed;
+                    failed_notices += usize::from(untold);
                     let label = room_label(&here);
                     for (id, h) in &plan.handover {
                         let Ok(chosen) = OwnedUserId::try_from(h.chosen.as_str()) else {
@@ -170,11 +172,11 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         }
         self.tell_about_people(snapshot, &unreachable, &deactivated, &handovers, now)
             .await;
-        Ok(failures(failed_rooms, failed_removals))
+        Ok(failures(failed_rooms, failed_removals, failed_notices))
     }
 
-    /// One room's round: its plan and how many of its removals failed; None when it is left
-    /// alone (an unknown group).
+    /// One room's round: its plan, how many of its removals failed, and whether removals are
+    /// held that the admins could not be told of; None when it is left alone (an unknown group).
     async fn sync_room(
         &self,
         snapshot: &Snapshot,
@@ -183,7 +185,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         rules: &[Rule],
         me: &UserId,
         now: DateTime<Utc>,
-    ) -> Result<Option<(membership::Plan, usize)>> {
+    ) -> Result<Option<(membership::Plan, usize, bool)>> {
         let current = self.chat.members(room).await?;
         let mut st = self.state.lock().await;
         let remembered = st.rooms.entry(room.to_string()).or_default();
@@ -223,7 +225,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                 required.into_iter().collect::<Vec<_>>().join(", ")
             )
         };
-        let mut failed = 0;
+        let (mut failed, mut untold) = (0, false);
         match gate {
             Gate::Go => {
                 for r in &plan.remove {
@@ -269,7 +271,10 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
                                 hold.told = true;
                             }
                         }
-                        Err(e) => warn!(%room, "Members: telling the admins failed: {e:#}"),
+                        Err(e) => {
+                            warn!(%room, "Members: telling the admins failed: {e:#}");
+                            untold = true;
+                        }
                     }
                 }
             }
@@ -294,7 +299,7 @@ impl<W: Wiki, C: Chat> Engine<W, C> {
         let mut plan = plan;
         plan.handover = remembered.handover.clone();
         self.save(&st).await?;
-        Ok(Some((plan, failed)))
+        Ok(Some((plan, failed, untold)))
     }
 
     /// The admins hear of the end of a person's stay ([`crate::stay`]): before it, on the day,
@@ -607,16 +612,20 @@ pub(crate) fn room_rule(
 }
 
 /// What failed in a members round, for the loop's health; None when nothing did.
-fn failures(rooms: usize, removals: usize) -> Option<String> {
+fn failures(rooms: usize, removals: usize, notices: usize) -> Option<String> {
     let counted = |n: usize, what: &str| match n {
         0 => None,
         1 => Some(format!("1 {what}")),
         _ => Some(format!("{n} {what}s")),
     };
-    let failed: Vec<String> = [counted(rooms, "room"), counted(removals, "removal")]
-        .into_iter()
-        .flatten()
-        .collect();
+    let failed: Vec<String> = [
+        counted(rooms, "room"),
+        counted(removals, "removal"),
+        counted(notices, "admin notice"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     (!failed.is_empty()).then(|| format!("members: {} failed", failed.join(" and ")))
 }
 

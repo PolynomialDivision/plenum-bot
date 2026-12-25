@@ -829,6 +829,37 @@ async fn many_removals_wait_for_an_admin() {
     assert!(a.contains("Nothing is held"), "{a}");
 }
 
+/// Held removals the admins could not be told of: nobody would know that they wait, so the
+/// round ends as failed; the next one tells them and is good again.
+#[tokio::test]
+async fn a_hold_the_admins_could_not_be_told_of_ends_the_round_as_failed() {
+    let e = managing(vec![house_with_group()]);
+    for who in ["@a:x", "@b:x", "@c:x", "@d:x"] {
+        e.chat
+            .members
+            .lock()
+            .unwrap()
+            .push(in_room("!house:x", who, false));
+    }
+    let people = || vec![resident("a", &["residents"])];
+    *e.chat.fail.lock().unwrap() = true;
+    let now = at(2026, 10, 22, 10, 0);
+    let round = e
+        .sync_members_after(Ok(house_read(people(), now)), now)
+        .await;
+    assert_eq!(round, Err("members: 1 admin notice failed".to_owned()));
+    assert!(e.chat.removed.lock().unwrap().is_empty());
+    *e.chat.fail.lock().unwrap() = false;
+    for minutes in [15, 30] {
+        let now = at(2026, 10, 22, 10, minutes);
+        sync(&e, house_read(people(), now), now).await;
+    }
+    let notes = admin_notes(&e);
+    assert_eq!(notes.len(), 1, "told once: {notes:?}");
+    assert!(notes[0].contains("3 removals held"), "{}", notes[0]);
+    assert!(e.chat.removed.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_confirmation_is_for_the_plan_it_saw() {
     let e = managing(vec![house_with_group()]);
